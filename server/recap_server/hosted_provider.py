@@ -9,17 +9,18 @@ from urllib.parse import urlsplit
 import httpx
 
 from . import apple
+from .config import HOSTED_REASONING_EFFORTS
 from .errors import Failure, invalid
 
 LIMITS = {
-    'recap': dict(max_body_bytes=16 * 1024**2, max_part_bytes=128 * 1024,
-                  max_input_tokens=32768, max_output_tokens=8192, max_parts=64),
+    'recap': dict(max_body_bytes=16 * 1024**2, max_part_bytes=512 * 1024,
+                  max_input_tokens=131072, max_output_tokens=131072, max_parts=64),
     'summary': dict(max_body_bytes=1024**2, max_part_bytes=64 * 1024,
-                    max_input_tokens=16384, max_output_tokens=4096, max_parts=1),
+                    max_input_tokens=16384, max_output_tokens=16384, max_parts=1),
 }
 MAX_BODY = max(limit['max_body_bytes'] for limit in LIMITS.values())
 MAX_REPLY = 1024**2
-SEND_SECONDS = 180
+SEND_SECONDS = 40 * 60
 
 
 def limits_for(config):
@@ -42,6 +43,17 @@ class Upstream:
     key: str = field(repr=False)
     input_rate: int
     output_rate: int
+    recap_effort: str = 'high'
+    summary_effort: str = 'low'
+    ask_effort: str = 'low'
+
+    def effort(self, kind='recap'):
+        return {'recap': self.recap_effort, 'summary': self.summary_effort, 'ask': self.ask_effort}[kind]
+
+    def for_kind(self, kind):
+        effort = self.effort(kind)
+        return Upstream(self.endpoint, self.model, self.key, self.input_rate, self.output_rate,
+                        effort, effort, effort)
 
     @property
     def signature(self):
@@ -63,7 +75,10 @@ def configured(config):
                 re.search(r'[\s\\]', config.hosted_endpoint) or config.hosted_key_file is None or
                 config.hosted_key_file.resolve().is_relative_to(config.data_dir.resolve()) or
                 any(type(rate) is not int or not 0 <= rate < 10**18
-                    for rate in (config.hosted_input_per_million, config.hosted_output_per_million))):
+                    for rate in (config.hosted_input_per_million, config.hosted_output_per_million)) or
+                any(effort not in HOSTED_REASONING_EFFORTS for effort in (
+                    config.hosted_recap_reasoning_effort, config.hosted_summary_reasoning_effort,
+                    config.hosted_ask_reasoning_effort))):
             return None
         key = config.hosted_key_file.read_text(encoding='ascii').strip()
         if not re.fullmatch(r'[!-~]{8,2048}', key):
@@ -71,7 +86,8 @@ def configured(config):
     except (OSError, RuntimeError, UnicodeError, ValueError):
         return None
     return Upstream(config.hosted_endpoint, config.hosted_model, key, config.hosted_input_per_million,
-                    config.hosted_output_per_million)
+                    config.hosted_output_per_million, config.hosted_recap_reasoning_effort,
+                    config.hosted_summary_reasoning_effort, config.hosted_ask_reasoning_effort)
 
 
 def _response_format(value):
@@ -116,16 +132,23 @@ def prepare(value, limits):
     if 'response_format' in value:
         _response_format(value['response_format'])
     try:
-        canonical = encode(value)
-        # Conservative byte bound, including role and message framing. No provider tokenizer or network probe.
-        input_bound = 256 + sum(len(m['content'].encode()) + 32 for m in messages)
+        # The phone splits at 120,000 estimated tokens using ceil(UTF-8 bytes / 3). Keep that
+        # admission bound, but reserve spending on bytes because a token is never smaller than a byte.
+        content_bytes = sum(len(m['content'].encode()) for m in messages)
         if 'response_format' in value:
-            input_bound += len(encode(value['response_format']))
+            content_bytes += len(encode(value['response_format']))
+        input_bound = 256 + 16 * len(messages) + (content_bytes + 2) // 3
+        reserve_tokens = 256 + sum(len(m['content'].encode()) + 32 for m in messages)
+        if 'response_format' in value:
+            reserve_tokens += len(encode(value['response_format']))
+        # Thinking shares the provider output cap: a phone's smaller answer budget must not cut it off.
+        cap = limits['max_output_tokens']
+        canonical = encode({**value, 'max_tokens': cap})
     except (UnicodeError, TypeError, ValueError, RecursionError):
         raise invalid('requests') from None
     if len(canonical) > limits['max_part_bytes'] or input_bound > limits['max_input_tokens']:
         raise Failure(413, 'too-large')
-    return encode({**value, 'max_tokens': cap}), cap
+    return canonical, cap, reserve_tokens
 
 
 @dataclass(frozen=True)
@@ -157,6 +180,8 @@ def _reply(upstream, status, raw):
         return Reply(error='provider-invalid-reply', cost=cost)
     if message.get('refusal') or choice.get('finish_reason') == 'content_filter':
         return Reply(error='provider-refused', cost=cost)
+    if choice.get('finish_reason') == 'length':
+        return Reply(error='output-truncated', cost=cost)
     text = message.get('content')
     try:
         encoded = text.encode('utf-8') if isinstance(text, str) else b''
@@ -168,15 +193,19 @@ def _reply(upstream, status, raw):
     return Reply(content=text, cost=cost)
 
 
-def send(upstream, body, *, transport=None):
+def http_timeout():
+    return httpx.Timeout(SEND_SECONDS, connect=10)
+
+
+def send(upstream, body, *, kind='recap', transport=None):
     """One bounded POST; a timeout is not evidence the provider didn't receive it."""
-    data = encode({'model': upstream.model, **json.loads(body)})
+    data = encode({'model': upstream.model, 'reasoning_effort': upstream.effort(kind), **json.loads(body)})
     headers = {'Authorization': f'Bearer {upstream.key}', 'Content-Type': 'application/json',
                'Accept': 'application/json', 'Accept-Encoding': 'identity'}
     deadline = time.monotonic() + SEND_SECONDS
     try:
         with httpx.Client(transport=transport, trust_env=False, follow_redirects=False,
-                          timeout=httpx.Timeout(90, connect=10)) as client:
+                          timeout=http_timeout()) as client:
             with client.stream('POST', upstream.endpoint, headers=headers, content=data) as response:
                 if response.headers.get('Content-Encoding', 'identity').lower() != 'identity':
                     return Reply(error='send-unconfirmed')

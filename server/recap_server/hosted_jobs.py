@@ -18,7 +18,7 @@ from .processing import keys
 PATH = '/v1/hosted/jobs'
 REQUEST_MS = 72 * HOUR_MS
 RESULT_MS = 7 * DAY_MS
-SEND_MS = 5 * 60 * 1000
+SEND_MS = (hosted_provider.SEND_SECONDS + 5 * 60) * 1000
 PARTS = frozenset(str(i) for i in range(1, 65))
 LOG = logging.getLogger(__name__)
 NO_STORE = {'Cache-Control': 'no-store'}
@@ -145,7 +145,7 @@ def _admit(conn, ctx, account, job, raw):
     upstream = hosted_provider.configured(config)
     if upstream is None:
         raise Failure(503, 'hosted-disabled')
-    costs = {i: upstream.cost(limit['max_input_tokens'], cap) for i, (_, cap) in enumerate(prepared, 1)}
+    costs = {i: upstream.cost(reserve, cap) for i, (_, cap, reserve) in enumerate(prepared, 1)}
     # Context.run commits deliberate refusals so an expired predecessor is refunded even if the new job is refused.
     # Scope, key, meter and job themselves must either all commit or all roll back.
     conn.execute('SAVEPOINT hosted_job_admission')
@@ -162,7 +162,7 @@ def _admit(conn, ctx, account, job, raw):
                      "replacement_for,upstream,created_at) VALUES (?,?,?,?,?,'queued',?,?,?,?,?)",
                      (account, job, scope, digest, kind, len(prepared), now + REQUEST_MS, previous, upstream.signature, now))
         conn.executemany('INSERT INTO hosted_job_part(account_id,job_id,part,request) VALUES (?,?,?,?)',
-                         [(account, job, i, cipher.encrypt(content)) for i, (content, _) in enumerate(prepared, 1)])
+                         [(account, job, i, cipher.encrypt(content)) for i, (content, _, _) in enumerate(prepared, 1)])
     except Exception:
         conn.execute('ROLLBACK TO hosted_job_admission')
         raise
@@ -276,6 +276,7 @@ class Dispatch:
     job: str
     part: int
     send_id: str
+    kind: str
     body: bytes = field(repr=False)
 
 
@@ -305,7 +306,7 @@ def _claim(conn, ctx, upstream):
     if spent + held > ctx.config.hosted_budget_microusd:
         return None
     row = conn.execute(
-        'SELECT j.account_id,j.id,j.scope_id,p.part,p.request,s.ceiling_microusd FROM hosted_job j '
+        'SELECT j.account_id,j.id,j.scope_id,p.part,p.request,s.ceiling_microusd,j.kind FROM hosted_job j '
         'JOIN hosted_job_part p ON p.account_id=j.account_id AND p.job_id=j.id '
         'JOIN hosted_spend_reservation s ON s.account_id=j.account_id AND s.feature=j.kind '
         "AND s.operation_id=j.id AND s.part=p.part WHERE j.state='queued' AND j.upstream=? "
@@ -314,7 +315,7 @@ def _claim(conn, ctx, upstream):
     ).fetchone()
     if row is None:
         return None
-    account, job, scope, part, request, ceiling = row
+    account, job, scope, part, request, ceiling, kind = row
     try:
         cipher = keys.account_key(conn, ctx.config, scope, create=False)
     except keys.Unavailable:
@@ -327,7 +328,7 @@ def _claim(conn, ctx, upstream):
     conn.execute('UPDATE hosted_job_part SET send_id=?,request=NULL WHERE account_id=? AND job_id=? AND part=?',
                  (send_id, account, job, part))
     conn.execute("UPDATE hosted_job SET state='sending' WHERE account_id=? AND id=?", (account, job))
-    return Dispatch(account, job, part, send_id, body)
+    return Dispatch(account, job, part, send_id, kind, body)
 
 
 def _complete(conn, ctx, dispatch, reply):
@@ -413,7 +414,7 @@ def tick(ctx, *, send=None):
         # A failed database gate didn't start the transport. Settle that proved non-send at zero.
         allowed, refusal = False, error.code
     if allowed:
-        reply = (send or hosted_provider.send)(upstream, dispatch.body)
+        reply = (send or hosted_provider.send)(upstream.for_kind(dispatch.kind), dispatch.body)
     else:
         reply = hosted_provider.Reply(error=refusal, cost=0)
     _retry_busy(ctx, lambda conn: _complete(conn, ctx, dispatch, reply))

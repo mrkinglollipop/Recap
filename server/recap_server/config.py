@@ -11,6 +11,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+HOSTED_REASONING_EFFORTS = ('none', 'low', 'medium', 'high', 'xhigh', 'max')
+
 KIB = 1024
 MIB = 1024 * KIB
 GIB = 1024 * MIB
@@ -154,6 +156,9 @@ class Config:
     hosted_key_file: Path | None = field(default=None, repr=False)
     hosted_input_per_million: int | None = None  # Microusd per million input tokens.
     hosted_output_per_million: int | None = None
+    hosted_recap_reasoning_effort: str = 'high'
+    hosted_summary_reasoning_effort: str = 'low'
+    hosted_ask_reasoning_effort: str = 'low'
     apple_nonce_ms: int = APPLE_NONCE_MS
     apple_nonce_max: int = APPLE_NONCE_MAX
     apple_token_max_age_ms: int = APPLE_TOKEN_MAX_AGE_MS
@@ -297,6 +302,12 @@ class Config:
                 if not (raw.isascii() and raw.isdigit() and len(raw) <= 18):
                     raise SystemExit(f'{name} must be a nonnegative integer (at most 18 digits).')
                 settings[field_name] = int(raw)
+        for feature, default in (('recap', 'high'), ('summary', 'low'), ('ask', 'low')):
+            name = 'RECAP_HOSTED_' + feature.upper() + '_REASONING_EFFORT'
+            value = (env.get(name) or default).strip().lower()
+            if value not in HOSTED_REASONING_EFFORTS:
+                raise SystemExit(f'{name} must be none, low, medium, high, xhigh or max.')
+            settings['hosted_' + feature + '_reasoning_effort'] = value
         if not 1 <= settings.get('hosted_job_body_bytes', 1_000_000) <= 16 * 1024**2:
             raise SystemExit('RECAP_HOSTED_JOB_BODY_BYTES must be between 1 and 16777216.')
         if env.get('RECAP_PROCESSING_MASTER_KEY_FILE'):
