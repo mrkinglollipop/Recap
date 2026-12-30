@@ -324,6 +324,7 @@ final class ProcessingQueue {
     /// `superseded`: an attempt of such a generation ended with no result; the job is stopped,
     /// never requeued (invariant 5).
     enum Receipt: Equatable { case received, drained, requeued, failed, probe, superseded, ignored }
+    enum HostedReceiveOutcome: Equatable { case applied, discarded, invalidResult }
     /// The routing-miss retry count lives in `job.error` (no schema change): "<code>;routing=<n>",
     /// and the code `routing_probe` means the endpoints must be read before any resend (R78).
     struct Routing: Equatable { var retries: Int; var probe: Bool }
@@ -464,7 +465,7 @@ final class ProcessingQueue {
         try store.database.queue.read { db in
             try Int64.fetchOne(db, sql: """
                 SELECT MIN(next_attempt_at) FROM job j
-                WHERE ? AND state='queued' AND desired=1 AND next_attempt_at>?
+                WHERE ? AND (state='queued' OR (state='sending' AND route LIKE 'hosted:%')) AND desired=1 AND next_attempt_at>?
                   AND kind IN ('extract','day','week')
                   AND NOT EXISTS(SELECT 1 FROM server_first_recap_handoff h WHERE h.generation=j.generation)
                 """, arguments: [includePhone, stamp])
@@ -531,7 +532,7 @@ final class ProcessingQueue {
         guard job.route == "live" else { return false }
         return try store.database.queue.read { try ServerFirstRecapReference.isEligible($0, job: job) }
     }
-    private func isKeptPrivate(_ db: Database, _ job: Job) throws -> Bool {
+    func isKeptPrivate(_ db: Database, _ job: Job) throws -> Bool {
         if try RuleProcessingIntervals.jobIsPrivate(db, kind: job.kind, target: job.target, timeZone: store.timeZone) { return true }
         for row in try Row.fetchAll(db, sql: "SELECT start_time,end_time FROM job_input WHERE job_id=? AND start_time IS NOT NULL", arguments: [job.id]) {
             if try RuleProcessingIntervals.policy(db, start: row["start_time"], end: row["end_time"]).isKeptPrivate { return true }
@@ -587,7 +588,37 @@ final class ProcessingQueue {
         }
     }
 
-    private func prepare(_ db: Database, jobID: Int64, stamp: Int64, gate: () -> Bool) throws -> Prepared? {
+    /// Prepare every part of a hosted generation with the advertised request limits, mark its attempts staged,
+    /// and stamp the hosted job ID into the rows so a restart can recover the same identity.
+    func prepareHosted(_ picked: Job, limits: HostedCloudUsage.RequestLimit, hostedID: UUID,
+                       gate: (Database) throws -> Bool) throws -> (Job, [Prepared])? {
+        let stamp = now()
+        return try store.database.queue.write { db in
+            guard try gate(db), let id = try Int64.fetchOne(db, sql: "SELECT id FROM job WHERE generation=? AND part=1", arguments: [picked.generation]) else { return nil }
+            var result: (Job, [Prepared])?
+            try db.inSavepoint {
+                guard let first = try prepare(db, jobID: id, stamp: stamp, gate: { true }, hosted: limits) else { return .commit }
+                guard let job = try Self.job(db, id: id) else { return .rollback }
+                let remaining = try Int64.fetchAll(db, sql: "SELECT id FROM job WHERE generation=? AND part BETWEEN 2 AND parts ORDER BY part",
+                                                  arguments: [job.generation])
+                guard remaining.count + 1 == job.parts else { return .rollback }
+                var parts = [first]
+                for id in remaining {
+                    guard let part = try prepare(db, jobID: id, stamp: stamp, gate: { true }, hosted: limits) else { return .rollback }
+                    parts.append(part)
+                }
+                let route = "hosted:" + hostedID.uuidString.lowercased()
+                try db.execute(sql: "UPDATE job SET route=? WHERE generation=? AND part<=parts", arguments: [route, job.generation])
+                for part in parts { try Self.markStaging(db, attempt: part.attemptID) }
+                result = (job, parts)
+                return .commit
+            }
+            return result
+        }
+    }
+
+    private func prepare(_ db: Database, jobID: Int64, stamp: Int64, gate: () -> Bool,
+                         hosted: HostedCloudUsage.RequestLimit? = nil) throws -> Prepared? {
         guard gate() else { return nil }
         guard var job = try Self.job(db, id: jobID), Self.kinds.contains(job.kind), job.state == "queued", job.desired,
               job.part <= job.parts, job.nextAttemptAt <= stamp, !Self.routing(job.error).probe else { return nil }
@@ -657,7 +688,8 @@ final class ProcessingQueue {
             return nil
         }
         if job.requestBody == nil {
-            let built = job.kind == "extract" ? try buildGeneration(db, job: job, now: stamp) : try buildRollup(db, job: job, now: stamp)
+            let built = job.kind == "extract" ? try buildGeneration(db, job: job, now: stamp, hosted: hosted)
+                                               : try buildRollup(db, job: job, now: stamp, hosted: hosted)
             guard built,
                   let built = try Self.job(db, id: jobID), built.state == "queued", built.desired,
                   built.part <= built.parts, built.requestBody != nil else { return nil }
@@ -783,6 +815,172 @@ final class ProcessingQueue {
         let sending = Set(try store.database.queue.read { try String.fetchAll($0, sql: "SELECT job_key FROM job WHERE state='sending'") })
         for file in files where file.pathExtension == "json" && !sending.contains(file.deletingPathExtension().lastPathComponent) {
             try? FileManager.default.removeItem(at: file)
+        }
+    }
+
+    // MARK: - Hosted relay handoff
+
+    enum HostedQueueNeed: Equatable { case needed, obsolete, alreadyApplied }
+    struct HostedQueueSnapshot: Equatable {
+        let generation: String
+        let kind: String
+        let target: String
+        let inputRevision: Int64
+        let requestBodies: [Data]
+    }
+
+    /// Rows claimed for one hosted job ID, for collection and crash recovery.
+    func hostedSnapshot(hostedID: UUID) throws -> HostedQueueSnapshot? {
+        try store.database.queue.read { db in
+            let rows = try Row.fetchAll(db, sql: "SELECT * FROM job WHERE route=? ORDER BY part", arguments: ["hosted:" + hostedID.uuidString.lowercased()])
+            guard let first = rows.first else { return nil }
+            let jobs = rows.map(Job.init)
+            guard let kind: String = first["kind"], let target: String = first["target"] else { return nil }
+            let bodies = jobs.compactMap(\.requestBody)
+            guard !bodies.isEmpty, bodies.count == jobs.count else { return nil }
+            return HostedQueueSnapshot(generation: jobs[0].generation, kind: kind, target: target,
+                                       inputRevision: jobs[0].inputRev, requestBodies: bodies)
+        }
+    }
+
+    /// The original job ID may be replaced only after the server reports the unread result expired. Rebinding
+    /// keeps the same queue rows and lets the collector submit the replacement's stored bytes.
+    /// Pending hosted queue route IDs, for reconstructing a reservation after a kill before its file was written.
+    func hostedRouteIDs() throws -> [(id: UUID, generation: String)] {
+        try store.database.queue.read { db in
+            try Row.fetchAll(db, sql: "SELECT DISTINCT route, generation FROM job WHERE route LIKE 'hosted:%' AND state IN ('sending','received') ORDER BY generation").compactMap { row in
+                let route: String = row["route"], generation: String = row["generation"]
+                guard let id = UUID(uuidString: String(route.dropFirst("hosted:".count))) else { return nil }
+                return (id, generation)
+            }
+        }
+    }
+
+    func hostedNeed(forHostedID id: UUID) throws -> (generation: String, need: HostedQueueNeed)? {
+        try store.database.queue.read { db in
+            let jobs = try Row.fetchAll(db, sql: "SELECT * FROM job WHERE route=? ORDER BY part", arguments: ["hosted:" + id.uuidString.lowercased()]).map(Job.init)
+            guard let first = jobs.first else { return nil }
+            if jobs.allSatisfy({ $0.state == "done" }) { return (first.generation, .alreadyApplied) }
+            if !first.desired || jobs.contains(where: { $0.state == "failed" || $0.state == "superseded" }) { return (first.generation, .obsolete) }
+            if try isKeptPrivate(db, first) { return (first.generation, .obsolete) }
+            for job in jobs where try isObsolete(db, job) { return (first.generation, .obsolete) }
+            return (first.generation, .needed)
+        }
+    }
+
+    func rebindHosted(generation: String, to hostedID: UUID) throws {
+        try store.database.queue.write { db in
+            try db.execute(sql: "UPDATE job SET route=? WHERE generation=? AND part<=parts AND state IN ('sending','queued','received')",
+                           arguments: ["hosted:" + hostedID.uuidString.lowercased(), generation])
+        }
+    }
+
+    func hostedNeed(generation: String) throws -> HostedQueueNeed {
+        try store.database.queue.read { db in
+            let jobs = try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? AND part<=parts ORDER BY part", arguments: [generation]).map(Job.init)
+            guard let first = jobs.first else { return .obsolete }
+            if jobs.allSatisfy({ $0.state == "done" }) { return .alreadyApplied }
+            if !first.desired || jobs.contains(where: { $0.state == "failed" || $0.state == "superseded" }) { return .obsolete }
+            if try isKeptPrivate(db, first) { return .obsolete }
+            for job in jobs where try isObsolete(db, job) { return .obsolete }
+            return .needed
+        }
+    }
+
+    /// Store the phone's validated result text through the same response and apply path as today. The job rows
+    /// are the durable apply marker: a kill before apply leaves them received, and applying again is idempotent
+    /// because a done generation reports alreadyApplied.
+    func receiveHosted(generation: String, hostedID: UUID, parts: [String]) throws -> HostedReceiveOutcome {
+        let stamp = now()
+        enum Preparation { case ready, invalid, obsolete }
+        let preparation: Preparation = try store.database.queue.write { db in
+            let jobs = try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? AND part<=parts ORDER BY part", arguments: [generation]).map(Job.init)
+            guard !jobs.isEmpty, jobs.count == parts.count,
+                  jobs.allSatisfy({ $0.route == "hosted:" + hostedID.uuidString.lowercased() }) else { return .invalid }
+            if jobs.contains(where: { !$0.desired || $0.state == "superseded" }) || jobs.contains(where: { try isObsolete(db, $0) }) {
+                try retire(db, generation: generation, at: stamp)
+                return .obsolete
+            }
+            var payloads: [(Job, Data)] = []
+            for (job, text) in zip(jobs, parts) {
+                let requestKind = ProcessingRequestKind(rawValue: job.kind) ?? .extract
+                guard let json = try? JSONDecoder().decode(ProviderJSON.self, from: Data(text.utf8)),
+                      Self.parses(json, kind: requestKind) else { return .invalid }
+                payloads.append((job, try JSONEncoder().encode(json)))
+            }
+            for (job, body) in payloads {
+                let open = try Int64.fetchAll(db, sql: "SELECT id FROM job_attempt WHERE job_id=? AND ended_at IS NULL", arguments: [job.id])
+                try db.execute(sql: "UPDATE job_attempt SET ended_at=?, outcome='ok', cost_source='unknown' WHERE job_id=? AND ended_at IS NULL",
+                               arguments: [stamp, job.id])
+                for attempt in open { try Self.clearStaging(db, attempt: attempt) }
+                try db.execute(sql: "UPDATE job SET state='received', response_body=?, error=NULL, updated_at=? WHERE id=?",
+                               arguments: [body, stamp, job.id])
+            }
+            return .ready
+        }
+        switch preparation {
+        case .invalid:
+            try failHosted(generation: generation, reason: "hosted_invalid_result")
+            return .invalidResult
+        case .obsolete:
+            return .discarded
+        case .ready:
+            break
+        }
+        _ = try applyReady()
+        let states = try store.database.queue.read { db in
+            try String.fetchAll(db, sql: "SELECT state FROM job WHERE generation=? AND part<=parts", arguments: [generation])
+        }
+        if !states.isEmpty, states.allSatisfy({ $0 == "done" }) { return .applied }
+        // A reply that did not survive the phone's validation must not fall through to a personal key.
+        try failHosted(generation: generation, reason: "hosted_invalid_result")
+        return .invalidResult
+    }
+
+    func failHosted(generation: String, reason: String) throws {
+        let stamp = now()
+        try store.database.queue.write { db in
+            for job in try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? AND part<=parts", arguments: [generation]).map(Job.init)
+            where job.state != "done" && job.state != "superseded" {
+                let open = try Int64.fetchAll(db, sql: "SELECT id FROM job_attempt WHERE job_id=? AND ended_at IS NULL", arguments: [job.id])
+                try db.execute(sql: "UPDATE job_attempt SET ended_at=?, outcome='error', cost_source='unknown' WHERE job_id=? AND ended_at IS NULL", arguments: [stamp, job.id])
+                for attempt in open { try Self.clearStaging(db, attempt: attempt) }
+                try db.execute(sql: "UPDATE job SET state='failed', error=?, response_body=NULL, updated_at=? WHERE id=? AND state IN ('sending','queued','received','held','failed')",
+                               arguments: [reason, stamp, job.id])
+            }
+        }
+    }
+
+    func scheduleHostedPoll(hostedID: UUID, until: Int64) throws {
+        let stamp = now()
+        try store.database.queue.write { db in
+            try db.execute(sql: "UPDATE job SET next_attempt_at=?, updated_at=? WHERE route=? AND state IN ('sending','received') AND desired=1",
+                           arguments: [until, stamp, "hosted:" + hostedID.uuidString.lowercased()])
+        }
+    }
+
+    func deferHosted(generation: String, until: Int64) throws {
+        let stamp = now()
+        try store.database.queue.write { db in
+            try db.execute(sql: "UPDATE job SET next_attempt_at=MAX(next_attempt_at,?), updated_at=? WHERE generation=? AND state='queued' AND desired=1",
+                           arguments: [until, stamp, generation])
+        }
+    }
+
+    /// Leaving before the first attempt returned the rows to the earlier path; nothing reached hosted.
+    func releaseUnsentHosted(generation: String) throws {
+        let stamp = now()
+        try store.database.queue.write { db in
+            for job in try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? AND part<=parts AND state='sending' AND route LIKE 'hosted:%' ORDER BY part",
+                                        arguments: [generation]).map(Job.init) {
+                for attempt in try Int64.fetchAll(db, sql: "SELECT id FROM job_attempt WHERE job_id=? AND ended_at IS NULL", arguments: [job.id]) {
+                    try close(db, attempt, outcome: nil, fallback: "error", at: stamp)
+                    try Self.closedUnsent(db, attempt)
+                }
+                try unsentPurchase(db, job: job)
+                try db.execute(sql: "UPDATE job SET state='queued', route='live', error=NULL, next_attempt_at=?, updated_at=? WHERE id=? AND state='sending'",
+                               arguments: [stamp, stamp, job.id])
+            }
         }
     }
 
@@ -1127,7 +1325,7 @@ final class ProcessingQueue {
             // Ids first, then a fresh read of each row: stopping one part retires its whole
             // generation, so a sibling's earlier snapshot would still say desired (fix 4, C1).
             for id in try Int64.fetchAll(db, sql: """
-                SELECT j.id FROM job j WHERE j.state='sending' AND NOT EXISTS(
+                SELECT j.id FROM job j WHERE j.state='sending' AND j.route NOT LIKE 'hosted:%' AND NOT EXISTS(
                     SELECT 1 FROM server_first_recap_handoff h WHERE h.generation=j.generation) ORDER BY j.id
                 """) {
                 guard let job = try Self.job(db, id: id), job.state == "sending" else { continue }
@@ -1157,6 +1355,7 @@ final class ProcessingQueue {
                 WHERE ended_at IS NULL AND id NOT IN (SELECT attempt_id FROM batch_member WHERE result_at IS NULL)
                   AND NOT EXISTS(SELECT 1 FROM job j JOIN server_first_recap_handoff h ON h.generation=j.generation
                                  WHERE j.id=job_attempt.job_id)
+                  AND NOT EXISTS(SELECT 1 FROM job j WHERE j.id=job_attempt.job_id AND j.route LIKE 'hosted:%')
                 """, arguments: [stamp])
         }
         if let settings { try replaceGenerations(settings: settings) }
@@ -1555,7 +1754,7 @@ final class ProcessingQueue {
     /// a live part a missing part is filled in only when the new split has the same parts and
     /// the same line ranges for every live part. Otherwise it waits while a part is in flight,
     /// then restarts the generation whole. Returns false when nothing may be sent now.
-    private func buildGeneration(_ db: Database, job: Job, now stamp: Int64) throws -> Bool {
+    private func buildGeneration(_ db: Database, job: Job, now stamp: Int64, hosted: HostedCloudUsage.RequestLimit? = nil) throws -> Bool {
         var rows = try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? ORDER BY part", arguments: [job.generation]).map(Job.init)
         func failGeneration(_ code: String) throws -> Bool {
             try db.execute(sql: "UPDATE job SET state='failed', error=?, updated_at=? WHERE generation=? AND state IN ('held','queued') AND part<=parts",
@@ -1705,11 +1904,13 @@ final class ProcessingQueue {
         }
         var builder = ExtractionInputBuilder()
         if let estimateTokens { builder.estimateTokens = estimateTokens }
+        if let hosted { builder.tokenLimit = hosted.maxInputTokens }
         let parts: [ExtractionInputBuilder.Part]
         do {
             parts = try builder.build(context, identity: .init(target: job.target, inputRevision: job.inputRev, provider: job.provider, model: job.model, effort: job.effort))
         } catch { return try failGeneration("build_failed") }
         guard parts.first?.key == rows.first(where: { $0.part == 1 })?.key else { return try failGeneration("key_mismatch") }
+        if let hosted, parts.count > hosted.maxParts { return try failGeneration("hosted_too_large") }
         // R28: a generation is frozen as a whole once any part is live. Keys hash no content, so
         // the split itself is compared: the line ranges each live part carries.
         let live = rows.filter { $0.part <= $0.parts && $0.state != "done" && (["sending", "received"].contains($0.state) || $0.requestBody != nil) }
@@ -1761,7 +1962,11 @@ final class ProcessingQueue {
                 request.supportedParameters = model.supportedParameters
                 request.reasoning = model.reasoning
             }
-            let body = try Self.adapter(provider).body(for: request)
+            let body: Data
+            if let hosted {
+                body = try HostedChatWire.body(for: request, maxOutputTokens: hosted.maxOutputTokens)
+                guard body.count <= hosted.maxPartBytes else { return try failGeneration("hosted_too_large") }
+            } else { body = try Self.adapter(provider).body(for: request) }
             let map = String(decoding: try JSONEncoder().encode(part.sourceMap), as: UTF8.self)
             let id: Int64
             if let row = rows.first(where: { $0.part == part.part }) {
@@ -1798,6 +2003,13 @@ final class ProcessingQueue {
             for thread in inputs.threads.sorted() {
                 try db.execute(sql: "INSERT INTO job_input(job_id,thread_id) SELECT ?,id FROM thread WHERE id=?", arguments: [id, thread])
             }
+        }
+        if let hosted {
+            let bodies = try Data.fetchAll(db, sql: "SELECT request_body FROM job WHERE generation=? AND part<=? ORDER BY part",
+                                           arguments: [job.generation, parts.count]).compactMap { $0 }
+            guard bodies.count == parts.count,
+                  let envelope = try? HostedChatWire.envelope(kind: .recap, requestBodies: bodies),
+                  envelope.count <= hosted.maxBodyBytes else { return try failGeneration("hosted_too_large") }
         }
         // Invariant 1: rows past this split are retired, never sent, counted or waited for.
         for row in rows where row.part > parts.count && row.state != "done" {
@@ -1930,7 +2142,7 @@ final class ProcessingQueue {
     /// whose title or gist went in, every source span of every item, every person and topic
     /// named, and the inputs of the run behind each summary and item that went in (R51 a, R57 a),
     /// each written once. Nothing here sends or writes an attempt.
-    private func buildRollup(_ db: Database, job: Job, now stamp: Int64) throws -> Bool {
+    private func buildRollup(_ db: Database, job: Job, now stamp: Int64, hosted: HostedCloudUsage.RequestLimit? = nil) throws -> Bool {
         let rev = try Int64.fetchOne(db, sql: "SELECT rev FROM rollup_input WHERE scope_key=?", arguments: [job.target]) ?? 0
         guard job.inputRev >= rev else {
             try retire(db, generation: job.generation, at: stamp)
@@ -1955,8 +2167,8 @@ final class ProcessingQueue {
         let input = builder.render(material, timeZone: store.timeZone, template: template)
         let estimated = template == nil ? builder.estimateTokens(input)
             : builder.estimateTokens(builder.render(material, timeZone: store.timeZone)) + builder.estimateTokens("\n" + RecapTemplates.allowanceLine)
-        guard estimated <= RollupInputBuilder.tokenLimit else {
-            _ = try fail(db, job, attempts: job.attempts, code: "input_too_large", at: stamp)
+        guard estimated <= (hosted?.maxInputTokens ?? RollupInputBuilder.tokenLimit) else {
+            _ = try fail(db, job, attempts: job.attempts, code: hosted == nil ? "input_too_large" : "hosted_too_large", at: stamp)
             return false
         }
         let schema = try JSONDecoder().decode(ProviderJSON.self, from: Data(RollupContract.schema(job.kind).utf8))
@@ -1967,8 +2179,17 @@ final class ProcessingQueue {
             request.supportedParameters = model.supportedParameters
             request.reasoning = model.reasoning
         }
-        let body = try Self.adapter(provider).body(for: request)
-        let map = String(decoding: try JSONEncoder().encode(material.refs), as: UTF8.self)
+        let body: Data
+        if let hosted {
+            body = try HostedChatWire.body(for: request, maxOutputTokens: hosted.maxOutputTokens)
+            guard body.count <= hosted.maxPartBytes,
+                  let envelope = try? HostedChatWire.envelope(kind: .summary, requestBodies: [body]),
+                  envelope.count <= hosted.maxBodyBytes else {
+                _ = try fail(db, job, attempts: job.attempts, code: "hosted_too_large", at: stamp)
+                return false
+            }
+        } else { body = try Self.adapter(provider).body(for: request) }
+        let map = String(decoding: try JSONEncoder().encode(reason: material.refs), as: UTF8.self)
         var inputs = Inputs()
         for note in material.conversations {
             inputs.spans.insert([note.startTime, note.endTime])

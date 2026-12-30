@@ -44,12 +44,13 @@ actor HostedJobStore {
 
     init(root: URL) { self.root = root }
 
-    func prepare(scope: HostedJobScope, target: HostedJobTarget, kind: HostedJobKind, body: Data) throws -> HostedStoredJob {
-        if let existing = try first(scope: scope, matching: { $0.kind == kind && $0.target == target && $0.replacesExpiredID == nil }) {
+    func prepare(scope: HostedJobScope, target: HostedJobTarget, kind: HostedJobKind, body: Data,
+                 id: UUID = UUID()) throws -> HostedStoredJob {
+        if let existing = try first(scope: scope, matching: { !$0.closed && $0.kind == kind && $0.target == target && $0.replacesExpiredID == nil }) {
             if let stored = existing.body, stored != body { throw Failure.conflictingBody }
             return existing
         }
-        let job = HostedStoredJob(id: UUID(), scope: scope, target: target, kind: kind, replacesExpiredID: nil, body: body)
+        let job = HostedStoredJob(id: id, scope: scope, target: target, kind: kind, replacesExpiredID: nil, body: body)
         try save(job)
         return job
     }
@@ -57,6 +58,13 @@ actor HostedJobStore {
     func read(_ id: UUID, scope: HostedJobScope) throws -> HostedStoredJob? {
         guard let job = try read(at: path(id)), job.scope == scope, job.id == id else { return nil }
         return job
+    }
+
+    func allPendingIDs() throws -> [(id: UUID, scope: HostedJobScope)] {
+        try files().compactMap { file in
+            guard let job = try read(at: file), !job.closed else { return nil }
+            return (job.id, job.scope)
+        }
     }
 
     func pendingIDs(scope: HostedJobScope) throws -> [UUID] {

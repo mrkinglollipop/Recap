@@ -1,0 +1,272 @@
+import XCTest
+import GRDB
+@testable import Recap
+
+/// End-to-end phone-side hosted submission against a fake relay. No real hostname or credential is used.
+@MainActor final class HostedRecapRuntimeTests: XCTestCase {
+    private let configInfo: [String: Any] = [
+        "RecapHostedURL": "https://cloud.example.com",
+        "RecapHostedProcessingDisclosure": "Synthetic disclosure for this test.",
+        "RecapSignInWithApple": true
+    ]
+
+    func testNewConversationRecapUsesTheHostedWireAndAppliesThroughThePhoneQueueWithoutTouchingPersonalKeys() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+        try sandbox.join(joinedAt: t0 - 1_000)
+        let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+        XCTAssertTrue(await sandbox.runtime.owns(job))
+        let processing = FakeProcessingHTTP { _, _ in XCTFail("A hosted recap must not touch the personal-key upload path"); return (Data(), 500, [:]) }
+        let transport = ProcessingTransport(queue: fixture.queue, http: processing, keys: FakeKeys(), pauses: fixture.pauses,
+                                            isOnDeviceOnly: { false }, now: { fixture.now }, hostedRecaps: sandbox.runtime)
+        try await transport.launch()
+        XCTAssertEqual(server.putIDs.count, 1)
+        XCTAssertEqual(server.acks, [])
+        try await transport.launch()
+        XCTAssertEqual(server.putIDs.count, 1)
+        XCTAssertEqual(server.ackOutcomes, ["applied"])
+        XCTAssertTrue(processing.uploads.isEmpty)
+        let jobs = try fixture.jobs(conversation)
+        XCTAssertEqual(jobs.map(\.state), ["done"])
+        XCTAssertEqual(try fixture.items(conversation).map(\.text), ["Hosted fixture recap"])
+        let stored = try fixture.database.queue.read { try Data.fetchOne($0, sql: "SELECT request_body FROM job WHERE id=?", arguments: [jobs[0].id]) }
+        XCTAssertNil(stored, "The phone clears the stored request after apply.")
+        let put = try XCTUnwrap(server.putRequests.first)
+        XCTAssertEqual(put.value(forHTTPHeaderField: "Authorization"), "Bearer hosted-token")
+        let wire = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(put.httpBody)) as? [String: Any])
+        XCTAssertEqual(wire["kind"] as? String, "recap")
+        let requests = try XCTUnwrap(wire["requests"] as? [[String: Any]])
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(Set(requests[0].keys), ["messages", "max_tokens", "response_format"])
+        XCTAssertEqual((requests[0]["messages"] as? [[String: Any]])?.map { $0["role"] as? String }, ["system", "user"])
+        XCTAssertEqual(requests[0]["max_tokens"] as? Int, 8000)
+        let format = try XCTUnwrap(requests[0]["response_format"] as? [String: Any])
+        XCTAssertEqual(format["type"] as? String, "json_schema")
+        let jobID = try XCTUnwrap(UUID(uuidString: server.putIDs[0]))
+        XCTAssertEqual(jobID.uuidString.lowercased(), server.putIDs[0])
+    }
+
+    func testOlderConversationOnDeviceOnlyAndWrongHostStayWithTheEarlierPath() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        let conversation = try fixture.conversation([("Before joining", t0, t0 + 5_000)])
+        try sandbox.join(joinedAt: t0 + 1_000)
+        let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+        XCTAssertFalse(await sandbox.runtime.owns(job), "A conversation that started before joining is never uploaded.")
+        let onDevice = HostedRecapRuntime(queue: fixture.queue, configuration: sandbox.configuration, membershipStore: sandbox.membership,
+                                          jobStore: sandbox.jobs, http: server, now: { fixture.now }, onDeviceOnly: { true })
+        XCTAssertFalse(await onDevice.owns(job))
+        XCTAssertTrue(server.requests.isEmpty)
+    }
+
+    func testSummaryJobForNewConversationsUsesSummaryAllowanceAndApplies() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+        try sandbox.join(joinedAt: t0 - 1_000)
+        let recap = try XCTUnwrap(try fixture.jobs(conversation).first)
+        try await sandbox.runtime.submit(recap, settings: { fixture.settings })
+        try await sandbox.runtime.reconcile()
+        let itemIDs = try fixture.database.queue.read { try Int64.fetchAll($0, sql: "SELECT id FROM item ORDER BY id") }
+        let itemRef = "i\(try XCTUnwrap(itemIDs.first))"
+        server.dayResult = #"{"paragraph":"Fixture day.","remember":[],"sections":[{"title":"Fixture","lines":[{"text":"A hosted day line.","items":["#(itemRef)"]}]}]}"#
+        let day: String = try XCTUnwrap(try fixture.database.queue.read { try String.fetchOne($0, sql: "SELECT day FROM conversation WHERE id=?", arguments: [conversation]) })
+        let revision = try fixture.database.queue.read { db in
+            try Int64.fetchOne(db, sql: "SELECT rev FROM rollup_input WHERE scope_key=?", arguments: [day]) ?? 0
+        }
+        try fixture.database.queue.write { db in
+            try ExtractionJobs.queue(db, kind: "day", target: day, rev: revision, reason: "stale", settings: fixture.settings.forKind("day"), now: fixture.now)
+        }
+        let dayJob = try XCTUnwrap(try fixture.database.queue.read { db in
+            try Row.fetchAll(db, sql: "SELECT * FROM job WHERE kind='day' AND target=? AND state='queued'", arguments: [day]).map(ProcessingQueue.Job.init).first
+        })
+        XCTAssertTrue(await sandbox.runtime.owns(dayJob))
+        try await sandbox.runtime.submit(dayJob, settings: { fixture.settings })
+        try await sandbox.runtime.reconcile()
+        XCTAssertEqual(server.ackOutcomes, ["applied", "applied"])
+        XCTAssertTrue(server.putKinds.contains("summary"))
+        let summary = try XCTUnwrap(try fixture.database.queue.read { db in
+            try String.fetchOne(db, sql: "SELECT body FROM summary WHERE scope='day' AND scope_key=?", arguments: [day])
+        })
+        XCTAssertTrue(summary.contains("A hosted day line."))
+    }
+
+    func testALostPutReplyIsRecoveredByTheSameIDWithoutResending() async throws {
+        let fixture = try QueueFixture(onDisk: true)
+        let server = FakeHostedServer()
+        server.putBehavior = .storeThenLoseReply
+        let sandbox = try Sandbox(fixture: fixture, server: server, onDisk: true)
+        let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+        try sandbox.join(joinedAt: t0 - 1_000)
+        let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+        _ = await sandbox.runtime.submit(job, settings: { fixture.settings })
+        XCTAssertEqual(server.putIDs.count, 1)
+        XCTAssertEqual(server.ackOutcomes, [])
+        // A new process loads the same reservation from disk and looks up the original ID.
+        let reopened = HostedJobStore(root: sandbox.jobRoot)
+        let resumed = HostedRecapRuntime(queue: fixture.queue, configuration: sandbox.configuration, membershipStore: sandbox.membership,
+                                         jobStore: reopened, http: server, now: { fixture.now })
+        await resumed.reconcile()
+        XCTAssertEqual(server.putIDs.count, 1, "A lost admission reply never starts a second ID.")
+        XCTAssertEqual(server.ackOutcomes, ["applied"])
+        XCTAssertEqual(try fixture.items(conversation).map(\.text), ["Hosted fixture recap"])
+    }
+
+    func testOnlyTheAPIsProperNotFoundAllowsTheSameIDBytesToBeSentAgainAfterBackoff() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        server.putBehavior = .loseWithoutAdmission
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+        try sandbox.join(joinedAt: t0 - 1_000)
+        let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+        _ = await sandbox.runtime.submit(job, settings: { fixture.settings })
+        XCTAssertEqual(server.putIDs.count, 1)
+        await sandbox.runtime.reconcile()
+        XCTAssertEqual(server.putIDs.count, 1, "Lookup is required before any replay, and the same-ID backoff has not elapsed.")
+        fixture.now += 16_000
+        await sandbox.runtime.reconcile()
+        XCTAssertEqual(server.putIDs.count, 2)
+        XCTAssertEqual(server.putIDs[0], server.putIDs[1])
+        XCTAssertEqual(server.putRequests[0].httpBody, server.putRequests[1].httpBody, "The stored request bytes are identical.")
+        await sandbox.runtime.reconcile()
+        XCTAssertEqual(server.putIDs.count, 2)
+        XCTAssertEqual(server.ackOutcomes, ["applied"])
+        XCTAssertEqual(try fixture.items(conversation).map(\.text), ["Hosted fixture recap"])
+    }
+
+    func testAGeneric404DoesNotResendTheJobAndIsNotTreatedAsAdmissionAbsence() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        server.putBehavior = .loseWithoutAdmission
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+        try sandbox.join(joinedAt: t0 - 1_000)
+        let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+        _ = await sandbox.runtime.submit(job, settings: { fixture.settings })
+        server.lookupBehavior = .proxy404
+        fixture.now += 16_000
+        await sandbox.runtime.reconcile()
+        XCTAssertEqual(server.putIDs.count, 1, "A proxy 404 only leads to lookup, never a second PUT.")
+        server.lookupBehavior = .normal
+        await sandbox.runtime.reconcile()
+        XCTAssertEqual(server.putIDs.count, 2, "The proper API 404 then allows the same ID after the backoff.")
+    }
+
+    @MainActor private final class Sandbox {
+        let configuration: HostedCloudConfiguration
+        let membership: HostedCloudMembershipStore
+        let jobs: HostedJobStore
+        let jobRoot: URL
+        let runtime: HostedRecapRuntime
+        let fixture: QueueFixture
+        init(fixture: QueueFixture, server: FakeHostedServer, onDisk: Bool = false) throws {
+            configuration = try XCTUnwrap(HostedCloudConfiguration(info: [
+                "RecapHostedURL": "https://cloud.example.com", "RecapHostedProcessingDisclosure": "Synthetic disclosure.", "RecapSignInWithApple": true]))
+            membership = HostedCloudMembershipStore(items: FakeArchiveSecItems())
+            jobRoot = FileManager.default.temporaryDirectory.appendingPathComponent("hosted-jobs-\(UUID().uuidString)", isDirectory: true)
+            jobs = HostedJobStore(root: jobRoot)
+            self.fixture = fixture
+            runtime = HostedRecapRuntime(queue: fixture.queue, configuration: configuration, membershipStore: membership,
+                                         jobStore: jobs, http: server, now: { fixture.now })
+        }
+        deinit { try? FileManager.default.removeItem(at: jobRoot) }
+        func join(joinedAt: Int64) throws {
+            try membership.save(HostedCloudMembership(origin: configuration.origin,
+                session: AccountSession(token: "hosted-token", accountID: "fixture-account", appleUser: "fixture-sub", created: true),
+                joinedAt: joinedAt, active: true))
+        }
+    }
+}
+
+final class FakeHostedServer: AccountHTTPTransport, @unchecked Sendable {
+    enum PutBehavior { case normal, storeThenLoseReply, loseWithoutAdmission }
+    enum LookupBehavior { case normal, proxy404 }
+    var putBehavior: PutBehavior = .normal
+    var lookupBehavior: LookupBehavior = .normal
+    var putIDs: [String] = []
+    var putRequests: [URLRequest] = []
+    var putKinds: [String] = []
+    var ackOutcomes: [String] = []
+    private var jobs: [String: (body: Data, kind: String, state: String, result: String)] = [:]
+    var dayResult = #"{"paragraph":"Fixture day.","remember":[],"sections":[]}"#
+    var requests: [URLRequest] = []
+    private let lock = NSLock()
+
+    private func capped(_ request: URLRequest, status: Int, body: String, type: String = "application/json") -> (Data, URLResponse) {
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": type])!
+        return (Data(body.utf8), response)
+    }
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        let path = request.url!.path
+        let method = request.httpMethod ?? "GET"
+        requests.append(request)
+        if path == "/v1/hosted/usage" {
+            return capped(request, status: 200, body: usageJSON)
+        }
+        if path.hasPrefix("/v1/hosted/jobs/") {
+            let pieces = path.split(separator: "/").map(String.init)
+            let id = pieces[3]
+            if method == "PUT" {
+                putIDs.append(id); putRequests.append(request)
+                let body = request.httpBody ?? Data()
+                let object = try JSONSerialization.jsonObject(with: body) as? [String: Any]
+                let kind = object?["kind"] as? String ?? ""
+                putKinds.append(kind)
+                switch putBehavior {
+                case .loseWithoutAdmission:
+                    putBehavior = .normal
+                    throw URLError(.timedOut)
+                case .storeThenLoseReply:
+                    putBehavior = .normal
+                    if jobs[id] == nil { jobs[id] = (body, kind, "queued", kind == "recap" ? recapResult : dayResult) }
+                    throw URLError(.networkConnectionLost)
+                case .normal:
+                    if let existing = jobs[id] {
+                        guard existing.body == body else { return capped(request, status: 409, body: #"{"error":"idempotency-conflict"}"#) }
+                        return capped(request, status: 200, body: jobJSON(id: id, kind: existing.kind, state: "queued"))
+                    }
+                    jobs[id] = (body, kind, "queued", kind == "recap" ? recapResult : dayResult)
+                    return capped(request, status: 202, body: jobJSON(id: id, kind: kind, state: "queued"))
+                }
+            }
+            if method == "GET", pieces.count == 4 {
+                guard let job = jobs[id] else {
+                    if lookupBehavior == .proxy404 { return capped(request, status: 404, body: "Not Found", type: "text/html") }
+                    return capped(request, status: 404, body: #"{"error":"hosted-job-not-found"}"#)
+                }
+                jobs[id]?.state = "ready"
+                return capped(request, status: 200, body: jobJSON(id: id, kind: job.kind, state: "ready"))
+            }
+            if method == "GET", pieces.count == 6, pieces[4] == "result", pieces[5] == "1" {
+                guard let job = jobs[id], job.state == "ready" else { return capped(request, status: 409, body: #"{"error":"result-not-ready"}"#) }
+                let escaped = String(decoding: try JSONEncoder().encode(job.result), as: UTF8.self)
+                return capped(request, status: 200, body: #"{"choices":[{"message":{"content":#(escaped)},"finish_reason":"stop"}]}"#)
+            }
+            if method == "POST", pieces.count == 5, pieces[4] == "ack" {
+                let object = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
+                ackOutcomes.append(object?["outcome"] as? String ?? "")
+                return capped(request, status: 204, body: "")
+            }
+            if method == "DELETE" {
+                return capped(request, status: 200, body: #"{"job":{"job_id":"#(id)","kind":null,"state":"cancelled","part_count":0,"error":null,"expires_at_ms":null}}"#)
+            }
+        }
+        return capped(request, status: 404, body: #"{"error":"not-found"}"#)
+    }
+
+    private var recapResult: String {
+        extraction(items: [XItem(text: "Hosted fixture recap")])
+    }
+    private var usageJSON: String {
+        #"{"features":["audio","recap","ask","summary"],"stop_reason":null,"request_limits":{"recap":{"max_body_bytes":16777216,"max_part_bytes":131072,"max_input_tokens":32768,"max_output_tokens":8192,"max_parts":64},"summary":{"max_body_bytes":1048576,"max_part_bytes":65536,"max_input_tokens":16384,"max_output_tokens":4096,"max_parts":1}},"audio":{"used":0,"reserved":0,"limit":216000000,"reset_at_ms":1800000000000},"recap":{"used":0,"reserved":0,"limit":300,"reset_at_ms":1800000000000},"ask":{"used":0,"reserved":0,"limit":300,"reset_at_ms":1800000000000},"summary":{"used":0,"reserved":0,"limit":400,"reset_at_ms":null}}"#
+    }
+    private func jobJSON(id: String, kind: String, state: String) -> String {
+        #"{"job":{"job_id":"#(id)","kind":"#(kind)","state":"#(state)","part_count":1,"error":null,"expires_at_ms":1900000000000}}"#
+    }
+}

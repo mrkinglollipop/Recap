@@ -88,6 +88,8 @@ struct ExtractionInputBuilder {
     enum BuildError: Error { case contextTooLarge, unsplittableLine, invalidSource }
     /// R109: default heuristic; P6 may inject a model-specific per-line estimator.
     var estimateTokens: (String) -> Int = { ($0.utf8.count + 2) / 3 }
+    /// The hosted relay advertises a lower per-request input limit; ordinary builds keep the default.
+    var tokenLimit = Self.tokenLimit
     static let tokenLimit = 120_000
     /// ULB1: the note that no line of the transcript has a speaker label, in one place. An import
     /// without voice recognition says it in its SOURCE line; a pendant conversation in which no voice
@@ -268,7 +270,7 @@ struct ExtractionInputBuilder {
         let budgeted = context.template == nil && context.note == nil ? prefix
             : header.filter { !$0.hasPrefix(RecapTemplates.promptLabel) && !$0.hasPrefix(RecapTemplates.contextLabel) }.joined(separator: "\n")
         let baseTokens = estimateTokens(staticPrefix + budgeted) + allowance
-        guard baseTokens < Self.tokenLimit else { throw BuildError.contextTooLarge }
+        guard baseTokens < tokenLimit else { throw BuildError.contextTooLarge }
 
         // Cache escaped text, clocks and estimates once. Global c-id widths bound the
         // shorter ids assigned when a later part starts again at c1. Per-line rounded
@@ -292,7 +294,7 @@ struct ExtractionInputBuilder {
                 pauses[index] = "[pause \(Self.duration(line.startTime - latestEnd))" + (slept > 0 ? "; mic asleep \(Self.duration(slept))" : "") + "]\n"
             }
             let tokens = estimateTokens("\n" + pauses[index] + "[c\(index + 1)\(rendered)")
-            guard tokens < Self.tokenLimit - baseTokens else { throw BuildError.unsplittableLine }
+            guard tokens < tokenLimit - baseTokens else { throw BuildError.unsplittableLine }
             tokenSums.append(tokenSums.last! + tokens)
             if index > 0 { gaps[index] = Double(line.startTime) - Double(latestEnd) }
             latestEnd = max(latestEnd, line.endTime)
@@ -316,8 +318,8 @@ struct ExtractionInputBuilder {
         if lines.isEmpty { ranges.append(0..<0) }
         // Import amendment (scope-import, Chunks): an import has no gaps to cut at, so an over-limit
         // import is cut at the speaker turn nearest an even division, falling back to R112's split.
-        if context.source != nil, !lines.isEmpty, size(0..<lines.count) >= Self.tokenLimit,
-           let turnRanges = Self.turnSplit(lines: lines, tokenSums: tokenSums, size: size) {
+        if context.source != nil, !lines.isEmpty, size(0..<lines.count) >= tokenLimit,
+           let turnRanges = Self.turnSplit(lines: lines, tokenSums: tokenSums, size: size, limit: tokenLimit) {
             ranges = turnRanges
         }
         var lower = ranges.isEmpty ? 0 : lines.count
@@ -328,7 +330,7 @@ struct ExtractionInputBuilder {
         // R112: a sliding budget window and a monotonic gap queue. Each endpoint
         // advances once, so even equal gaps take linear work, with later ties winning.
         while lower < lines.count {
-            while upper < lines.count && size(lower..<(upper + 1)) < Self.tokenLimit { upper += 1 }
+            while upper < lines.count && size(lower..<(upper + 1)) < tokenLimit { upper += 1 }
             guard upper > lower else { throw BuildError.unsplittableLine }
             if upper == lines.count {
                 ranges.append(lower..<upper)
@@ -365,7 +367,7 @@ struct ExtractionInputBuilder {
     /// parts upward, cut k goes at the candidate whose token prefix is nearest k·total/n (ties to
     /// the earlier), strictly after the previous cut; the first n whose parts all fit wins. nil
     /// when none does.
-    private static func turnSplit(lines: [ProcessingStore.TranscriptLine], tokenSums: [Int], size: (Range<Int>) -> Int) -> [Range<Int>]? {
+    private static func turnSplit(lines: [ProcessingStore.TranscriptLine], tokenSums: [Int], size: (Range<Int>) -> Int, limit: Int) -> [Range<Int>]? {
         let count = lines.count
         guard count > 1 else { return nil }
         let labels = lines.map { SpeakerLabels.splitLabel($0.text)?.name }
@@ -373,9 +375,9 @@ struct ExtractionInputBuilder {
         let candidates = turns.isEmpty ? Array(1..<count) : turns
         // No n can fit when a run between two neighbouring candidates (or an edge) is too big alone.
         let bounds = [0] + candidates + [count]
-        guard zip(bounds, bounds.dropFirst()).allSatisfy({ size($0..<$1) < tokenLimit }) else { return nil }
+        guard zip(bounds, bounds.dropFirst()).allSatisfy({ size($0..<$1) < limit }) else { return nil }
         let total = tokenSums[count]
-        var n = max(2, (total + tokenLimit - 1) / tokenLimit)
+        var n = max(2, (total + limit - 1) / limit)
         while n <= candidates.count + 1 {
             var cuts: [Int] = []
             for k in 1..<n {
@@ -398,7 +400,7 @@ struct ExtractionInputBuilder {
             if cuts.count == n - 1 {
                 let edges = [0] + cuts + [count]
                 let ranges = zip(edges, edges.dropFirst()).map { $0..<$1 }
-                if ranges.allSatisfy({ size($0) < tokenLimit }) { return ranges }
+                if ranges.allSatisfy({ size($0) < limit }) { return ranges }
             }
             n += 1
         }
