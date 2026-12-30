@@ -542,10 +542,12 @@ The server can transcribe recordings and label speakers, so the phone does less 
 
 1. Make sure `/etc/recap/recap.env` has `RECAP_RELEASE` set to the full 40-character commit you built the server image from (step 3.4), `RECAP_PUBLIC_URL=https://recap.yourdomain.com` (just the scheme and host, no path or port), and `RECAP_PROCESSING_MASTER_KEY_FILE=/run/recap-secrets/processing_master.key` (already in the example). If you set anything, run `dc up -d --force-recreate service`.
 
-   If `/etc/recap/secrets/processing_master.key` does not exist yet (for example on a server set up before this step), create it with the server image and copy it off the server with step 3.11 (replace `RELEASE` with the full commit):
+   If `/etc/recap/secrets/processing_master.key` does not exist yet (for example on a server set up before this step), create it with the server image and copy it off the server with step 3.11 (replace `RELEASE` with the full commit). The secrets folder is normally mode `0500`, so open it for writing first and close it again:
 
    ```sh
+   chmod 0700 /etc/recap/secrets
    docker run --rm --network none --user 10001:10001 -v /etc/recap/secrets:/keys --entrypoint python recap-server:RELEASE -m recap_server.processing.keys generate --out /keys/processing_master.key
+   chmod 0500 /etc/recap/secrets
    ```
 
 2. Run the worker script as root from the checkout. It builds `recap-worker:RELEASE`, downloads about 1.3 GB of models to `/srv/recap-models` if they are not there yet (checked against pinned SHA-256 hashes), starts the worker and checks it. Later runs verify the models and skip the download.
