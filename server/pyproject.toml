@@ -9,8 +9,8 @@ dependencies = [
     "cryptography>=43",
     "httpx[http2]>=0.27",
     "mcp>=2.3.0",
-    "numpy==2.5.4",  # API vector scoring; model inference has its own isolated environment.
-    "webauthn==3.0.1",
+    "numpy==2.5.5",  # API vector scoring; model inference has its own isolated environment.
+    "webauthn==3.1.0",
 ]
 
 [project.optional-dependencies]
@@ -18,12 +18,12 @@ dependencies = [
 # Not installed in the API image: deploy/server.Dockerfile syncs without extras.
 worker = [
     "sherpa-onnx==1.13.8",
-    "sherpa-onnx-core==1.13.8",  # the wheels need it; their lock metadata does not say so
-    "onnxruntime==1.31.1",  # the phone-identical fingerprints and grouping (recap_worker/voiceprint.py, grouping.py)
+    "sherpa-onnx-core==2.0.4",  # the wheels need it; their lock metadata does not say so
+    "onnxruntime==1.32.0",  # the phone-identical fingerprints and grouping (recap_worker/voiceprint.py, grouping.py)
 ]
 # Host-only benchmark/sample tooling. PyAV and its FFmpeg libraries do not belong in the worker image.
 benchmark = [
-    "av==19.0.2",
+    "av==19.1.0",
 ]
 
 [dependency-groups]
