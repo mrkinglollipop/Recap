@@ -6,8 +6,8 @@ file has `"kinds": ["voices"]` and its own name, token and key. Speech and voice
 
 1. The worker decodes the segment as usual. If a voice agent has polled within `relay.SEEN_FRESH_MS`, is ready and is not
    paused, the worker seals a request to its key: the uploaded Opus log, forgotten ranges and segment start and end.
-2. The agent (a separate program, not included in this repository) claims and decodes it with `opuslog`, checks the clock, runs
-   `diarize.diarize` with the pinned `PackageVoices` models, and seals the resulting batches.
+2. The agent (a separate program, not included in this repository) claims and decodes it with `opuslog`, checks
+   the clock, runs `diarize.diarize` with the pinned `PackageVoices` models, and seals the resulting batches.
 3. The worker checks the pipeline, segmentation and fingerprint model (including the pinned file's hash), batch
    boundaries, turn bounds and that each fingerprint has 256 finite numbers. It applies its own stamp and recomputes
    mixed turns so the result does not depend on which machine ran the model.

@@ -11,8 +11,9 @@ How a span travels (the worker has no network; the relay Mac has no inbound port
 1. `cloud_asr.CloudSpeech` hands each span to `Chain`. If a relay agent has asked for work in the last `SEEN_FRESH_MS`,
    is ready and is not paused, `RelayClient` seals the span's WAV to its key. The `stt_relay_task` row holds the sealed
    audio and the public half of a one-use reply key pair.
-2. The agent (a separate program, not included in this repository) long-polls `POST /v1/stt-relay/claim` with its token, opens the audio,
-   transcribes it, seals `{text, words, model}` to the reply key and posts it to `/v1/stt-relay/result`.
+2. The agent (a separate program, not included in this repository) long-polls `POST /v1/stt-relay/claim` with its
+   token, opens the audio, transcribes it, seals `{text, words, model}` to the reply key and posts it to
+   `/v1/stt-relay/result`.
 3. The worker opens the reply, deletes the row and processes the words as it does the cloud provider's reply
    (`cloud_asr.CloudSpeech._timed`).
 
