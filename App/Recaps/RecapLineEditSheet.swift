@@ -70,7 +70,7 @@ struct RecapLineEditSheet: View {
                         Text(target.moment.map { "What Was Said · \(RecapSummary.chipTime($0))" } ?? "What Was Said")
                     }
                 }
-                if let fix {
+                if let fix = fix?.matching(text) {
                     Section {
                         Toggle(isOn: $fixTranscript) {
                             VStack(alignment: .leading, spacing: 2) {
@@ -106,7 +106,7 @@ struct RecapLineEditSheet: View {
                 let prefix = target.lead ?? ""
                 let typed = !prefix.isEmpty && text.hasPrefix(prefix) ? String(text.dropFirst(prefix.count)) : text
                 let shown = String(target.text.dropFirst(prefix.count))
-                let found = await editor.transcriptFix(line, from: shown, to: typed)
+                let found = await editor.transcriptFix(line, from: shown, to: typed, replacementText: text)
                 guard !Task.isCancelled else { return }
                 fix = found
             }
@@ -118,7 +118,7 @@ struct RecapLineEditSheet: View {
     private func save() {
         guard changed else { dismiss(); return }
         saving = true
-        let chosen = text, transcript = fixTranscript ? fix : nil
+        let chosen = text, transcript = fixTranscript ? fix?.matching(text) : nil
         Task {
             let saved: Bool
             switch target.kind {

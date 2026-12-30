@@ -62,6 +62,43 @@ final class RecapLineEditTests: XCTestCase {
         XCTAssertEqual(try hint(), hintBefore)
     }
 
+    func testSuggestionForPreviousWordingCannotCorrectTranscriptOnImmediateSave() throws {
+        let f = try QueueFixture()
+        let cid = try f.conversation([("Meet Jon at noon", t0, t0 + 5_000)])
+        try f.extract(cid, extraction(items: [XItem(text: "Meet Jon at noon")]))
+        let uid = try XCTUnwrap(f.items(cid).first?.uid)
+        let line = try XCTUnwrap(f.database.queue.read { try RecapLineEdit.line($0, uid: uid) })
+        let previous = try XCTUnwrap(f.database.queue.read {
+            try RecapLineEdit.transcriptFix($0, line: line, to: "Meet John at noon")
+        })
+        // Done is still available while the next suggestion is waiting for the typing pause.
+        let receipt = try XCTUnwrap(edit(f, uid, "Meet Joan at noon", fix: previous))
+        XCTAssertEqual(try f.items(cid).first?.text, "Meet Joan at noon")
+        XCTAssertNil(receipt.correctionID)
+        XCTAssertEqual(try f.rows("SELECT text FROM transcript_chunk").first?["text"] as String?, "Meet Jon at noon")
+    }
+
+    func testBodySuggestionBindsToFullEditorTextIncludingGeneratedLead() throws {
+        let f = try QueueFixture()
+        let cid = try f.conversation([("Meet Jon at noon", t0, t0 + 5_000)])
+        try f.extract(cid, extraction(items: [XItem(text: "Meet Jon at noon")]))
+        let uid = try XCTUnwrap(f.items(cid).first?.uid)
+        let line = try XCTUnwrap(f.database.queue.read { try RecapLineEdit.line($0, uid: uid) })
+        let full = "Jon: Meet John at noon"
+        let fix = try XCTUnwrap(f.database.queue.read {
+            try RecapLineEdit.transcriptFix($0, line: line, from: "Meet Jon at noon", to: "Meet John at noon", replacementText: full)
+        })
+        XCTAssertNotNil(fix.matching(full))
+        XCTAssertNil(fix.matching("Meet John at noon"))
+        XCTAssertNil(fix.matching("Jon: Meet John at noon!"), "Even an edit outside the corrected words invalidates the suggestion")
+        let receipt = try XCTUnwrap(edit(f, uid, full, fix: fix))
+        XCTAssertNotNil(receipt.correctionID)
+        XCTAssertEqual(try f.rows("SELECT text FROM transcript_chunk").first?["text"] as String?, "Meet John at noon")
+        XCTAssertNil(try f.database.queue.read {
+            try RecapLineEdit.transcriptFix($0, line: line, from: "Meet Jon at noon", to: "Vendor: Meet Jon at noon", replacementText: "Vendor: Meet Jon at noon")
+        }, "Changing only a generated lead must not correct spoken words")
+    }
+
     func testSummaryEditIsKeptByARewrite() throws {
         let f = try QueueFixture()
         let cid = try f.conversation([("We planned the kitchen", t0, t0 + 4_000)])

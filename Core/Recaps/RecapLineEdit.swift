@@ -36,11 +36,14 @@ struct RecapLineEdit {
 
     /// The same words fixed in what was said.
     struct TranscriptFix: Equatable {
+        /// The exact edit this suggestion was made for, before trimming or storage.
+        let replacementText: String
         let chunkID: Int64
         let oldWords: String
         let newWords: String
         /// The transcript line as it reads now (speaker label left off).
         let line: String
+        func matching(_ text: String) -> TranscriptFix? { replacementText == text ? self : nil }
     }
 
     struct Receipt: Equatable {
@@ -100,10 +103,10 @@ struct RecapLineEdit {
 
     /// The transcript fix to offer for this edit, when the replaced words were said near the line. `old` is the line
     /// as the sheet showed it (names as the recap shows them), which is what the owner typed over.
-    static func transcriptFix(_ db: Database, line: Line, from old: String? = nil, to newText: String) throws -> TranscriptFix? {
+    static func transcriptFix(_ db: Database, line: Line, from old: String? = nil, to newText: String, replacementText: String? = nil) throws -> TranscriptFix? {
         guard let spoken = line.spoken, let changed = changedWords(from: old ?? line.text, to: newText),
               let found = try TranscriptCorrections.line(db, conversation: line.conversationID, holding: changed.old, near: spoken) else { return nil }
-        return TranscriptFix(chunkID: found.chunkID, oldWords: changed.old, newWords: changed.new, line: found.text)
+        return TranscriptFix(replacementText: replacementText ?? newText, chunkID: found.chunkID, oldWords: changed.old, newWords: changed.new, line: found.text)
     }
 
     /// Edits the line in the caller's transaction. nil when the text is unchanged (nothing to undo).
@@ -121,7 +124,7 @@ struct RecapLineEdit {
         let undo = try ClaudeEdits.apply(item, key: key, db: db, database: database, at: stamp)
         try ClaudeEdits.journal(db, key: key, item: item, at: stamp, by: by)
         var correction: Int64?
-        if let fix {
+        if let fix = fix?.matching(text) {
             // The recap line already says the new words, so the transcript fix must not raise "Recap out of date".
             try keepingUpdateHint(db, conversationID: current.conversationID) {
                 try TranscriptCorrections.apply(db, conversation: current.conversationID, chunkID: fix.chunkID, oldWords: fix.oldWords,
@@ -188,10 +191,10 @@ struct RecapLineEdit {
         let database = database
         return try await Task.detached(priority: .userInitiated) { try database.queue.read { db in try Self.line(db, uid: uid) } }.value
     }
-    func transcriptFix(_ line: Line, from old: String, to newText: String) async -> TranscriptFix? {
+    func transcriptFix(_ line: Line, from old: String, to newText: String, replacementText: String? = nil) async -> TranscriptFix? {
         let database = database
         let found: TranscriptFix? = await Task.detached(priority: .userInitiated) { () -> TranscriptFix? in
-            do { return try database.queue.read { db in try Self.transcriptFix(db, line: line, from: old, to: newText) } } catch { return nil }
+            do { return try database.queue.read { db in try Self.transcriptFix(db, line: line, from: old, to: newText, replacementText: replacementText) } } catch { return nil }
         }.value
         return found
     }
