@@ -339,7 +339,9 @@ def create_app(config: Config, *, clock=None, free_bytes=None, free_inodes=None,
 
     @app.exception_handler(Failure)
     async def _failure(_request, failure: Failure):
-        headers = {'Retry-After': RETRY_AFTER} if failure.status == 503 else None
+        headers = {'Retry-After': RETRY_AFTER} if failure.status == 503 else {}
+        if _request.url.path.startswith('/v1/hosted/'):
+            headers['Cache-Control'] = 'no-store'
         return JSONResponse(failure.body(), status_code=failure.status, headers=headers)
 
     @app.exception_handler(RequestValidationError)
@@ -403,6 +405,8 @@ def create_app(config: Config, *, clock=None, free_bytes=None, free_inodes=None,
 
     objects.register(app, ctx)
     auth.register(app, ctx)
+    from . import hosted_usage
+    hosted_usage.register(app, ctx)
     me.register(app, ctx)
     mirror.register(app, ctx)
     semantic_routes.register(app, ctx)
