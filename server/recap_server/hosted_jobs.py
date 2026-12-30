@@ -1,0 +1,385 @@
+"""Durable, writer-scoped hosted recap and summary jobs."""
+import asyncio
+import hashlib
+import logging
+import uuid
+from dataclasses import dataclass, field
+
+from fastapi import Request
+from fastapi.responses import JSONResponse, Response
+from starlette.concurrency import run_in_threadpool
+
+from . import hosted_delete, hosted_invites, hosted_meter, hosted_provider, registry, writers
+from .config import DAY_MS, HOUR_MS
+from .errors import Failure, busy, invalid, not_found, not_writer
+from .objects import sessions_header
+from .processing import first_recap_requests, keys
+
+PATH = '/v1/hosted/jobs'
+REQUEST_MS = 72 * HOUR_MS
+RESULT_MS = 7 * DAY_MS
+SEND_MS = 2 * 60 * 1000
+PARTS = frozenset(str(i) for i in range(1, 65))
+LOG = logging.getLogger(__name__)
+NO_STORE = {'Cache-Control': 'no-store'}
+
+
+def _uuid(raw, name='job_id'):
+    try:
+        if str(uuid.UUID(raw)) == raw:
+            return raw
+    except (ValueError, AttributeError, TypeError):
+        pass
+    raise invalid(name)
+
+
+def _unknown():
+    return Failure(404, 'hosted-job-not-found')
+
+
+def _job(conn, account, job):
+    row = conn.execute('SELECT kind,state,part_count,error,expires_at,digest,scope_id,outcome FROM hosted_job '
+                       'WHERE account_id=? AND id=?', (account, job)).fetchone()
+    return dict(zip(('kind', 'state', 'part_count', 'error', 'expires_at_ms', 'digest', 'scope', 'outcome'), row)) if row else None
+
+
+def _view(row, job):
+    return {'job': {'job_id': job, **{name: row[name] for name in
+                                    ('kind', 'state', 'part_count', 'error', 'expires_at_ms')}}}
+
+
+def _gate(conn, ctx, request):
+    session, account = ctx.authenticate(conn, sessions_header(request))
+    if hosted_invites.enrolled_at(conn, account) is None:
+        raise not_found()
+    if not writers.is_writer(conn, account, session):
+        raise not_writer()
+    return account
+
+
+def release_unsent(conn, account, job=None):
+    """Drop only holds for work proven never dispatched; callers may now erase its owning rows."""
+    clause = '' if job is None else ' AND j.id=?'
+    params = (account,) if job is None else (account, job)
+    parts = conn.execute(
+        'SELECT j.kind,j.id,p.part FROM hosted_job j JOIN hosted_job_part p '
+        'ON p.account_id=j.account_id AND p.job_id=j.id WHERE j.account_id=? '
+        'AND p.request IS NOT NULL AND p.send_id IS NULL' + clause, params,  # noqa: S608 -- clause is fixed
+    ).fetchall()
+    for kind, job_id, part in parts:
+        hosted_meter.settle_cost(conn, account, kind, job_id, part, cost_microusd=0)
+
+
+def _finish(conn, account, job, row, state, *, error=None, outcome=None):
+    release_unsent(conn, account, job)
+    hosted_meter.settle_usage(conn, account, row['kind'], job, applied=outcome == 'applied')
+    # Leave an already-dispatched send's identifier for late cost settlement, not for payload recovery.
+    conn.execute('UPDATE hosted_job_part SET request=NULL,result=NULL WHERE account_id=? AND job_id=?', (account, job))
+    conn.execute('UPDATE hosted_job SET state=?,error=?,outcome=? WHERE account_id=? AND id=?',
+                 (state, error, outcome, account, job))
+
+
+def _expire(conn, account, job, row, now):
+    state = row['state']
+    if state in ('sending', 'uncertain'):
+        active = conn.execute(
+            'SELECT 1 FROM hosted_job_part p JOIN hosted_job_charge c ON c.id=p.send_id '
+            'WHERE p.account_id=? AND p.job_id=? AND c.deadline>?', (account, job, now),
+        ).fetchone()
+        if not active or row['expires_at_ms'] <= now:
+            _finish(conn, account, job, row, 'failed', error='send-unconfirmed')
+    elif state == 'ready' and row['expires_at_ms'] <= now:
+        _finish(conn, account, job, row, 'expired', error='result-expired')
+    elif state == 'queued' and row['expires_at_ms'] <= now:
+        _finish(conn, account, job, row, 'expired', error='request-expired')
+
+
+def _lookup(conn, account, job, now):
+    row = _job(conn, account, job)
+    if row is None:
+        raise _unknown()
+    _expire(conn, account, job, row, now)
+    return _job(conn, account, job)
+
+
+def _admit(conn, ctx, account, job, raw):
+    now, config = ctx.now(), ctx.config
+    digest = hashlib.sha256(raw).hexdigest()
+    row = _job(conn, account, job)
+    if row is not None:
+        if row['digest'] is not None and row['digest'] != digest:
+            raise Failure(409, 'idempotency-conflict')
+        if row['digest'] is None:  # DELETE won the race. Bind the ID but do not admit work.
+            conn.execute('UPDATE hosted_job SET digest=? WHERE account_id=? AND id=?', (digest, account, job))
+        return 200, _view(_lookup(conn, account, job, now), job)
+    if not config.hosted_enabled:
+        raise Failure(503, 'hosted-disabled')
+    payload = registry.body(raw)
+    if not {'kind', 'requests'} <= payload.keys() or payload.keys() - {'kind', 'requests', 'replaces_expired_job_id'}:
+        raise invalid('body')
+    kind, requests = payload['kind'], payload['requests']
+    if not isinstance(kind, str) or kind not in hosted_provider.LIMITS:
+        raise invalid('kind')
+    limit = hosted_provider.limits_for(config)[kind]
+    if len(raw) > limit['max_body_bytes']:
+        raise Failure(413, 'too-large')
+    if not isinstance(requests, list) or not 1 <= len(requests) <= limit['max_parts']:
+        raise invalid('requests')
+    prepared = [hosted_provider.prepare(request, limit) for request in requests]
+    previous = None
+    if 'replaces_expired_job_id' in payload:
+        previous = _uuid(payload['replaces_expired_job_id'], 'replaces_expired_job_id')
+        replaced = _lookup(conn, account, previous, now)
+        if replaced['kind'] != kind or replaced['state'] != 'expired' or replaced['error'] != 'result-expired':
+            raise invalid('replaces_expired_job_id')
+        if conn.execute('SELECT 1 FROM hosted_job WHERE account_id=? AND replacement_for=?',
+                        (account, previous)).fetchone():
+            raise Failure(409, 'replacement-exists')
+    upstream = hosted_provider.configured(config)
+    if upstream is None:
+        raise Failure(503, 'hosted-disabled')
+    costs = {i: upstream.cost(limit['max_input_tokens'], cap) for i, (_, cap) in enumerate(prepared, 1)}
+    # Context.run commits deliberate refusals so an expired predecessor is refunded even if the new job is refused.
+    # Scope, key, meter and job themselves must either all commit or all roll back.
+    conn.execute('SAVEPOINT hosted_job_admission')
+    try:
+        scope = hosted_delete.storage_account(conn, account, now_ms=now)
+        try:
+            cipher = keys.account_key(conn, config, scope, now_ms=now)
+        except keys.Unavailable:
+            raise Failure(503, 'hosted-disabled') from None
+        reserved = hosted_meter.reserve_parts(conn, config, account, kind, job, units=1, costs=costs, now_ms=now)
+        if len(reserved) != len(costs):
+            raise Failure(409, 'idempotency-conflict')
+        conn.execute('INSERT INTO hosted_job(account_id,id,scope_id,digest,kind,state,part_count,expires_at,'
+                     "replacement_for,upstream,created_at) VALUES (?,?,?,?,?,'queued',?,?,?,?,?)",
+                     (account, job, scope, digest, kind, len(prepared), now + REQUEST_MS, previous, upstream.signature, now))
+        conn.executemany('INSERT INTO hosted_job_part(account_id,job_id,part,request) VALUES (?,?,?,?)',
+                         [(account, job, i, cipher.encrypt(content)) for i, (content, _) in enumerate(prepared, 1)])
+    except Exception:
+        conn.execute('ROLLBACK TO hosted_job_admission')
+        raise
+    finally:
+        conn.execute('RELEASE hosted_job_admission')
+    return 202, _view(_job(conn, account, job), job)
+
+
+def _result(conn, ctx, account, job, num):
+    row = _lookup(conn, account, job, ctx.now())
+    if row['state'] in ('acknowledged', 'expired', 'cancelled'):
+        raise Failure(410, 'result-expired')
+    if row['state'] != 'ready':
+        raise Failure(409, row['error'] or 'result-not-ready')
+    part = conn.execute('SELECT result FROM hosted_job_part WHERE account_id=? AND job_id=? AND part=?',
+                        (account, job, num)).fetchone()
+    if part is None:
+        raise _unknown()
+    cipher = keys.account_key(conn, ctx.config, row['scope'], create=False)
+    return {'choices': [{'message': {'content': cipher.decrypt(part[0]).decode()}, 'finish_reason': 'stop'}]}
+
+
+def _cancel(conn, account, job, now):
+    row = _job(conn, account, job)
+    if row is None:
+        conn.execute("INSERT INTO hosted_job(account_id,id,state,created_at) VALUES (?,?,'cancelled',?)", (account, job, now))
+    else:
+        row = _lookup(conn, account, job, now)
+        if row['state'] in ('ready', 'sending', 'uncertain', 'queued'):
+            _finish(conn, account, job, row, 'cancelled')
+    return _view(_job(conn, account, job), job)
+
+
+def _ack(conn, account, job, raw, now):
+    payload = registry.body(raw)
+    if payload.keys() != {'outcome'}:
+        raise invalid('body')
+    outcome = payload['outcome']
+    if outcome not in ('applied', 'discarded'):
+        raise invalid('outcome')
+    row = _lookup(conn, account, job, now)
+    if row['state'] == 'acknowledged':
+        if row['outcome'] == outcome:
+            return
+        raise Failure(409, 'idempotency-conflict')
+    if row['state'] in ('expired', 'cancelled'):
+        raise Failure(410, 'result-expired')
+    if row['state'] != 'ready':
+        raise Failure(409, row['error'] or 'result-not-ready')
+    _finish(conn, account, job, row, 'acknowledged', outcome=outcome)
+
+
+def register(app, ctx):
+    uploads = asyncio.Semaphore(2)
+
+    async def run(request, work):
+        def tx(conn):
+            account = _gate(conn, ctx, request)
+            return work(conn, account, _uuid(request.path_params['job_id']))
+        return await run_in_threadpool(ctx.run, tx)
+
+    @app.put(PATH + '/{job_id}')
+    async def admit(request: Request):
+        await run(request, lambda conn, account, job: None)
+        if uploads.locked():
+            raise busy()
+        async with uploads:
+            body_limit = min(ctx.config.hosted_job_body_bytes, hosted_provider.MAX_BODY)
+            raw = await first_recap_requests.read_envelope(request, 90, limit=body_limit, idle_seconds=15)
+            status, body = await run(request, lambda conn, account, job: _admit(conn, ctx, account, job, raw))
+        return JSONResponse(body, status_code=status, headers=NO_STORE)
+
+    @app.get(PATH + '/{job_id}')
+    async def get(request: Request):
+        body = await run(request, lambda conn, account, job: _view(_lookup(conn, account, job, ctx.now()), job))
+        return JSONResponse(body, headers=NO_STORE)
+
+    @app.get(PATH + '/{job_id}/result/{part}')
+    async def get_result(request: Request):
+        part = request.path_params['part']
+        def result(conn, account, job):
+            if part not in PARTS:
+                raise invalid('part')
+            return _result(conn, ctx, account, job, int(part))
+        body = await run(request, result)
+        return JSONResponse(body, headers=NO_STORE)
+
+    @app.delete(PATH + '/{job_id}')
+    async def cancel(request: Request):
+        body = await run(request, lambda conn, account, job: _cancel(conn, account, job, ctx.now()))
+        return JSONResponse(body, headers=NO_STORE)
+
+    @app.post(PATH + '/{job_id}/ack')
+    async def acknowledge(request: Request):
+        raw = await request.body()
+        await run(request, lambda conn, account, job: _ack(conn, account, job, raw, ctx.now()))
+        return Response(status_code=204, headers=NO_STORE)
+
+
+@dataclass(frozen=True)
+class Dispatch:
+    account: str
+    job: str
+    part: int
+    send_id: str
+    body: bytes = field(repr=False)
+
+
+def _sweep(conn, now):
+    conn.execute('DELETE FROM hosted_job_charge WHERE deadline<=?', (now,))
+    rows = conn.execute(
+        "SELECT account_id,id FROM hosted_job WHERE (state IN ('queued','ready') AND expires_at<=?) "
+        "OR (state IN ('sending','uncertain') AND (expires_at<=? OR NOT EXISTS (SELECT 1 FROM hosted_job_part p "
+        'JOIN hosted_job_charge c ON c.id=p.send_id WHERE p.account_id=hosted_job.account_id AND p.job_id=hosted_job.id)))',
+        (now, now),
+    ).fetchall()
+    for account, job in rows:
+        _expire(conn, account, job, _job(conn, account, job), now)
+
+
+def sweep(ctx):
+    return ctx.run(lambda conn: _sweep(conn, ctx.now()))
+
+
+def _claim(conn, ctx, upstream):
+    now = ctx.now()
+    _sweep(conn, now)
+    if upstream is None or not ctx.config.hosted_enabled:
+        return None
+    spent, held = conn.execute('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total WHERE one=1').fetchone()
+    # Equality is safe: every admitted part already has a hold. A lowered ceiling pauses dispatch too.
+    if spent + held > ctx.config.hosted_budget_microusd:
+        return None
+    row = conn.execute(
+        'SELECT j.account_id,j.id,j.scope_id,p.part,p.request,s.ceiling_microusd FROM hosted_job j '
+        'JOIN hosted_job_part p ON p.account_id=j.account_id AND p.job_id=j.id '
+        'JOIN hosted_spend_reservation s ON s.account_id=j.account_id AND s.feature=j.kind '
+        "AND s.operation_id=j.id AND s.part=p.part WHERE j.state='queued' AND j.upstream=? "
+        'AND p.request IS NOT NULL AND p.send_id IS NULL AND s.cost_microusd IS NULL '
+        'ORDER BY j.created_at,j.id,p.part LIMIT 1', (upstream.signature,),
+    ).fetchone()
+    if row is None:
+        return None
+    account, job, scope, part, request, ceiling = row
+    try:
+        cipher = keys.account_key(conn, ctx.config, scope, create=False)
+    except keys.Unavailable:
+        return None  # Paused until restored; request expiry still runs.
+    if cipher is None:
+        return None
+    body = cipher.decrypt(request)
+    send_id = str(uuid.uuid4())
+    conn.execute('INSERT INTO hosted_job_charge(id,ceiling,deadline) VALUES (?,?,?)', (send_id, ceiling, now + SEND_MS))
+    conn.execute('UPDATE hosted_job_part SET send_id=?,request=NULL WHERE account_id=? AND job_id=? AND part=?',
+                 (send_id, account, job, part))
+    conn.execute("UPDATE hosted_job SET state='sending' WHERE account_id=? AND id=?", (account, job))
+    return Dispatch(account, job, part, send_id, body)
+
+
+def _complete(conn, ctx, dispatch, reply):
+    """A late reply may settle anonymous cost. It cannot persist after deletion or cancellation."""
+    account, job, part, send_id = dispatch.account, dispatch.job, dispatch.part, dispatch.send_id
+    charge = conn.execute('SELECT ceiling FROM hosted_job_charge WHERE id=?', (send_id,)).fetchone()
+    if charge is None:
+        return
+    row = _job(conn, account, job)
+    current = row is not None and conn.execute(
+        'SELECT 1 FROM hosted_job_part WHERE account_id=? AND job_id=? AND part=? AND send_id=?',
+        (account, job, part, send_id),
+    ).fetchone() is not None
+    if reply.cost is not None:
+        if current:
+            hosted_meter.settle_cost(conn, account, row['kind'], job, part, cost_microusd=reply.cost)
+        else:
+            conn.execute('UPDATE hosted_spend_total SET spent_microusd=spent_microusd+?,'
+                         'reserved_microusd=reserved_microusd-? WHERE one=1', (reply.cost, charge[0]))
+    if reply.error != 'send-unconfirmed':
+        conn.execute('DELETE FROM hosted_job_charge WHERE id=?', (send_id,))
+    if not current or row['state'] != 'sending':
+        return
+    if reply.error == 'send-unconfirmed':
+        conn.execute("UPDATE hosted_job SET state='uncertain' WHERE account_id=? AND id=?", (account, job))
+        return
+    if ctx.now() >= row['expires_at_ms']:
+        _finish(conn, account, job, row, 'failed', error='send-unconfirmed')
+        return
+    if reply.error is not None:
+        _finish(conn, account, job, row, 'failed', error=reply.error)
+        return
+    try:
+        cipher = keys.account_key(conn, ctx.config, row['scope'], create=False)
+    except keys.Unavailable:
+        cipher = None
+    sealed = cipher.encrypt(reply.content.encode('utf-8')) if cipher is not None else None
+    if sealed is None:
+        _finish(conn, account, job, row, 'failed', error='provider-invalid-reply')
+        return
+    conn.execute('UPDATE hosted_job_part SET result=? WHERE account_id=? AND job_id=? AND part=?',
+                 (sealed, account, job, part))
+    pending = conn.execute('SELECT 1 FROM hosted_job_part WHERE account_id=? AND job_id=? AND request IS NOT NULL',
+                           (account, job)).fetchone()
+    if pending:
+        conn.execute("UPDATE hosted_job SET state='queued' WHERE account_id=? AND id=?", (account, job))
+    else:
+        conn.execute("UPDATE hosted_job SET state='ready',expires_at=? WHERE account_id=? AND id=?",
+                     (ctx.now() + RESULT_MS, account, job))
+
+
+def tick(ctx, *, send=None):
+    """Spend a persisted receipt before any network call; do not retry a previously started send."""
+    upstream = hosted_provider.configured(ctx.config) if ctx.config.hosted_enabled else None
+    dispatch = ctx.run(lambda conn: _claim(conn, ctx, upstream))
+    if dispatch is None:
+        return False
+    reply = (send or hosted_provider.send)(upstream, dispatch.body)
+    ctx.run(lambda conn: _complete(conn, ctx, dispatch, reply))
+    return True
+
+
+async def worker(ctx):
+    while True:
+        try:
+            if await run_in_threadpool(tick, ctx):
+                continue
+        except Exception as error:  # A committed send remains fenced; the receipt expires on the next pass.
+            LOG.error('hosted relay pass failed: %s', type(error).__name__)
+        await asyncio.sleep(1)

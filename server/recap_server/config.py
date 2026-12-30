@@ -148,6 +148,12 @@ class Config:
     hosted_ask_limit: int = 300
     hosted_summary_limit: int = 400
     hosted_budget_microusd: int = 0
+    hosted_job_body_bytes: int = 1_000_000  # Default reverse-proxy limit for /v1/*.
+    hosted_endpoint: str = ''
+    hosted_model: str = ''
+    hosted_key_file: Path | None = field(default=None, repr=False)
+    hosted_input_per_million: int | None = None  # Microusd per million input tokens.
+    hosted_output_per_million: int | None = None
     apple_nonce_ms: int = APPLE_NONCE_MS
     apple_nonce_max: int = APPLE_NONCE_MAX
     apple_token_max_age_ms: int = APPLE_TOKEN_MAX_AGE_MS
@@ -271,6 +277,9 @@ class Config:
             raise SystemExit('RECAP_HOSTED must be on or off.')
         settings.update(
             hosted_enabled=hosted == 'on',
+            hosted_endpoint=env.get('RECAP_HOSTED_ENDPOINT', ''),
+            hosted_model=env.get('RECAP_HOSTED_MODEL', ''),
+            hosted_key_file=Path(env['RECAP_HOSTED_KEY_FILE']) if env.get('RECAP_HOSTED_KEY_FILE') else None,
             apple_audience=env.get('RECAP_APPLE_AUDIENCE') or APPLE_AUDIENCE,
             new_apple_accounts=new_apple_accounts == 'on',
             passkey_rp_id=env.get('RECAP_PASSKEY_RP_ID') or 'localhost',
@@ -280,13 +289,16 @@ class Config:
             server_keys_file=Path(env['RECAP_SERVER_KEYS_FILE']) if env.get('RECAP_SERVER_KEYS_FILE') else None,
         )
         for field_name in ('hosted_audio_limit_ms', 'hosted_recap_limit', 'hosted_ask_limit',
-                           'hosted_summary_limit', 'hosted_budget_microusd'):
+                           'hosted_summary_limit', 'hosted_budget_microusd', 'hosted_job_body_bytes',
+                           'hosted_input_per_million', 'hosted_output_per_million'):
             name = 'RECAP_' + field_name.upper()
             if name in env:
                 raw = env[name].strip()
                 if not (raw.isascii() and raw.isdigit() and len(raw) <= 18):
                     raise SystemExit(f'{name} must be a nonnegative integer (at most 18 digits).')
                 settings[field_name] = int(raw)
+        if not 1 <= settings.get('hosted_job_body_bytes', 1_000_000) <= 16 * 1024**2:
+            raise SystemExit('RECAP_HOSTED_JOB_BODY_BYTES must be between 1 and 16777216.')
         if env.get('RECAP_PROCESSING_MASTER_KEY_FILE'):
             settings['processing_master_key_file'] = Path(env['RECAP_PROCESSING_MASTER_KEY_FILE'])
         if env.get('RECAP_FIRST_RECAP_PILOT_ACCOUNT'):

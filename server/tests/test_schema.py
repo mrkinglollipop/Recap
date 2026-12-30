@@ -13,7 +13,8 @@ from recap_server.config import Config
 
 # Not account-owned, and no foreign key to `account`, on purpose (001's header says why).
 NOT_ACCOUNT_OWNED = {'server', 'rate_limit', 'deletion_log', 'file_purge', 'oauth_client',
-                     'apple_revoke', 'apple_notification', 'hosted_invite', 'hosted_spend_total', 'hosted_deletion_receipt'}
+                     'apple_revoke', 'apple_notification', 'hosted_invite', 'hosted_spend_total', 'hosted_deletion_receipt',
+                     'hosted_job_charge'}
 # processing_purge outlives the account (it names files and objects still to remove); processing_worker_state is the
 # worker's one row (cloud processing contract 5.4).
 # stt_relay_task holds a sealed span without an account identifier. The worker deletes its row; the API sweeps
@@ -60,7 +61,7 @@ def test_the_tables_are_2_1s_plus_server_file_purge_and_apple_nonce_and_all_stri
                                      'footnote_voice', 'footnote_voice_operation', 'footnote_claim_check',
                                      'hosted_invite', 'hosted_enrollment', 'hosted_spend_total',
                                      'hosted_usage_reservation', 'hosted_spend_reservation', 'hosted_deletion_receipt',
-                                     'hosted_deletion_active'} | BOOKKEEPING | MIRROR_TABLES | PROCESSING_TABLES
+                                     'hosted_deletion_active', 'hosted_job', 'hosted_job_part', 'hosted_job_charge'} | BOOKKEEPING | MIRROR_TABLES | PROCESSING_TABLES
     strict = {row[1] for row in conn.execute('PRAGMA table_list') if row[5]}
     assert names <= strict
     conn.close()
@@ -94,6 +95,8 @@ def _fill(conn, account_id, session_id):
     conn.execute('INSERT INTO hosted_deletion_receipt(receipt_hash) VALUES (?)', (receipt,))
     conn.execute('INSERT INTO hosted_deletion_active(account_id,receipt_hash) VALUES (?,?)', (account_id, receipt))
     conn.execute('INSERT INTO hosted_enrollment(account_id, enrolled_at) VALUES (?, 1)', (account_id,))
+    conn.execute("INSERT INTO hosted_job(account_id,id,state,created_at) VALUES (?,'job','cancelled',1)", (account_id,))
+    conn.execute("INSERT INTO hosted_job_part(account_id,job_id,part) VALUES (?,'job',1)", (account_id,))
     conn.execute('INSERT INTO hosted_usage_reservation(account_id,feature,operation_id,units,reserved_at) '
                  "VALUES (?,'recap','fixture',1,1)", (account_id,))
     conn.execute('INSERT INTO hosted_spend_reservation(account_id,feature,operation_id,part,ceiling_microusd) '

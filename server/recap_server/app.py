@@ -101,6 +101,8 @@ class BodyLimit:
     async def __call__(self, scope, receive, send):
         if scope['type'] != 'http' or object_put(scope):
             return await self.app(scope, receive, send)
+        if scope.get('method') == 'PUT' and re.fullmatch(r'/v1/hosted/jobs/[^/]+', scope['path']):
+            return await self.app(scope, receive, send)  # Authenticate before reading the bounded job body.
         if scope['path'] == first_recap_requests.PREFIX or scope['path'].startswith(first_recap_requests.PREFIX + '/'):
             # These handlers authenticate the pilot writer before reading their own bounded bodies.
             return await self.app(scope, receive, send)
@@ -274,11 +276,14 @@ def create_app(config: Config, *, clock=None, free_bytes=None, free_inodes=None,
     if config.server_keys_file is not None:
         ctx.passkey_rate_key = ctx.apple_tokens.keys().rate_key()
 
+    from . import hosted_jobs
+
     async def maintenance():
         while True:
             await asyncio.sleep(config.maintenance_seconds)
             # Hydration reserves against the same Capacity as uploads, so the two together keep the disk floor.
             for work in (lambda: deletion.run_due(config, storage, now_ms=clock.now_ms(), capacity=capacity),
+                         lambda: hosted_jobs.sweep(ctx),
                          ctx.apple_tokens.retry, lambda: phone_diagnostics.sweep(config, clock.now_ms()),
                          lambda: first_recaps.maintain(config, clock.now_ms()),
                          lambda: first_recap_requests.maintain(config, clock.now_ms()),
@@ -317,6 +322,8 @@ def create_app(config: Config, *, clock=None, free_bytes=None, free_inodes=None,
         voices_route.app = mcp_endpoint.http_app(voices_server, ctx, path=footnote_voices.PATH)
         tasks = [asyncio.create_task(maintenance()), asyncio.create_task(wakes()),
                  asyncio.create_task(semantic_backfill(semantic_engine))]
+        if ctx.config.hosted_enabled:
+            tasks.append(asyncio.create_task(hosted_jobs.worker(ctx)))
         try:
             async with mcp_server.session_manager.run(), voices_server.session_manager.run():
                 yield
@@ -408,6 +415,7 @@ def create_app(config: Config, *, clock=None, free_bytes=None, free_inodes=None,
     from . import hosted_delete, hosted_usage
     hosted_usage.register(app, ctx)
     hosted_delete.register(app, ctx)
+    hosted_jobs.register(app, ctx)
     me.register(app, ctx)
     mirror.register(app, ctx)
     semantic_routes.register(app, ctx)
