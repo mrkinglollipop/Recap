@@ -11,10 +11,11 @@ import UIKit
     var checks = 0
     var authorizations = 0
     var nonces: [String] = []
+    var credentialUser = "fixture-sub"
     func authorize(nonce: String, anchor: UIWindow) async throws -> AppleAccountCredential {
         authorizations += 1; nonces.append(nonce)
         if let error { throw error }
-        return AppleAccountCredential(user: "fixture-sub", identityToken: "fixture-identity", authorizationCode: "fixture-code")
+        return AppleAccountCredential(user: credentialUser, identityToken: "fixture-identity", authorizationCode: "fixture-code")
     }
     func credentialState(user: String) async throws -> AppleAccountState {
         checks += 1

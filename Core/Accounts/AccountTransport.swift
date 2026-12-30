@@ -7,6 +7,17 @@ struct AppleSignInBody: Encodable {
     let user: String
     let authorizationCode: String
     let deviceLabel: String
+    /// Present only during invitation enrollment. Ordinary sign-in requests keep the same JSON they always had.
+    let inviteCode: String?
+
+    init(identityToken: String, nonce: String, user: String, authorizationCode: String, deviceLabel: String, inviteCode: String? = nil) {
+        self.identityToken = identityToken
+        self.nonce = nonce
+        self.user = user
+        self.authorizationCode = authorizationCode
+        self.deviceLabel = deviceLabel
+        self.inviteCode = inviteCode
+    }
 }
 struct AppleSignInReply: Decodable { let token: String; let accountId: String; let created: Bool }
 
@@ -42,7 +53,7 @@ private final class NoAccountRedirects: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }
-enum AccountError: Error { case response, signupsClosed, expiredNonce, missingCredential, cancelled, differentAccount, unavailable, busy, invalidName }
+enum AccountError: Error { case response, signupsClosed, inviteInvalid, deletionInProgress, expiredNonce, missingCredential, cancelled, differentAccount, unavailable, busy, invalidName }
 
 struct RecapAccountTransport: AccountTransport {
     private struct SignInFailure: Decodable { let error: String }
@@ -60,9 +71,11 @@ struct RecapAccountTransport: AccountTransport {
         if let token { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
         let (data, response) = try await http.data(for: request)
         guard let response = response as? HTTPURLResponse else { throw AccountError.response }
-        if path == "v1/auth/apple", response.statusCode == 401,
-           (try? JSONDecoder().decode(SignInFailure.self, from: data))?.error == "apple-signups-closed" {
-            throw AccountError.signupsClosed
+        if path == "v1/auth/apple", (response.statusCode == 401 || response.statusCode == 409) {
+            let error = (try? JSONDecoder().decode(SignInFailure.self, from: data))?.error
+            if response.statusCode == 401 && error == "apple-signups-closed" { throw AccountError.signupsClosed }
+            if response.statusCode == 401 && error == "invite-invalid" { throw AccountError.inviteInvalid }
+            if response.statusCode == 409 && error == "deletion-in-progress" { throw AccountError.deletionInProgress }
         }
         guard (200..<300).contains(response.statusCode) || (method == "DELETE" && response.statusCode == 401) else { throw AccountError.response }
         return data

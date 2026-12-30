@@ -1,0 +1,115 @@
+import Foundation
+import GRDB
+import Security
+@testable import Recap
+import XCTest
+
+@MainActor final class HostedEnrollmentTests: XCTestCase {
+    private let info: [String: Any] = [
+        "RecapHostedURL": "https://cloud.example.com",
+        "RecapHostedProcessingDisclosure": "Synthetic disclosure for this test.",
+        "RecapSignInWithApple": true
+    ]
+
+    func testInvitedSignInStoresMembershipAndLeavesThePhoneLibraryAndKeysUntouched() async throws {
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
+        let f = try Fixture()
+        try f.db.queue.write { db in
+            try db.execute(sql: "INSERT INTO conversation(id,start_time,end_time,day,state) VALUES(41,900,950,'1970-01-01','closed')")
+        }
+        try KeyStore(secItems: f.items).save("fixture-personal-key", for: .openrouter)
+        let settings = try AccountSettings(database: f.db)
+        settings.set(true, forKey: "processing.onDeviceOnly")
+        let joined = try await f.model.joinHosted(code: "  Invite-AbC\n", anchor: UIWindow(), configuration: configuration)
+        XCTAssertTrue(joined.active)
+        XCTAssertEqual(joined.origin, configuration.origin)
+        XCTAssertEqual(joined.session.accountID, "fixture-account")
+        XCTAssertGreaterThan(joined.joinedAt, 950)
+        XCTAssertEqual(f.remote.bodies.last?.inviteCode, "Invite-AbC")
+        XCTAssertEqual(try HostedCloudMembershipStore(items: f.items).read(), joined)
+        XCTAssertEqual(try AccountSessionStore(items: f.items).read()?.accountID, "fixture-account")
+        XCTAssertEqual(try KeyStore(secItems: f.items).read(for: .openrouter), "fixture-personal-key")
+        XCTAssertTrue(settings.bool(forKey: "processing.onDeviceOnly"))
+        XCTAssertEqual(try f.db.queue.read { try Int.fetchAll($0, sql: "SELECT id FROM conversation") }, [41])
+    }
+
+    func testInvalidInvitationLeavesNoSessionOrMembership() async throws {
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
+        let f = try Fixture()
+        f.remote.error = AccountError.inviteInvalid
+        do {
+            _ = try await f.model.joinHosted(code: "Fixture-Code", anchor: UIWindow(), configuration: configuration)
+            XCTFail("An invalid code must refuse the join.")
+        } catch let failure as HostedCloudJoinFailure {
+            XCTAssertEqual(failure, .invalidInvitation)
+        }
+        XCTAssertNil(f.model.session)
+        XCTAssertNil(try AccountSessionStore(items: f.items).read())
+        XCTAssertNil(try HostedCloudMembershipStore(items: f.items).read())
+    }
+
+    func testExistingProfileOrSignedInAccountRefusesBeforeApple() async throws {
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
+        let f = try Fixture()
+        try f.db.queue.write { db in
+            try db.execute(sql: "INSERT INTO profile(id,uid,display_name,color,created_at,account_id,upload_on_cellular) VALUES(1,'uid','Name','Cyan',1,'fixture-account',1)")
+        }
+        do {
+            _ = try await f.model.joinHosted(code: "Fixture-Code", anchor: UIWindow(), configuration: configuration)
+            XCTFail("An existing profile must refuse the join.")
+        } catch let failure as HostedCloudJoinFailure {
+            XCTAssertEqual(failure, .existingSetup)
+        }
+        XCTAssertEqual(f.apple.authorizations, 0)
+        XCTAssertTrue(f.remote.bodies.isEmpty)
+    }
+
+    func testSigningBackIntoTheSameAccountRefreshesTheHostedBearerOnly() async throws {
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
+        let f = try Fixture()
+        let original = HostedCloudMembership(origin: configuration.origin, session: AccountSession(token: "old", accountID: "fixture-account", appleUser: "fixture-sub", created: false),
+                                             joinedAt: 1000, active: false)
+        try HostedCloudMembershipStore(items: f.items).save(original)
+        await f.model.signIn(anchor: UIWindow())
+        let refreshed = try XCTUnwrap(HostedCloudMembershipStore(items: f.items).read())
+        XCTAssertEqual(refreshed.session.token, "fixture-session")
+        XCTAssertEqual(refreshed.joinedAt, 1000)
+        XCTAssertFalse(refreshed.active, "Signing in does not rejoin after leaving.")
+    }
+
+    func testInviteWireIsOnlyAddedWhenPresentAndInvitationErrorsAreDistinct() async throws {
+        let http = FakeAccountHTTP()
+        http.responses = [(200, #"{"token":"fixture","accountId":"fixture","created":true}"#),
+                          (401, #"{"error":"invite-invalid"}"#),
+                          (409, #"{"error":"deletion-in-progress"}"#)]
+        let transport = RecapAccountTransport(baseURL: URL(string: "https://cloud.example.com")!, http: http)
+        let ordinary = AppleSignInBody(identityToken: "i", nonce: "n", user: "u", authorizationCode: "c", deviceLabel: "iPhone")
+        let invited = AppleSignInBody(identityToken: "i", nonce: "n", user: "u", authorizationCode: "c", deviceLabel: "iPhone", inviteCode: "Fixture")
+        _ = try await transport.signIn(ordinary)
+        let first = try XCTUnwrap(JSONSerialization.jsonObject(with: http.requests[0].httpBody!) as? [String: String])
+        XCTAssertNil(first["inviteCode"])
+        for (body, expected): (AppleSignInBody, AccountError) in [(invited, .inviteInvalid), (invited, .deletionInProgress)] {
+            do { _ = try await transport.signIn(body); XCTFail("Expected refusal") }
+            catch let error as AccountError {
+                switch (error, expected) {
+                case (.inviteInvalid, .inviteInvalid), (.deletionInProgress, .deletionInProgress): break
+                default: XCTFail("Wrong refusal: \(error)")
+                }
+            }
+        }
+    }
+
+    @MainActor private struct Fixture {
+        let db: RecapDatabase
+        let items = FakeArchiveSecItems()
+        let remote = FakeAccountTransport()
+        let apple = FakeAccountApple()
+        let model: AccountCoordinator
+        init() throws {
+            db = try RecapDatabase(path: ":memory:")
+            let defaults = UserDefaults(suiteName: "hosted-" + UUID().uuidString)!
+            model = AccountCoordinator(database: db, sessions: AccountSessionStore(items: items), profileKeys: KeychainStore(secItems: items),
+                                       transport: remote, apple: apple, defaults: defaults, hostedMembership: HostedCloudMembershipStore(items: items))
+        }
+    }
+}
