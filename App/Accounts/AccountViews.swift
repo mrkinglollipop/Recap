@@ -144,10 +144,10 @@ struct AccountSetupView: View {
             Button { recordWithoutAccount() } label: {
                 Text("Use Without an Account").multilineTextAlignment(.center)
                     .frame(maxWidth: .infinity, minHeight: 50).contentShape(.rect)
-            }.buttonStyle(.borderedProminent).accessibilityIdentifier("account.useWithoutAccount")
+            }.buttonStyle(.borderedProminent)
         } else {
             Button("Use Without an Account") { recordWithoutAccount() }
-                .buttonStyle(.bordered).frame(minHeight: 44).accessibilityIdentifier("account.useWithoutAccount")
+                .buttonStyle(.bordered).frame(minHeight: 44)
         }
     }
     private func recordWithoutAccount() {
