@@ -201,6 +201,54 @@ struct HomeStatusRow: View {
     }
 }
 
+/// Empty Home: the direct route to the existing Imports screen, for someone without a pendant.
+struct HomeEmptyImportRow: View {
+    let open: () -> Void
+    var body: some View {
+        Button(action: open) {
+            HStack(spacing: RecapSpacing.medium) {
+                Image(systemName: "square.and.arrow.down")
+                    .foregroundStyle(Color.accentColor).accessibilityHidden(true)
+                Text(HomeEmptyStart.importTitle).foregroundStyle(Color.accentColor)
+                    .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                HomeChevron()
+            }
+            .frame(maxWidth: .infinity, minHeight: RecapStyle.minimumTapTarget, alignment: .leading)
+            .contentShape(.rect)
+        }.buttonStyle(.plain)
+            .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel(HomeEmptyStart.importTitle)
+            .accessibilityHint("Opens Imports")
+            .accessibilityIdentifier(HomeEmptyStart.importIdentifier)
+            .accessibilityAction { open() }
+    }
+}
+
+/// Empty Home: the one line on what recaps need, with the link that opens AI Settings, while neither Apple's model nor a key can write one.
+struct HomeEmptyRecapHelp: View {
+    let openSettings: () -> Void
+    var body: some View {
+        VStack(alignment: .leading, spacing: RecapSpacing.medium) {
+            Text(HomeEmptyStart.recapHelp).font(.footnote).foregroundStyle(.recapQuiet)
+                .fixedSize(horizontal: false, vertical: true)
+            Button(action: openSettings) {
+                HStack(spacing: RecapSpacing.small) {
+                    Image(systemName: "gearshape").accessibilityHidden(true)
+                    Text(HomeEmptyStart.aiSettings)
+                    Spacer(minLength: 0)
+                }
+                .font(.callout)
+                .frame(maxWidth: .infinity, minHeight: RecapStyle.minimumTapTarget, alignment: .leading)
+                .contentShape(.rect)
+            }.buttonStyle(.plain)
+                .foregroundStyle(Color.accentColor)
+                .accessibilityIdentifier(HomeEmptyStart.aiSettingsIdentifier)
+        }
+    }
+}
+
 /// The items of Home's ⋯ menu, in order: Select, Day Summaries, Hidden (with its count), Import, Settings.
 /// Its own view so a render test can show the entry points; offscreen hosting cannot open a Menu.
 struct HomeMoreMenuItems: View {

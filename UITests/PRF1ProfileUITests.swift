@@ -8,7 +8,7 @@ final class PRF1ProfileUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-F5AskScenario", "pt1a", "-RecapSampleData", "YES", "-processing.onDeviceOnly", "YES"]
         app.launch()
-        let later = app.buttons["Set Up Later"]
+        let later = app.buttons["Use Without an Account"]
         if later.waitForExistence(timeout: 5) { later.tap() }
         let item = app.buttons["People"].firstMatch
         XCTAssertTrue(item.waitForExistence(timeout: 15), app.debugDescription)

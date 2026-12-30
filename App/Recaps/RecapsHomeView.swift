@@ -108,6 +108,7 @@ private struct StoredRecapsHome: View {
                    status: HomeStatusWording.transcription(status: model.status, busy: model.busy, seconds: homeStatus.seconds) ?? "",
                    warning: model.recapWarning, processingPause: homeStatus.processingPause,
                    pendantProblem: homeStatus.pendantProblem, accountNotice: homeStatus.accountNotice,
+                   needsRecapHelp: homeStatus.needsRecapHelp,
                    transcriptionProgress: model.transcriptionProgress, overallTranscription: model.overallTranscription, transcriptionBusy: model.transcriptionIsRunning, transcriptionWaitReason: model.transcriptionWaitReason, transcriptionAudioTime: model.transcriptionAudioTime,
                    dayPage: .stored(day), onDelete: { try await model.deleteRecap($0, ranges: $1) },
                    fixer: .shared, hiddenCount: model.hiddenCount, sharedSidebarState: $sidebarState, allConversations: model.allConversations)
@@ -152,6 +153,7 @@ private struct HomeStatusSessionRefresh: ViewModifier {
             .onReceive(stateChanges) { _ in Task { await homeStatus.refresh() } }
             .onReceive(warningChanges) { _ in Task { await homeStatus.refresh() } }
             .onReceive(batteryChanges) { _ in Task { await homeStatus.refresh() } }
+            .onReceive(NotificationCenter.default.publisher(for: ProviderSettings.didChange)) { _ in Task { await homeStatus.refresh() } }
     }
     private var stateChanges: AnyPublisher<Void, Never> {
         CaptureRuntime.shared.session?.$state.dropFirst().map { _ in () }.eraseToAnyPublisher()
@@ -177,6 +179,8 @@ struct RecapsList: View {
     var processingPause: String?
     var pendantProblem: String?
     var accountNotice: String?
+    /// Empty Home's line on what recaps need, while no Apple model is ready and no AI key is saved.
+    var needsRecapHelp = false
     var transcriptionProgress: [SegmentTranscriptionProgress] = []
     var overallTranscription: TranscriptionProgress?
     var transcriptionBusy = true
@@ -486,6 +490,12 @@ struct RecapsList: View {
         settingsTarget = SettingsTarget(page: .imports, request: settingsRequest)
         openSettings()
     }
+    /// Empty Home's link opens AI Settings directly.
+    private func openAISettings() {
+        settingsRequest += 1
+        settingsTarget = SettingsTarget(page: .ai, request: settingsRequest)
+        openSettings()
+    }
     private func openIncomingImport() {
         guard !sample, library == nil, sidebarState.wrappedValue.consumeImportRequest(importRouter.request) else { return }
         pendant = false
@@ -630,6 +640,13 @@ struct RecapsList: View {
                 let plan = prepareSidebarList()
                 ScrollViewReader { proxy in
                     List(selection: listSelection) { RecapRows {
+                        if !selecting, emptyHomeStart {
+                            Section {
+                                HomeEmptyImportRow(open: openImports)
+                            } footer: {
+                                Text(HomeEmptyStart.noPendantNeed)
+                            }
+                        }
                         if !selecting, let notice = homeNotice {
                             Section {
                                 HomeStatusRow(notice: notice, openPendant: { pendant = true }, openSettings: openSettings)
@@ -637,6 +654,12 @@ struct RecapsList: View {
                                     HomeStatusRow(notice: key, identifier: "recaps.status.add-key",
                                                   openPendant: { pendant = true }, openSettings: openSettings)
                                 }
+                            }
+                        }
+                        if !selecting, emptyHomeStart, needsRecapHelp {
+                            Section {
+                                HomeEmptyRecapHelp(openSettings: openAISettings)
+                                    .listRowBackground(Color.clear)
                             }
                         }
                         // At accessibility sizes Library follows the days, so conversations show first.
@@ -769,6 +792,8 @@ struct RecapsList: View {
     private var hiddenConversations: [RecapConversation] { everyConversation.filter(\.isAmbient) }
     /// Hidden's count in the ⋯ menu: the stored count, or the loaded hidden cards when that is larger.
     private var hiddenTotal: Int { max(hiddenCount, hiddenConversations.count) }
+    /// Empty Home's direct import entry and recap guidance belong only to Home with no conversations at all.
+    private var emptyHomeStart: Bool { library == nil && showsToday && everyConversation.isEmpty }
     /// Pairing, processing and account notices share one row; the pendant's own state is on its button (HDR1),
     /// and transcription is shown in the rows themselves.
     private var homeNotice: HomeStatusNotice? {

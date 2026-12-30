@@ -335,7 +335,7 @@ final class VerifyScreensUITests: XCTestCase {
         app.launchArguments = ["-F5AskScenario", "prf1", "-RecapSampleData", "YES", "-account.recordNow", "YES",
                                "-processing.onDeviceOnly", "YES", "-RecapAppearance", "light"]
         ScreenTourSupport.launch(app)
-        let later = app.buttons["Set Up Later"]
+        let later = app.buttons["Use Without an Account"]
         if later.waitForExistence(timeout: 3) { later.tap() }
         let tab = app.buttons["People"].firstMatch
         guard found(app, tab, "People entry is missing on the profile fixture") else { return false }
@@ -1147,7 +1147,7 @@ final class VerifyScreensUITests: XCTestCase {
         func launch(_ appearance: String, _ extra: [String] = []) {
             app.terminate(); app.launchArguments = base + extra + ["-RecapAppearance", appearance]
             ScreenTourSupport.launch(app)
-            let later = app.buttons["Set Up Later"]
+            let later = app.buttons["Use Without an Account"]
             if later.waitForExistence(timeout: 3) { later.tap() }
         }
         func shot(_ name: String, _ appearance: String) { attach(app, "demo", name: "demo-\(name)-\(appearance)") }
@@ -1329,14 +1329,14 @@ final class VerifyScreensUITests: XCTestCase {
         XCTAssertTrue(cards.firstMatch.waitForExistence(timeout: 45), "Home did not return after the quiet fixture")
     }
 
-    /// The first-launch sign-in page (Account setup), light and dark: a launch that has not chosen Set Up Later.
+    /// The first-launch sign-in page (Account setup), light and dark: a launch that has not chosen Use Without an Account.
     @MainActor private func accountSetupScreens(_ app: XCUIApplication, _ cards: XCUIElementQuery) {
         for (pose, appearance, number) in [("light", "light", 120), ("dark", "dark", 121)] {
             app.terminate()
             app.launchArguments = ["-RecapSampleDay", "-account.recordNow", "NO", "-processing.onDeviceOnly", "YES",
                                    "-RecapAppearance", appearance]
             ScreenTourSupport.launch(app)
-            inspect(app, screen: "account-setup", number: number, ready: app.buttons["Set Up Later"].firstMatch, pose: pose)
+            inspect(app, screen: "account-setup", number: number, ready: app.buttons["Use Without an Account"].firstMatch, pose: pose)
             // Use Your Own Server: the address sheet, then the message when nothing answers (".invalid" never resolves).
             guard pose == "light" else { continue }
             let own = app.buttons["account.ownServer"].firstMatch
@@ -1738,7 +1738,7 @@ final class VerifyScreensUITests: XCTestCase {
         app.launchArguments = ["-F5AskScenario", "fn1", "-RecapSampleData", "YES", "-account.recordNow", "YES",
                                "-processing.onDeviceOnly", "YES", "-RecapAppearance", "light"]
         ScreenTourSupport.launch(app)
-        let later = app.buttons["Set Up Later"]
+        let later = app.buttons["Use Without an Account"]
         if later.waitForExistence(timeout: 3) { later.tap() }
         let tab = app.buttons["People"].firstMatch
         guard found(app, tab, "People entry is missing on the Footnote fixture") else { return }

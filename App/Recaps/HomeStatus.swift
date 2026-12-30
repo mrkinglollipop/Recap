@@ -40,6 +40,36 @@ struct RecapWait: Equatable {
     }
 }
 
+/// Empty Home's direct start: import without a pendant, and the line on what recaps need before one can be written.
+enum HomeEmptyStart {
+    static let importTitle = "Import Recording or Transcript…"
+    static let noPendantNeed = "No pendant needed."
+    static let recapHelp = "For recaps, turn on Apple Intelligence on a supported iPhone or add your own AI key."
+    static let aiSettings = "AI Settings"
+    static let importIdentifier = "recaps.imports.empty"
+    static let aiSettingsIdentifier = "recaps.aiSettings"
+
+    /// Shown only while no on-device model is ready, no AI key is saved and no server may write recaps instead.
+    nonisolated static func showsRecapHelp(appleReady: Bool, keysAbsent: Bool, serverCanWrite: Bool) -> Bool {
+        !appleReady && keysAbsent && !serverCanWrite
+    }
+
+    /// Reads the true state for an unsigned phone with no key and no Apple model ready.
+    nonisolated static func readShowsRecapHelp() async -> Bool {
+        let appleReady = SystemLanguageModel.default.availability == .available
+        if appleReady { return false }
+        do {
+            return try await PriorityWork.run(.utility) {
+                guard (try KeyStore().allAIKeysAbsent()) else { return false }
+                let items = SystemArchiveSecItems()
+                let hasNoServer = (try AccountSessionStore(items: items).read() == nil
+                    && RecapServerChoiceStore(items: items).read() == nil)
+                return showsRecapHelp(appleReady: false, keysAbsent: true, serverCanWrite: !hasNoServer)
+            }
+        } catch { return false }
+    }
+}
+
 enum HomeStatusWording {
     static func missingKey(_ provider: ProcessingProvider) -> String {
         "Recaps wait for your \(provider.title) key. Add it in Settings"
@@ -121,13 +151,17 @@ final class HomeStatusModel: ObservableObject {
     @Published private(set) var processingPause: String?
     @Published private(set) var pendantProblem: String?
     @Published private(set) var accountNotice: String?
+    @Published private(set) var needsRecapHelp = false
     private let backlog = HomeAudioBacklog()
     private let readProcessing: @Sendable () async -> String?
+    private let readRecapHelp: @Sendable () async -> Bool
     private var refreshGeneration = 0
     private var repository: TranscriptRepository?
 
-    init(readProcessing: @escaping @Sendable () async -> String? = { await HomeStatusModel.readProcessingPause() }) {
+    init(readProcessing: @escaping @Sendable () async -> String? = { await HomeStatusModel.readProcessingPause() },
+         readRecapHelp: @escaping @Sendable () async -> Bool = { await HomeEmptyStart.readShowsRecapHelp() }) {
         self.readProcessing = readProcessing
+        self.readRecapHelp = readRecapHelp
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
               let storage = try? RecapStorage.shared.get() else { return }
         repository = try? TranscriptRepository(database: storage.database, root: storage.root, rewriteAfterCommit: false)
@@ -165,6 +199,9 @@ final class HomeStatusModel: ObservableObject {
         let pause = await readProcessing()
         guard !Task.isCancelled, generation == refreshGeneration else { return }
         processingPause = pause
+        let recapHelp = await readRecapHelp()
+        guard !Task.isCancelled, generation == refreshGeneration else { return }
+        needsRecapHelp = recapHelp
         if let repository {
             let value = try? await backlog.seconds(repository: repository)
             guard !Task.isCancelled, generation == refreshGeneration else { return }

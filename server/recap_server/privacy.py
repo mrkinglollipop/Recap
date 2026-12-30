@@ -32,7 +32,7 @@ explains what Recap collects, where it goes and what you control. Recap has no a
 apps or websites, and never sells your data.</p>
 
 <h2>On your iPhone</h2>
-<p>You can use Recap without an account by choosing Set Up Later at sign-in. On supported iPhones, Recap can
+<p>You can use Recap without an account by choosing Use Without an Account at sign-in. On supported iPhones, Recap can
 transcribe recordings and write recaps on the phone. Your recordings, transcripts, recaps, people, places and
 voice profiles are stored in Recap on your iPhone. Only record conversations when you have permission to do so.</p>
 <p>On-Device Only keeps transcription and AI processing on your iPhone. It does not change your backup, sharing

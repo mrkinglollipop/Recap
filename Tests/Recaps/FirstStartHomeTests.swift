@@ -1,0 +1,144 @@
+import XCTest
+import SwiftUI
+import UIKit
+import GRDB
+@testable import Recap
+
+/// Empty Home's direct start: one import entry without a pendant, then pairing, then what recaps need while neither Apple's model nor a key can write one.
+@MainActor final class FirstStartHomeTests: XCTestCase {
+    private static let poses: [(String, CGSize, UserInterfaceSizeClass)] = [
+        ("iphone", CGSize(width: 402, height: 874), .compact),
+        ("duo-folded", CGSize(width: 466, height: 678), .compact),
+        ("duo-unfolded", CGSize(width: 951, height: 669), .regular)
+    ]
+
+    func testRecapHelpIsTrueOnlyWithoutAModelKeyOrServer() {
+        XCTAssertTrue(HomeEmptyStart.showsRecapHelp(appleReady: false, keysAbsent: true, serverCanWrite: false))
+        XCTAssertFalse(HomeEmptyStart.showsRecapHelp(appleReady: true, keysAbsent: true, serverCanWrite: false))
+        XCTAssertFalse(HomeEmptyStart.showsRecapHelp(appleReady: false, keysAbsent: false, serverCanWrite: false))
+        XCTAssertFalse(HomeEmptyStart.showsRecapHelp(appleReady: false, keysAbsent: true, serverCanWrite: true))
+    }
+
+    func testEmptyHomeRowsLeadAndActivate() async throws {
+        var imports = 0
+        try await LiveAccessibility.host(HomeEmptyImportRow(open: { imports += 1 }), size: CGSize(width: 402, height: 200)) { host in
+            let button = try XCTUnwrap(LiveAccessibility.elements(in: host).first { $0.isButton && $0.label == HomeEmptyStart.importTitle })
+            XCTAssertTrue(button.object.accessibilityActivate())
+            XCTAssertGreaterThanOrEqual(button.object.accessibilityFrame.height, 43.5)
+        }
+        XCTAssertEqual(imports, 1)
+
+        var settings = 0
+        try await LiveAccessibility.host(HomeEmptyRecapHelp(openSettings: { settings += 1 }), size: CGSize(width: 402, height: 240)) { host in
+            let nodes = LiveAccessibility.elements(in: host)
+            XCTAssertTrue(nodes.contains { $0.label == HomeEmptyStart.recapHelp })
+            let button = try XCTUnwrap(nodes.first { $0.isButton && $0.label == HomeEmptyStart.aiSettings })
+            XCTAssertGreaterThanOrEqual(button.object.accessibilityFrame.height, 43.5)
+            XCTAssertTrue(button.object.accessibilityActivate())
+        }
+        XCTAssertEqual(settings, 1)
+    }
+
+    func testEmptyHomeShowsImportPairingAndRecapHelpInOrder() async throws {
+        let database = try RecapDatabase(path: ":memory:")
+        let collections = CollectionsModel(database: database)
+        for (pose, size, widthClass) in Self.poses {
+            for (mode, scheme) in [("light", ColorScheme.light), ("dark", .dark)] {
+                for (typeName, type) in [("default", DynamicTypeSize.large), ("ax5", .accessibility5)] {
+                    let root = RecapsList(conversations: [], updatedAt: .now, playback: nil, sample: true,
+                                          pendantProblem: HomeStatusNotice.pendant(paired: false), needsRecapHelp: true,
+                                          dayPage: DaySample.source([]))
+                        .environment(\.collections, collections)
+                    let name = "empty-home-\(pose)-\(mode)-\(typeName)"
+                    try await capture(root, name: name, size: size, widthClass: widthClass, type: type, scheme: scheme) { nodes in
+                        let labels = nodes.map(\.label)
+                        let importIndex = try XCTUnwrap(labels.firstIndex(of: HomeEmptyStart.importTitle), name)
+                        let pairingIndex = try XCTUnwrap(labels.firstIndex(of: "Pair your pendant to start recording"), name)
+                        let helpIndex = try XCTUnwrap(labels.firstIndex(of: HomeEmptyStart.recapHelp), name)
+                        let aiIndex = try XCTUnwrap(labels.firstIndex(of: HomeEmptyStart.aiSettings), name)
+                        XCTAssertLessThan(importIndex, pairingIndex, name)
+                        XCTAssertLessThan(pairingIndex, helpIndex, name)
+                        XCTAssertLessThan(helpIndex, aiIndex, name)
+                        let importButton = try XCTUnwrap(nodes.first { $0.isButton && $0.label == HomeEmptyStart.importTitle }, name)
+                        let pairingButton = try XCTUnwrap(nodes.first { $0.isButton && $0.label == "Pair your pendant to start recording" }, name)
+                        let aiButton = try XCTUnwrap(nodes.first { $0.isButton && $0.label == HomeEmptyStart.aiSettings }, name)
+                        for button in [importButton, pairingButton, aiButton] {
+                            XCTAssertGreaterThanOrEqual(button.object.accessibilityFrame.height, 43.5, name)
+                        }
+                        XCTAssertTrue(labels.contains(HomeEmptyStart.noPendantNeed), name)
+                    }
+                }
+            }
+        }
+    }
+
+    func testConversationsHideTheEmptyHomeStartAndPairedPendantHidesPairing() async throws {
+        let card = try XCTUnwrap(RecapSampleDay.conversations().first)
+        try await LiveAccessibility.host(RecapsList(conversations: [card], updatedAt: .now, playback: nil, sample: true,
+                                                    pendantProblem: HomeStatusNotice.pendant(paired: false), needsRecapHelp: true),
+                                         size: CGSize(width: 402, height: 874)) { host in
+            let labels = LiveAccessibility.elements(in: host).map(\.label)
+            XCTAssertFalse(labels.contains(HomeEmptyStart.importTitle))
+            XCTAssertFalse(labels.contains(HomeEmptyStart.recapHelp))
+            XCTAssertFalse(labels.contains(HomeEmptyStart.aiSettings))
+            XCTAssertTrue(labels.contains("Pair your pendant to start recording"))
+        }
+        try await LiveAccessibility.host(RecapsList(conversations: [], updatedAt: .now, playback: nil, sample: true,
+                                                    needsRecapHelp: false, dayPage: DaySample.source([])),
+                                         size: CGSize(width: 402, height: 874)) { host in
+            let labels = LiveAccessibility.elements(in: host).map(\.label)
+            XCTAssertTrue(labels.contains(HomeEmptyStart.importTitle))
+            XCTAssertFalse(labels.contains(HomeEmptyStart.recapHelp))
+            XCTAssertFalse(labels.contains(HomeEmptyStart.aiSettings))
+            XCTAssertFalse(labels.contains("Pair your pendant to start recording"))
+        }
+    }
+
+    private func capture<V: View>(_ view: V, name: String, size: CGSize, widthClass: UserInterfaceSizeClass,
+                                  type: DynamicTypeSize, scheme: ColorScheme, check: ([LiveAccessibility.Node]) throws -> Void) async throws {
+        LiveAccessibility.enable()
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(origin: .zero, size: size)
+        window.traitOverrides.horizontalSizeClass = widthClass == .regular ? .regular : .compact
+        window.overrideUserInterfaceStyle = scheme == .dark ? .dark : .light
+        let root = view.environment(\.horizontalSizeClass, widthClass).environment(\.dynamicTypeSize, type)
+            .environment(\.colorScheme, scheme).environment(\.locale, Locale(identifier: "en_US"))
+            .preferredColorScheme(scheme).frame(width: size.width, height: size.height)
+        let host = UIHostingController(rootView: root); host.safeAreaRegions = []
+        window.rootViewController = host; window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        host.view.frame = window.bounds; host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(400))
+        host.view.layoutIfNeeded()
+        let nodes = LiveAccessibility.elements(in: host.view)
+        try check(nodes)
+        let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("build/first-start-shots")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try save(host.view, size: size, to: folder.appendingPathComponent(name + ".png"))
+        if type == .accessibility5 {
+            for scroll in scrollViews(host.view) {
+                let bottom = max(-scroll.adjustedContentInset.top, scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom)
+                if bottom > scroll.contentOffset.y + 1 {
+                    scroll.setContentOffset(CGPoint(x: 0, y: bottom), animated: false)
+                }
+            }
+            try await Task.sleep(for: .milliseconds(200))
+            try save(host.view, size: size, to: folder.appendingPathComponent(name + "-bottom.png"))
+        }
+    }
+
+    private func save(_ view: UIView, size: CGSize, to url: URL) throws {
+        view.layoutIfNeeded()
+        let image = UIGraphicsImageRenderer(size: size).image { _ in
+            XCTAssertTrue(view.drawHierarchy(in: CGRect(origin: .zero, size: size), afterScreenUpdates: true))
+        }
+        try XCTUnwrap(image.pngData()).write(to: url)
+    }
+
+    private func scrollViews(_ view: UIView) -> [UIScrollView] {
+        (view as? UIScrollView).map { [$0] } ?? view.subviews.flatMap(scrollViews)
+    }
+}

@@ -1,0 +1,118 @@
+import XCTest
+import SwiftUI
+import UIKit
+@testable import Recap
+
+/// First start for returning owners and strangers: the account-free start leads, Apple sign-in stays below, and a refused sign-in offers the same one-tap start.
+@MainActor final class FirstStartWelcomeRenderTests: XCTestCase {
+    private static let poses: [(String, CGSize, UserInterfaceSizeClass)] = [
+        ("iphone", CGSize(width: 402, height: 874), .compact),
+        ("duo-folded", CGSize(width: 466, height: 678), .compact),
+        ("duo-unfolded", CGSize(width: 951, height: 669), .regular)
+    ]
+
+    func testWelcomeAndRefusedSignInLayoutsAndScreenshots() async throws {
+        let (welcome, welcomeServer) = try makeAccount(closed: false)
+        let (refused, refusedServer) = try makeAccount(closed: true)
+        await refused.signIn(anchor: UIWindow())
+        XCTAssertEqual(refused.signInFailure, .signupsClosed)
+        // Keep the quiet passkey offer from taking over the first-start screen in this fixture.
+        welcomeServer.failure = AccountError.unavailable
+        refusedServer.failure = AccountError.unavailable
+        for (pose, size, widthClass) in Self.poses {
+            for (mode, scheme) in [("light", ColorScheme.light), ("dark", .dark)] {
+                for (typeName, type) in [("default", DynamicTypeSize.large), ("ax5", .accessibility5)] {
+                    let suffix = "\(pose)-\(mode)-\(typeName)"
+                    try await capture(AccountSetupView(account: welcome), name: "welcome-\(suffix)", size: size, widthClass: widthClass,
+                                      type: type, scheme: scheme) { nodes in
+                        let labels = nodes.map(\.label)
+                        let primary = try XCTUnwrap(labels.firstIndex(of: "Use Without an Account"), "welcome \(suffix)")
+                        let heading = try XCTUnwrap(labels.firstIndex(of: "Already have an account?"), "welcome \(suffix)")
+                        let apple = try XCTUnwrap(labels.firstIndex(of: "Continue with Apple"), "welcome \(suffix)")
+                        let passkey = try XCTUnwrap(labels.firstIndex(of: "Sign In with a Passkey"), "welcome \(suffix)")
+                        let server = try XCTUnwrap(labels.firstIndex(where: { $0.contains("Use Your Own Server") }), "welcome \(suffix)")
+                        XCTAssertLessThan(primary, heading, "welcome \(suffix)")
+                        XCTAssertLessThan(heading, apple, "welcome \(suffix)")
+                        XCTAssertLessThan(apple, passkey, "welcome \(suffix)")
+                        XCTAssertLessThan(passkey, server, "welcome \(suffix)")
+                        XCTAssertTrue(labels.contains("Recap doesn’t ask for your name or email from Apple."), "welcome \(suffix)")
+                        let button = try XCTUnwrap(nodes.first { $0.isButton && $0.label == "Use Without an Account" }, "welcome \(suffix)")
+                        XCTAssertGreaterThanOrEqual(button.object.accessibilityFrame.height, 43.5, "welcome \(suffix)")
+                    }
+                    try await capture(AccountSetupView(account: refused), name: "refused-sign-in-\(suffix)", size: size, widthClass: widthClass,
+                                      type: type, scheme: scheme) { nodes in
+                        let labels = nodes.map(\.label)
+                        XCTAssertTrue(nodes.contains { $0.isHeader && $0.label == "New accounts aren’t open here" }, "refused \(suffix)")
+                        XCTAssertTrue(labels.contains("You can use Recap without an account."), "refused \(suffix)")
+                        XCTAssertTrue(nodes.contains { $0.isButton && $0.label == "Use Without an Account" }, "refused \(suffix)")
+                        XCTAssertFalse(labels.contains("Try Again"), "refused \(suffix)")
+                        XCTAssertFalse(labels.contains("Set Up Later"), "refused \(suffix)")
+                    }
+                }
+            }
+        }
+    }
+
+    private func makeAccount(closed: Bool) throws -> (AccountCoordinator, FakePasskeyServer) {
+        let database = try RecapDatabase(path: ":memory:")
+        let items = FakeArchiveSecItems()
+        let server = FakePasskeyServer()
+        if closed { server.appleSignInFailure = .signupsClosed }
+        let account = AccountCoordinator(database: database, sessions: AccountSessionStore(items: items),
+                                         profileKeys: KeychainStore(secItems: items), transport: server, apple: FakeAccountApple(),
+                                         passkeyAuthorization: FakePasskeyAuthorization(),
+                                         defaults: UserDefaults(suiteName: "first-start-" + UUID().uuidString)!)
+        return (account, server)
+    }
+
+    private func capture<V: View>(_ view: V, name: String, size: CGSize, widthClass: UserInterfaceSizeClass,
+                                  type: DynamicTypeSize, scheme: ColorScheme, check: ([LiveAccessibility.Node]) throws -> Void) async throws {
+        LiveAccessibility.enable()
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(origin: .zero, size: size)
+        window.traitOverrides.horizontalSizeClass = widthClass == .regular ? .regular : .compact
+        window.overrideUserInterfaceStyle = scheme == .dark ? .dark : .light
+        let root = view.environment(\.horizontalSizeClass, widthClass).environment(\.dynamicTypeSize, type)
+            .environment(\.colorScheme, scheme).environment(\.locale, Locale(identifier: "en_US"))
+            .preferredColorScheme(scheme).frame(width: size.width, height: size.height)
+        let host = UIHostingController(rootView: root); host.safeAreaRegions = []
+        let container = UIViewController(); window.rootViewController = container
+        container.addChild(host); container.view.addSubview(host.view); host.didMove(toParent: container)
+        host.view.autoresizingMask = []; host.view.frame = CGRect(origin: .zero, size: size)
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+        host.view.setNeedsLayout(); host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(450))
+        host.view.frame = CGRect(origin: .zero, size: size); host.view.layoutIfNeeded()
+        let nodes = LiveAccessibility.elements(in: host.view)
+        try check(nodes)
+        let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("build/first-start-shots")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try save(host.view, size: size, to: folder.appendingPathComponent(name + ".png"))
+        if type == .accessibility5 {
+            for scroll in scrollViews(host.view) {
+                let bottom = max(-scroll.adjustedContentInset.top, scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom)
+                if bottom > scroll.contentOffset.y + 1 {
+                    scroll.setContentOffset(CGPoint(x: 0, y: bottom), animated: false)
+                }
+            }
+            try await Task.sleep(for: .milliseconds(200))
+            try save(host.view, size: size, to: folder.appendingPathComponent(name + "-bottom.png"))
+        }
+    }
+
+    private func save(_ view: UIView, size: CGSize, to url: URL) throws {
+        view.layoutIfNeeded()
+        let image = UIGraphicsImageRenderer(size: size).image { _ in
+            XCTAssertTrue(view.drawHierarchy(in: CGRect(origin: .zero, size: size), afterScreenUpdates: true))
+        }
+        try XCTUnwrap(image.pngData()).write(to: url)
+    }
+
+    private func scrollViews(_ view: UIView) -> [UIScrollView] {
+        (view as? UIScrollView).map { [$0] } ?? view.subviews.flatMap(scrollViews)
+    }
+}

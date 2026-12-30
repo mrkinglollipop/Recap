@@ -23,9 +23,9 @@ final class AccountRenderTests: XCTestCase {
                 closed.remote.beforeReply = { closed.remote.error = AccountError.signupsClosed }
                 await closed.model.signIn(anchor: UIWindow())
                 for (screen, fixture, headline, action) in [
-                    ("welcome", welcome, "Recap", "Continue with Apple"),
+                    ("welcome", welcome, "Recap", "Use Without an Account"),
                     ("server-unavailable", unavailable, "Can’t Reach Recap", "Try Again"),
-                    ("signups-closed", closed, "New accounts aren’t open here", "Set Up Later"),
+                    ("signups-closed", closed, "New accounts aren’t open here", "Use Without an Account"),
                     ("name-color", profile, "Who uses this iPhone?", "Next"),
                     ("existing-account", existing, "Recap found your account", "Set Up Later"),
                     ("key-handoff", adoption, "Finish setting up", "Set Up Later")
@@ -65,6 +65,11 @@ final class AccountRenderTests: XCTestCase {
             XCTAssertTrue(nodes.contains { $0.label.contains(action) && $0.isButton }, "\(name): action missing: \(nodes)")
         }
         var visitedNodes = nodes
+        if name.hasPrefix("welcome") {
+            let primary = try XCTUnwrap(nodes.first { $0.label == "Use Without an Account" && $0.isButton }, "\(name): no account-free start")
+            let apple = nodes.first { $0.label == "Continue with Apple" && $0.isButton }
+            if let apple { XCTAssertLessThan(primary.object.accessibilityFrame.minY, apple.object.accessibilityFrame.minY, "\(name): the no-account button leads") }
+        }
         if name.hasPrefix("name-color") { XCTAssertTrue(nodes.contains { $0.label == "Name" }) }
         if name.hasPrefix("signups-closed") { XCTAssertFalse(nodes.contains { $0.label == "Try Again" }) }
         func save(_ suffix: String) throws {
@@ -101,6 +106,10 @@ final class AccountRenderTests: XCTestCase {
         // Form rows are lazy at AX5; Sign out is reachable after the existing bottom scroll.
         if name.hasPrefix("account-settings-") {
             XCTAssertTrue(visitedNodes.contains { $0.label.contains(action) && $0.isButton }, "\(name): action unreachable: \(visitedNodes)")
+        }
+        if name.hasPrefix("welcome") {
+            XCTAssertTrue(visitedNodes.contains { $0.label == "Continue with Apple" && $0.isButton }, "\(name): Apple sign-in stays reachable")
+            XCTAssertTrue(visitedNodes.contains { $0.label.contains("Use Your Own Server") && $0.isButton }, "\(name): own server stays reachable")
         }
         if name.hasPrefix("name-color") {
             let colours = Set(visitedNodes.filter { ["Cyan","Blue","Purple","Pink","Orange","Green"].contains($0.label) && $0.isButton }.map(\.label))

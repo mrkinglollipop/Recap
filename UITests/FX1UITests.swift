@@ -9,7 +9,7 @@ final class FX1UITests: XCTestCase {
         app.launchArguments = ["-F5AskScenario", scenario, "-RecapSampleData", "YES", "-account.recordNow", "YES", "-processing.onDeviceOnly", "YES",
                                "-UIPreferredContentSizeCategoryName", largest ? "UICTContentSizeCategoryAccessibilityXXXL" : "UICTContentSizeCategoryL"]
         app.launch()
-        let later = app.buttons["Set Up Later"]
+        let later = app.buttons["Use Without an Account"]
         if later.waitForExistence(timeout: 3) { later.tap() }
         return app
     }

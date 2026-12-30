@@ -25,7 +25,7 @@ final class PeopleMergeUITests: XCTestCase {
         if showMergeSheet { app.launchArguments += ["-MRG1MergeSheet", "YES"] }
         app.launch()
         if showMergeSheet { return app }
-        let later = app.buttons["Record now, set up later"]
+        let later = app.buttons["Use Without an Account"]
         if later.waitForExistence(timeout: 3) { later.tap() }
         let people = app.buttons["People"].firstMatch
         XCTAssertTrue(people.waitForExistence(timeout: 15), app.debugDescription)
