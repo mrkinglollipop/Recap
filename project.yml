@@ -139,6 +139,10 @@ targets:
               info[key] = os.environ[setting]
           # xcconfig values cannot hold "//", so the scheme is added here.
           info["RecapServerURL"] = "https://" + info["RecapServerURL"]
+          hosted = os.environ.get("RECAP_HOSTED_HOST", "").strip()
+          if hosted:
+              info["RecapHostedURL"] = "https://" + hosted
+              info["RecapHostedProcessingDisclosure"] = os.environ.get("RECAP_HOSTED_PROCESSING_DISCLOSURE", "").strip()
           policy = os.environ.get("RECAP_PRIVACY_POLICY_DESTINATION", "").strip()
           info["RecapPrivacyPolicyURL"] = "https://" + policy if policy else ""
           dsn = os.environ.get("RECAP_SENTRY_DSN", "")

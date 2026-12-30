@@ -3,6 +3,7 @@ import AuthenticationServices
 
 struct AccountSetupView: View {
     @ObservedObject var account: AccountCoordinator
+    var hostedInvitation: HostedInvitationView? = nil
     @Environment(\.horizontalSizeClass) private var widthClass
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
@@ -11,6 +12,7 @@ struct AccountSetupView: View {
     @State private var color = "Cyan"
     @State private var profileError: String?
     @State private var choosingServer = false
+    @State private var redeemingInvitation = false
     private let colours: [(String, Color)] = [("Cyan", .cyan), ("Blue", .blue), ("Purple", .purple), ("Pink", .pink), ("Orange", .orange), ("Green", .green)]
     var body: some View {
         AccountSetupLayout(step: account.step) {
@@ -24,6 +26,7 @@ struct AccountSetupView: View {
         }
         .background(WindowAnchor { anchor = $0 }.frame(width: 0, height: 0))
         .sheet(isPresented: $choosingServer) { ServerAddressSheet(account: account) }
+        .sheet(isPresented: $redeemingInvitation) { hostedInvitation }
         .onDisappear { account.clearSignupsRefusal() }
         // A returning owner whose passkey is already on this iPhone signs in with it straight away.
         .task(id: anchor != nil && account.step == .signIn) {
@@ -77,6 +80,13 @@ struct AccountSetupView: View {
                         }
                     }
                     serverRow
+                    if hostedInvitation != nil {
+                        Button { redeemingInvitation = true } label: {
+                            Label("Have an invitation?", systemImage: "cloud")
+                                .frame(minHeight: RecapStyle.minimumTapTarget).contentShape(.rect)
+                        }
+                        .buttonStyle(.borderless).font(.callout).accessibilityIdentifier("account.hostedInvitation")
+                    }
                 }
             case .profileDetails:
                 Text("Who uses this iPhone?").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
