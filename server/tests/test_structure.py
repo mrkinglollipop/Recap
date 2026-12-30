@@ -43,6 +43,7 @@ EXPECTED_V1 |= {('/v1/passkeys/sign-in/options', 'POST'), ('/v1/passkeys/sign-in
              ('/v1/me/passkeys/{passkey_id}', 'PATCH'), ('/v1/me/passkeys/{passkey_id}', 'DELETE'),
              ('/v1/me/deletion', 'POST'), ('/v1/me/deletion', 'DELETE'), ('/v1/apple/notifications', 'POST')}
 EXPECTED_V1 |= {('/v1/diagnostics/metrics', 'POST')}
+EXPECTED_V1 |= {('/v1/hosted/usage', 'GET')}
 EXPECTED_V1 |= {('/v1/diagnostics/consent', 'PUT'), ('/v1/diagnostics/request', 'GET'), ('/v1/diagnostics/requests/{id}/start', 'POST'),
                 ('/v1/diagnostics/requests/{id}/chunks/{index}', 'PUT'), ('/v1/diagnostics/requests/{id}/decline', 'POST')}  # DIAG1
 EXPECTED_V1 |= {('/v1/mirror/search/semantic', 'POST')}

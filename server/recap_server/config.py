@@ -143,6 +143,11 @@ class Config:
     apple_audience: str = APPLE_AUDIENCE
     new_apple_accounts: bool = True
     hosted_enabled: bool = False
+    hosted_audio_limit_ms: int = 60 * HOUR_MS
+    hosted_recap_limit: int = 300
+    hosted_ask_limit: int = 300
+    hosted_summary_limit: int = 400
+    hosted_budget_microusd: int = 0
     apple_nonce_ms: int = APPLE_NONCE_MS
     apple_nonce_max: int = APPLE_NONCE_MAX
     apple_token_max_age_ms: int = APPLE_TOKEN_MAX_AGE_MS
@@ -274,6 +279,14 @@ class Config:
             apple_private_key_file=Path(env['RECAP_APPLE_PRIVATE_KEY_FILE']) if env.get('RECAP_APPLE_PRIVATE_KEY_FILE') else None,
             server_keys_file=Path(env['RECAP_SERVER_KEYS_FILE']) if env.get('RECAP_SERVER_KEYS_FILE') else None,
         )
+        for field_name in ('hosted_audio_limit_ms', 'hosted_recap_limit', 'hosted_ask_limit',
+                           'hosted_summary_limit', 'hosted_budget_microusd'):
+            name = 'RECAP_' + field_name.upper()
+            if name in env:
+                raw = env[name].strip()
+                if not (raw.isascii() and raw.isdigit() and len(raw) <= 18):
+                    raise SystemExit(f'{name} must be a nonnegative integer (at most 18 digits).')
+                settings[field_name] = int(raw)
         if env.get('RECAP_PROCESSING_MASTER_KEY_FILE'):
             settings['processing_master_key_file'] = Path(env['RECAP_PROCESSING_MASTER_KEY_FILE'])
         if env.get('RECAP_FIRST_RECAP_PILOT_ACCOUNT'):

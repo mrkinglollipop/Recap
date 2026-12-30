@@ -25,6 +25,7 @@ def main(argv=None):
     invite.add_argument('--expires-in-hours', type=int, default=168, help='1 to 720 hours (default 168)')
     revoke = commands.add_parser('hosted-invite-revoke', help='revoke an unused hosted invitation')
     revoke.add_argument('id', help='operator invitation ID, not the code')
+    commands.add_parser('hosted-usage-report', help='show hosted account counts and costs, without content')
     commands.add_parser('export-deletions', help='export records for the separate deletion backup')
     reconcile = commands.add_parser('reconcile-deletions', help='replay separately backed-up deletion records while stopped')
     reconcile.add_argument('records', help='JSON file exported with export-deletions')
@@ -60,6 +61,16 @@ def main(argv=None):
             if not revoked:
                 sys.exit('No unused, unexpired invitation with that ID.')
             print('Invitation revoked.')
+        return
+
+    if args.command == 'hosted-usage-report':
+        import json
+        from . import clock, db, hosted_meter
+        if not config.database_path.is_file():
+            sys.exit('No database. Run `recap-server migrate` first.')
+        with db.transaction(config.database_path) as conn:
+            result = hosted_meter.report(conn, config, clock.SYSTEM.now_ms())
+        print(json.dumps(result))
         return
 
     if args.command == 'pending-migrations':
