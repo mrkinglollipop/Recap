@@ -51,15 +51,9 @@ jobs:
           sudo docker build -f deploy/server.Dockerfile -t "recap-server:$RELEASE" .
           sudo docker image inspect -f 'server image bytes={{.Size}}' "recap-server:$RELEASE"
 
-          sudo docker run --rm --network none --entrypoint python -e RECAP_DATA_DIR=/srv/recap "recap-server:$RELEASE" -c "from recap_server.config import Config; from recap_server.processing import keys; print('capabilities_without_master_key:', keys.available(Config.from_env()))"
+          sudo docker run --rm --network none --entrypoint python -e RECAP_DATA_DIR=/srv/recap "recap-server:$RELEASE" -c "from recap_server.config import Config; from recap_server.processing import keys; print('available_without_master_key:', keys.available(Config.from_env()))"
 
-          sudo docker run --rm --network none --user 10001:10001 -v /etc/recap/secrets:/keys --entrypoint python "recap-server:$RELEASE" -c "
-import os
-from cryptography.fernet import Fernet
-fd = os.open('/keys/mirror.key', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
-os.write(fd, Fernet.generate_key())
-os.close(fd)
-print('mirror key made')"
+          sudo docker run --rm --network none --user 10001:10001 -v /etc/recap/secrets:/keys --entrypoint python "recap-server:$RELEASE" -c "import os; from cryptography.fernet import Fernet; fd = os.open('/keys/mirror.key', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400); os.write(fd, Fernet.generate_key()); os.close(fd); print('mirror key made')"
           sudo docker run --rm --network none --user 10001:10001 -v /etc/recap/secrets:/keys --entrypoint python "recap-server:$RELEASE" -m recap_server.processing.keys generate --out /keys/processing_master.key
           sudo chmod 0500 /etc/recap/secrets
           sudo ls -ln /etc/recap/secrets
@@ -92,7 +86,7 @@ print('mirror key made')"
           echo "capabilities: $CAP"
           python3 -c "import json,sys; d=json.loads(sys.argv[1]); assert d['processing'] is True; print('processing reported available')" "$CAP"
 
-          sudo RECAP_SRC=/opt/recap bash deploy/start-worker.sh 2>&1 | tee /tmp/start-worker.log
+          sudo env RECAP_SRC=/opt/recap bash deploy/start-worker.sh 2>&1 | tee /tmp/start-worker.log
           grep -F 'image built in' /tmp/start-worker.log
           grep -F 'keys.available in worker: True' /tmp/start-worker.log
           grep -F 'heartbeat age s:' /tmp/start-worker.log
