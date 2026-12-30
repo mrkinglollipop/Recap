@@ -274,6 +274,7 @@ def windows(n_samples: int, sr: int = SAMPLE_RATE, samples: np.ndarray | None = 
     With `samples` (the prepared batch, as FluidAudio sees it) the starts move to nearby pauses and the
     last window ends at the last frame above the speech floor, as FluidAudio does. Without it the
     starts stay on the 12.96 s grid and the last window ends at `n_samples`.
+    A shifted start list can run out before speech ends; add an end-aligned window only then.
     """
     _check_rate(sr)
     if n_samples <= 0:
@@ -301,6 +302,12 @@ def windows(n_samples: int, sr: int = SAMPLE_RATE, samples: np.ndarray | None = 
         back = min(start // ENCODER_FRAME * ENCODER_FRAME, max(0, fill)) if start > 0 else 0
         out.append((start - back, end_of_speech))
         break
+    if out[-1][1] < end_of_speech:
+        # Pause alignment can move the last start earlier while the next grid point is past EOF.
+        # Keep the existing windows and backfill one terminal window on the same encoder grid.
+        start = end_of_speech - WINDOW_SAMPLES
+        start = (start + ENCODER_FRAME - 1) // ENCODER_FRAME * ENCODER_FRAME
+        out.append((start, end_of_speech))
     return out
 
 
