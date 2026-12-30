@@ -118,7 +118,7 @@ struct ProviderSettingsView: View {
                 Label("Sign In", systemImage: "person.crop.circle").foregroundStyle(.secondary)
             }
         }
-        if hostedCloudSettings != nil { Section { page(.hostedUsage, "Recap Cloud", .symbol("cloud"), value: "Free test") } }
+        if hostedCloudSettings?.model.isEnrolled == true { Section { page(.hostedUsage, "Recap Cloud", .symbol("cloud"), value: hostedCloudSettings?.model.isActive == true ? "Free test" : "Off") } }
         Section { SettingsPendantRow(selected: isSelected(.pendant)).settingsRowBackground(selected: isSelected(.pendant)) }
         Section {
             page(.recordingRules, "Routines", .symbol("square.2.layers.3d"), value: rulesValue)
@@ -154,7 +154,7 @@ struct ProviderSettingsView: View {
     }
     private var searching: Bool { !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private var searchMatches: [SettingsSearchEntry] {
-        SettingsSearchEntry.all(family: RecapSharingModel.shared != nil, hosted: hostedCloudSettings != nil).filter { $0.matches(query) }
+        SettingsSearchEntry.all(family: RecapSharingModel.shared != nil, hosted: hostedCloudSettings?.model.isEnrolled == true).filter { $0.matches(query) }
     }
     @ViewBuilder private var searchResults: some View {
         Section {
@@ -209,7 +209,9 @@ struct ProviderSettingsView: View {
         case .transcription: TranscriptionSettingsScreen()
         case .spending: SpendingView(model: spending)
         case .hostedUsage:
-            if let hostedCloudSettings { HostedCloudUsageScreen(model: hostedCloudSettings.usage, changeSetup: hostedCloudSettings.changeSetup) }
+            if let hostedCloudSettings {
+                HostedCloudUsageScreen(model: hostedCloudSettings.model.usage, changeSetup: hostedCloudSettings.model.changeSetup)
+            }
         case .recapInClaude: RecapInClaudeScreen()
         case .family:
             if let sharing = RecapSharingModel.shared { FamilySettingsScreen(model: sharing) }

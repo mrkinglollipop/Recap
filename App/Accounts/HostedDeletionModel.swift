@@ -21,7 +21,7 @@ import AuthenticationServices
     private let http: any AccountHTTPTransport
     private let now: () -> Date
     private let newReceipt: () throws -> String
-    private let membershipChanged: () -> Void
+    var membershipChanged: () -> Void
     private var busy = false
 
     init(membershipStore: HostedCloudMembershipStore = HostedCloudMembershipStore(),
