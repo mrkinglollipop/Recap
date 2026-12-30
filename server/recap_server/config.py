@@ -142,6 +142,7 @@ class Config:
     apple_jwks_url: str = APPLE_JWKS_URL
     apple_audience: str = APPLE_AUDIENCE
     new_apple_accounts: bool = True
+    hosted_enabled: bool = False
     apple_nonce_ms: int = APPLE_NONCE_MS
     apple_nonce_max: int = APPLE_NONCE_MAX
     apple_token_max_age_ms: int = APPLE_TOKEN_MAX_AGE_MS
@@ -260,7 +261,11 @@ class Config:
         new_apple_accounts = (env.get('RECAP_NEW_APPLE_ACCOUNTS') or 'on').strip().lower()
         if new_apple_accounts not in ('on', 'off'):
             raise SystemExit('RECAP_NEW_APPLE_ACCOUNTS must be on or off.')
+        hosted = (env.get('RECAP_HOSTED') or 'off').strip().lower()
+        if hosted not in ('on', 'off'):
+            raise SystemExit('RECAP_HOSTED must be on or off.')
         settings.update(
+            hosted_enabled=hosted == 'on',
             apple_audience=env.get('RECAP_APPLE_AUDIENCE') or APPLE_AUDIENCE,
             new_apple_accounts=new_apple_accounts == 'on',
             passkey_rp_id=env.get('RECAP_PASSKEY_RP_ID') or 'localhost',

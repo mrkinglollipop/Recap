@@ -21,6 +21,10 @@ def main(argv=None):
     commands.add_parser('migrate', help='create the database if needed and apply migrations')
     commands.add_parser('pending-migrations', help='list migrations not yet applied (changes nothing)')
     commands.add_parser('rotate-epoch', help='give the database a new epoch (after a restore)')
+    invite = commands.add_parser('hosted-invite-create', help='create a single-use hosted invitation')
+    invite.add_argument('--expires-in-hours', type=int, default=168, help='1 to 720 hours (default 168)')
+    revoke = commands.add_parser('hosted-invite-revoke', help='revoke an unused hosted invitation')
+    revoke.add_argument('id', help='operator invitation ID, not the code')
     commands.add_parser('export-deletions', help='export records for the separate deletion backup')
     reconcile = commands.add_parser('reconcile-deletions', help='replay separately backed-up deletion records while stopped')
     reconcile.add_argument('records', help='JSON file exported with export-deletions')
@@ -36,6 +40,27 @@ def main(argv=None):
     config = Config.from_env()
     if not config.data_dir.is_dir():
         sys.exit('RECAP_DATA_DIR must be an existing directory.')
+
+    if args.command in ('hosted-invite-create', 'hosted-invite-revoke'):
+        import json
+        from . import clock, db, hosted_invites
+        from .config import HOUR_MS
+        if not config.database_path.is_file():
+            sys.exit('No database. Run `recap-server migrate` first.')
+        if args.command == 'hosted-invite-create':
+            if not 1 <= args.expires_in_hours <= 720:
+                parser.error('--expires-in-hours must be between 1 and 720.')
+            with db.transaction(config.database_path) as conn:
+                now = clock.SYSTEM.now_ms()
+                result = hosted_invites.create(conn, now_ms=now, expires_at_ms=now + args.expires_in_hours * HOUR_MS)
+            print(json.dumps(result))
+        else:
+            with db.transaction(config.database_path) as conn:
+                revoked = hosted_invites.revoke(conn, args.id, now_ms=clock.SYSTEM.now_ms())
+            if not revoked:
+                sys.exit('No unused, unexpired invitation with that ID.')
+            print('Invitation revoked.')
+        return
 
     if args.command == 'pending-migrations':
         from .migrate import pending

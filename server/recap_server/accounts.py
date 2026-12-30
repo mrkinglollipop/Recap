@@ -10,7 +10,7 @@ only accounts starts sessions; accounts and me.py assign writers.
 import uuid
 from dataclasses import dataclass, field
 
-from . import events, nonces, sessions, writers
+from . import events, hosted_invites, nonces, sessions, writers
 from .errors import already_linked, apple_in_use, apple_refused, apple_signups_closed
 
 
@@ -23,30 +23,41 @@ class SignedIn:
     created: bool
 
 
-def sign_in_with_apple(conn, identity, raw_nonce, device_label, *, now_ms, config):
+def sign_in_with_apple(conn, identity, raw_nonce, device_label, *, now_ms, config, invite_code=None):
     """Takes the sign-in nonce (401 apple-refused when it is not live), then finds the account by the token's `sub` or
     creates it, and starts an `apple` session.
 
     - Found: a `revoked_at` is cleared, because Apple issues a token only after new consent (SV4 confirms this). The
       sealed refresh token is left alone, and so is the writer row, whatever it holds. `created` is false.
-    - Not found: if sign-ups are closed, answer 401 apple-signups-closed after taking the nonce. Otherwise create an
-      account (uuid4), its Apple identity, its session and writer (addendum 0 item 8). `created` is true.
+    - Not found: if sign-ups are closed, require a hosted invite; without one answer 401 apple-signups-closed.
+      Otherwise create an account (uuid4), its Apple identity, session and writer. `created` is true.
+    - When hosted is enabled, a supplied invite can enroll a new or existing account. An enrolled account never
+      spends another invite, even when signing in again after a lost response.
 
     Records session-started and, for a created account, apple-linked, hidden from the acting session."""
     if not nonces.take(conn, raw_nonce, 'sign-in', None, now_ms=now_ms):
         raise apple_refused(401)
     row = conn.execute('SELECT account_id, revoked_at FROM apple_identity WHERE sub = ?', (identity.sub,)).fetchone()
+    has_invite = config.hosted_enabled and invite_code is not None
+    if row is None and not config.new_apple_accounts and not has_invite:
+        raise apple_signups_closed()
+    enroll = has_invite and (row is None or hosted_invites.enrolled_at(conn, row[0]) is None)
+    # Context.run commits deliberate refusals. Validate and take the invite before any account or session writes.
+    if enroll:
+        hosted_invites.consume(conn, invite_code, now_ms=now_ms)
     if row is not None:
         account_id, revoked_at = row
+        if enroll:
+            hosted_invites.enroll(conn, account_id, now_ms=now_ms)
         if revoked_at is not None:
             conn.execute('UPDATE apple_identity SET revoked_at = NULL WHERE sub = ?', (identity.sub,))
         started = sessions.start(conn, account_id, 'apple', device_label, now_ms=now_ms)
         _sign_in_event(conn, account_id, started.session_id, device_label, now_ms)
         return SignedIn(account_id, started.session_id, started.token, False)
-    if not config.new_apple_accounts:
-        raise apple_signups_closed()
     account_id = str(uuid.uuid4())
     conn.execute('INSERT INTO account(id, created_at) VALUES (?, ?)', (account_id, now_ms))
+    if enroll:
+        hosted_invites.enroll(conn, account_id, now_ms=now_ms)
     conn.execute('INSERT INTO apple_identity(sub, account_id, linked_at) VALUES (?, ?, ?)',
                  (identity.sub, account_id, now_ms))
     started = sessions.start(conn, account_id, 'apple', device_label, now_ms=now_ms)
