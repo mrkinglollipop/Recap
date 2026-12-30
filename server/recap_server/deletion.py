@@ -105,6 +105,12 @@ def _purge_account_dirs(conn, config, store, account_id):
             store.fsync_dir(root)
 
 
+def purge_local_processing(config, account_id, *, now_ms):
+    """Run only this erased scope's local processing purges; remote work stays with maintenance."""
+    processing_store.run_purges(config, remote=False, location='local', account_id=account_id,
+                                now_ms=now_ms, busy_timeout_ms=config.busy_timeout_ms, settle=False)
+
+
 def cleanup(config, store, *, object_store=True, now_ms=None, capacity=None):
     now = clocks.SYSTEM.now_ms() if now_ms is None else now_ms
     storage.run_purges(config.database_path, store)

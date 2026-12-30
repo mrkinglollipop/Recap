@@ -7,7 +7,6 @@ from . import db, mirror_audio_bucket, registry, sessions, tokens
 from .config import DAY_MS
 from .errors import Failure, invalid, not_found
 from .objects import sessions_header
-from .processing import store as processing_store
 from .storage import run_purges
 
 RECEIPT_MS = 7 * DAY_MS
@@ -95,12 +94,13 @@ def finish_purged(conn, config, store, now_ms):
 
 
 def _purge_local(config, store, scope, now_ms):
+    from . import deletion
+
     if scope is not None:
         with db.transaction(config.database_path, busy_timeout_ms=config.busy_timeout_ms) as conn:
             file_ids = [row[0] for row in conn.execute('SELECT id FROM file_purge WHERE account_id=?', (scope,))]
         run_purges(config.database_path, store, file_ids, busy_timeout_ms=config.busy_timeout_ms)
-        processing_store.run_purges(config, remote=False, location='local', account_id=scope, now_ms=now_ms,
-                                    busy_timeout_ms=config.busy_timeout_ms, settle=False)
+        deletion.purge_local_processing(config, scope, now_ms=now_ms)
     with db.transaction(config.database_path, busy_timeout_ms=config.busy_timeout_ms) as conn:
         finish_purged(conn, config, store, now_ms)
 
