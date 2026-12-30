@@ -287,6 +287,11 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
         catch AccountError.differentAccount { message = "This iPhone holds another Recap account. Use a passkey for the account you used before." }
         catch { message = "Sign in with a passkey didn’t finish. Check your connection and try again." }
     }
+    /// Current privacy switch, read for discovering hosted usage without sending content.
+    func onDeviceOnlyEnabled() -> Bool {
+        (try? database.queue.read { try ServerProcessingMode.onDeviceOnly($0) }) ?? true
+    }
+
     /// A fresh or phone-only setup may enroll on the build's own server. Existing libraries and keys stay.
     var canJoinHosted: Bool {
         let profile = (try? database.queue.read { try Bool.fetchOne($0, sql: "SELECT EXISTS(SELECT 1 FROM profile)") }) ?? true

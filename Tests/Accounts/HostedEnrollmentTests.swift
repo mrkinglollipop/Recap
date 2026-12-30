@@ -88,7 +88,8 @@ import XCTest
         _ = try await transport.signIn(ordinary)
         let first = try XCTUnwrap(JSONSerialization.jsonObject(with: http.requests[0].httpBody!) as? [String: String])
         XCTAssertNil(first["inviteCode"])
-        for (body, expected): (AppleSignInBody, AccountError) in [(invited, .inviteInvalid), (invited, .deletionInProgress)] {
+        let refusals: [(AppleSignInBody, AccountError)] = [(invited, .inviteInvalid), (invited, .deletionInProgress)]
+        for (body, expected) in refusals {
             do { _ = try await transport.signIn(body); XCTFail("Expected refusal") }
             catch let error as AccountError {
                 switch (error, expected) {

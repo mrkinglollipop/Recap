@@ -57,7 +57,8 @@ final class HostedDeletionTransportTests: XCTestCase {
                         .response(409, "application/json", #"{"error":"deletion-in-progress"}"#),
                         .response(401, "application/json", #"{"error":"signed-out"}"#)]
         let client = HostedDeletionClient(origin: URL(string: "https://cloud.example.com")!, http: http)
-        for expected: HostedDeletionFailure in [.proofNeeded, .deletionInProgress, .signedOut] {
+        let refusals: [HostedDeletionFailure] = [.proofNeeded, .deletionInProgress, .signedOut]
+        for expected in refusals {
             do { _ = try await client.submit(token: "token", receipt: String(repeating: "B", count: 43)); XCTFail("Expected refusal") }
             catch let failure as HostedDeletionFailure { XCTAssertEqual(failure, expected) }
         }
