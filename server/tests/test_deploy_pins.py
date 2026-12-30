@@ -1,7 +1,7 @@
 """The image pins live in deploy/pins.env; the Dockerfile and compose defaults must equal them.
 
-The defaults exist so a host whose installed recap-deploy predates pins.env (it passes no build
-args and no pins env file) still builds the same pinned image.
+The defaults exist so a build that passes no build args and no pins env file still builds
+the same pinned image.
 """
 import re
 from pathlib import Path

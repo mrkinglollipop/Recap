@@ -7,7 +7,7 @@ bridge for the way out. The worker's TLS runs end to end inside the tunnel, so t
 key, audio or text ever passes through it in the clear. It needs no key, data or secrets mount.
 
 Logs carry the requested host (only an allowed host can be reached), byte counts and durations; nothing else.
-Off by default: nothing starts it unless the switch in recap.env is on (docs/deploy/LIVE.md).
+Off by default: nothing starts it unless RECAP_WORKER_CLOUD_ASR=openrouter is set in recap.env.
 """
 from __future__ import annotations
 

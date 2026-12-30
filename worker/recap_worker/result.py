@@ -1,8 +1,7 @@
 """The worker's result shape, in one place.
 
-`docs/architecture/cloud-processing-contract.md` (branch `claude/cloud-contract`) is being written in
-parallel; when it lands, align the names here and nowhere else. Every other module builds these
-dataclasses and never writes JSON keys by hand.
+The server's format 1 is built in `server/recap_server/processing/result.py`; align names there and
+here. Every other module builds these dataclasses and never writes JSON keys by hand.
 
 Times are seconds from the start of the audio file (for an `.opuslog`, from the header's start time,
 which `audio.start_unix_ms` gives on the wall clock). Speaker ids are local to one result ("S1", "S2",

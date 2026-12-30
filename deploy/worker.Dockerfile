@@ -1,9 +1,9 @@
 # Stage-1 voice worker (contract section 8). Build from the repository root:
 #   docker build -f deploy/worker.Dockerfile -t recap-worker:<release> .
-# Holds the server package (for track 1.4's `recap_server.processing.worker`) and the inference
+# Holds the server package (for `recap_server.processing.worker`) and the inference
 # package `worker/recap_worker`. No models: they live in a read-only folder mounted at /models
-# (`worker/fetch_models.py`, default /srv/recap/models on the host), so the image stays small and a
-# deploy never downloads 560 MB again. Defaults equal deploy/pins.env, as in server.Dockerfile.
+# (`worker/fetch_models.py`, default /srv/recap-models on the host), so the image stays small and a
+# deploy never downloads the models again. Defaults equal deploy/pins.env, as in server.Dockerfile.
 ARG PYTHON_IMAGE=python:3.12.14-slim@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1ac9b536e184ea
 FROM ${PYTHON_IMAGE}
 ARG UV_SHA256_AMD64=560b00403b9cf82e2ae7d6d680c6d54c3f5c709b3b6357e092059c5d4b682baa

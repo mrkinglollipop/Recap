@@ -165,7 +165,7 @@ def _service_environment(env):
 
 
 def test_the_api_container_receives_the_processing_switches_off_by_default_and_on_when_set(tmp_path):
-    # recap-deploy passes recap.env only to Compose's interpolation; a setting reaches the container only when the
+    # Compose receives recap.env only for interpolation; a setting reaches the container only when the
     # service's environment names it.
     off = Config.from_env({**_service_environment({}), 'RECAP_DATA_DIR': str(tmp_path)})
     assert off.processing_master_key_file is None and off.mirror_account_keys is False

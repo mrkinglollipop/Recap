@@ -89,11 +89,11 @@ class MirrorKeyError(RuntimeError):
 
 
 def ensure_key(config):
-    """The mirror cipher, resolved once per process (stage 0.2 of docs/handoff/briefs/cloud-processing.md).
+    """The mirror cipher, resolved once per process (stage 0.2 of cloud processing).
 
     RECAP_MIRROR_KEY_FILE (the read-only secrets mount in production) wins. If it is absent the old copy on the data
     volume (RECAP_MIRROR_KEY_LEGACY_FILE) is used, with a warning. With neither, a key is created only while no sealed
-    row exists; otherwise startup fails. Two different keys also fail. deploy/README.md, "Mirror key location".
+    row exists; otherwise startup fails. Two different keys also fail.
     """
     paths = (Path(config.mirror_key_path), Path(config.mirror_key_legacy_path), Path(config.database_path))
     with _KEYS_LOCK:
@@ -165,23 +165,23 @@ def _resolve_key(config, preferred, legacy):
     if key is not None:
         if old is not None and not hmac.compare_digest(key, old):
             raise MirrorKeyError('mirror key: RECAP_MIRROR_KEY_FILE and the old copy (RECAP_MIRROR_KEY_LEGACY_FILE) '
-                                 'differ. Refusing to start: find which one sealed the data (deploy/README.md).')
+                                 'differ. Refusing to start: find which one sealed the data.')
         LOG.info('mirror key: using RECAP_MIRROR_KEY_FILE (%s)', _where(config, preferred))
         if old is not None:
             LOG.warning('mirror key: an identical old copy is still %s (RECAP_MIRROR_KEY_LEGACY_FILE); remove it '
                         'once this release reads the key from its new place', _where(config, legacy))
         elif _where(config, preferred) == 'on the data volume':
             LOG.warning('mirror key: the key is on the data volume with the data it protects; move it to the secrets '
-                        'location (deploy/README.md, "Mirror key location")')
+                        'location (RECAP_MIRROR_KEY_FILE)')
         return key
     if old is not None:
         LOG.warning('mirror key: RECAP_MIRROR_KEY_FILE is absent; using the old copy %s (RECAP_MIRROR_KEY_LEGACY_FILE). '
-                    'Move it (deploy/README.md, "Mirror key location")', _where(config, legacy))
+                    'Move it to RECAP_MIRROR_KEY_FILE', _where(config, legacy))
         return old
     if _has_sealed_rows(Path(config.database_path)):
         raise MirrorKeyError('mirror key: no key at RECAP_MIRROR_KEY_FILE or RECAP_MIRROR_KEY_LEGACY_FILE, but the '
                              'database holds mirror data sealed with one. Refusing to create a new key, which would '
-                             'leave that data unreadable. Restore the key (deploy/README.md, "Mirror key location").')
+                             'leave that data unreadable. Restore the key that sealed it.')
     try:
         key = _create_key(preferred)
     except OSError as error:

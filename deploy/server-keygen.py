@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Create the server sealing keyring; never print key material.
 
-SV4 must confirm this shape against its key loader before live installation. This
-checkout has no server-key loader yet. The mirror slice owns its separate key file.
+Writes the keyring read by server/recap_server/server_keys.py (mode 0400): it seals
+stored Apple refresh tokens. Keep an off-server copy. The mirror key and processing
+master key are separate files.
 """
 import argparse
 import base64

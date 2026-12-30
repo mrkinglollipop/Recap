@@ -1,6 +1,6 @@
 # Build from the repository root. Only the server enters the image.
-# Defaults equal deploy/pins.env (server/tests/test_deploy_pins.py checks), so a host whose installed
-# recap-deploy predates the pins (it passes no build args) still builds the pinned image.
+# Defaults equal deploy/pins.env (server/tests/test_deploy_pins.py checks), so a build that passes
+# no build args still produces the pinned image.
 ARG PYTHON_IMAGE=python:3.12.14-slim@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1ac9b536e184ea
 FROM ${PYTHON_IMAGE}
 ARG UV_SHA256_AMD64=560b00403b9cf82e2ae7d6d680c6d54c3f5c709b3b6357e092059c5d4b682baa

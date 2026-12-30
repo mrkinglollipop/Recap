@@ -6,14 +6,14 @@ Start with the iPhone quickstart. You don't need a Recap server, subscription or
 
 ### What you need
 
-- An iPhone running iOS 27 or later that supports Apple's on-device language model. To write a recap without an API key, the model must be available and ready; otherwise you can use your own cloud AI provider (below).
-- A Mac with Xcode 27.3 or later, [XcodeGen](https://github.com/yonaskolb/XcodeGen), and an Apple Developer Program membership. Recap uses capabilities including iCloud and App Groups. Membership costs $99 per year in the US; see [Apple's program page](https://developer.apple.com/programs/) for current pricing.
+- An iPhone on iOS 27 or later that supports Apple Intelligence. To write a recap without an API key, Apple's on-device language model must be available and ready; otherwise you can use your own cloud AI provider (below).
+- A Mac with Xcode 27.3 or later, [XcodeGen](https://github.com/yonaskolb/XcodeGen), and an Apple Developer Program membership to build the app yourself. Or install a TestFlight build someone shares with you (see [Route B](#route-b-someones-testflight-build)). Membership costs $99 per year in the US; see [Apple's program page](https://developer.apple.com/programs/) for current pricing.
 - Wi-Fi and storage for speech models if you want to import audio. Parakeet is about 483 MB. A text transcript is a quicker first test and doesn't need a speech model or pendant.
 
 ### Install and try your first recap
 
-1. Follow [build it yourself](#route-a-or-c-build-it-yourself). Create `Config/Local.xcconfig` with your own team and bundle ID. For an app-only setup, leave the server host and Sentry DSN at their defaults.
-2. Open Recap and tap **Set Up Later** on the account screen. On a new installation, when Apple's model is available, **On-Device Only** turns on by itself. Check it in Home's **⋯** menu → **Settings** → **Privacy & Data**, and turn it on if it is off. Transcripts and recaps are made on the iPhone; backup, sharing and Recap in Claude keep their own settings.
+1. Install the app: follow [build it yourself](#route-a-or-c-build-it-yourself), creating `Config/Local.xcconfig` with your own team and bundle ID (for an app-only setup, leave the server host and Sentry DSN at their defaults), or install a TestFlight build ([Route B](#route-b-someones-testflight-build)).
+2. Open Recap and tap **Set Up Later** on the account screen. On a new installation with no saved AI keys, account, server choice or earlier setup, **On-Device Only** turns on by itself when Apple's model is available. Check it in Home's **⋯** menu → **Settings** → **Privacy & Data**, and turn it on if it is off. Transcripts and recaps are made on the iPhone; backup, sharing and Recap in Claude keep their own settings.
 3. On Home tap **⋯** → **Import Recording or Transcript…**. To use a file, tap **Add a File**, then **Browse** if it isn't in **Recents**. Or copy a short transcript and tap **Paste** in Recap. Under **When was this?**, check the date, then tap **Add**. You can use the example in [First recap troubleshooting](FIRST-RECAP-HELP.md).
 4. Tap **Done**, then go back from **Imports** and close **Settings**. Keep Recap open and look for the imported conversation on Home. The conversation's **Transcript** tab shows the text, even before the recap is ready. If **On-Device Only** turned on by itself, the phone also writes recaps for older conversations. If you turned it on yourself, choose a conversation from the last two days.
 5. To try audio, go to **Settings** → **Transcription**, choose **On iPhone**, and download **Parakeet** on Wi-Fi or choose **Apple**. Import an audio file the same way and look for its transcript before checking for a recap. You can also pair an Omi under **Settings** → **Pendant** → **Pair Pendant**.
@@ -25,6 +25,8 @@ No recap yet? See [First recap troubleshooting](FIRST-RECAP-HELP.md). **Set Up L
 ### Optional: cloud AI
 
 If your iPhone cannot run Apple's on-device language model, you can use a cloud provider instead. Turn off **On-Device Only**, then go to **Settings** → **AI** → **Add Account** and add your own API key. Choose a model from that provider under **First Recap**. If you only have an OpenAI or Gemini key, choose a model from that provider under **Improve With** as well. Day and week summaries and Ask use **Improve With** by default, so choosing only **First Recap** can leave those features without a key. The provider receives your transcript and bills you directly for use.
+
+For cloud transcription, add an [OpenRouter](https://openrouter.ai) key in **Settings** → **AI** → **Advanced** → **OpenRouter** → **API Key** → **Save Key**. Then go to **Settings** → **Transcription**, choose **Cloud**, choose a model under **Cloud Model**, and leave **Skip silence** on (only stretches with speech are sent). **If Cloud fails, use this iPhone** is on by default; turn it off if failed cloud transcriptions should wait instead of falling back. Cloud transcription is unavailable while **On-Device Only** is on. The OpenRouter key pays for cloud transcription; your Claude, OpenAI or Gemini account pays for recaps and Ask.
 
 ## Contents
 
@@ -53,11 +55,11 @@ There are three ways. Pick one before you start.
 | Sign in with Apple | No | Yes | Yes |
 | Passkeys | No | No (the build only trusts its owner's domain) | Yes |
 | Server push (instant "Send to Recap" delivery) | No | No (only the build's owner can send pushes to it) | Yes, optional |
-| Use your recaps from Claude or another AI assistant (the connector) | No | No (it needs Apple sign-in on the web under your own Apple team) | Yes, optional |
+| Use your recaps from Claude or another AI assistant (the connector) | No | Only with a Services ID from the build owner's team (see [the connector](#use-your-recaps-from-claude-the-connector)) | Yes, optional |
 
-Route B is the easiest if someone already ships Recap on TestFlight and will invite you. Route C gives you everything.
+Route B is the easiest if you can join a TestFlight build (see [the public beta](#route-b-someones-testflight-build)). Route C gives you everything.
 
-> **Route B needs a recent build.** The build must have the **Use Your Own Server…** button on its sign-in page. Ask whoever invites you to make sure their TestFlight build is new enough.
+> **Route B needs a recent build.** The build must have the **Use Your Own Server…** button on its sign-in page. The public beta has it; for another build, ask whoever invites you to make sure it is new enough.
 
 Recap also works with no account at all: on first launch choose **Set Up Later**. Pendant recording, imports and phone transcription work without a server.
 
@@ -67,13 +69,13 @@ Everyone:
 
 - An iPhone on iOS 27 or later.
 - An [Omi](https://www.omi.me) pendant to record with. Without one you can still import audio files and transcripts.
-- For cloud recaps and Ask, your own AI key. Recap works with [Anthropic (Claude)](https://console.anthropic.com), [OpenAI](https://platform.openai.com) or [Google Gemini](https://aistudio.google.com) keys, and optionally [OpenRouter](https://openrouter.ai) for cloud transcription. Transcription on the phone is free.
+- For cloud recaps and Ask, your own AI key. Recap works with [Anthropic (Claude)](https://console.anthropic.com), [OpenAI](https://platform.openai.com) or [Google Gemini](https://aistudio.google.com) keys. For cloud transcription, add an [OpenRouter](https://openrouter.ai) key. Transcription on the phone is free.
 
 Routes B and C (your own server):
 
-- A small Linux server you can reach over the internet. Any provider works (for example Linode, DigitalOcean, Hetzner or a computer at home with a public address). Choose Ubuntu 24.04 LTS, at least 2 CPU cores, 4 GB of memory and 60 GB of disk. The server refuses new uploads when less than 15 GB is free, so give it room.
+- A small Linux server you can reach over the internet. Any provider works (for example Linode, DigitalOcean, Hetzner or a computer at home with a public address). Choose Ubuntu 24.04 LTS, at least 2 CPU cores, 4 GB of memory and 60 GB of disk for the server itself. For transcription and speaker labels on the server, use 4 CPU cores and 8 GB of memory: the server container is limited to 1 GB, the voice worker to 3 GB and 4 threads, and optional Granite embeddings add 2 GB. The server refuses new uploads when less than 15 GB is free, so give it room.
 - A domain name you control, so the server can have an address like `recap.yourdomain.com` with HTTPS. Any registrar works.
-- About an hour, and some comfort typing commands over SSH.
+- About an hour (longer with server transcription), and some comfort typing commands over SSH.
 
 Routes A and C (your own build):
 
@@ -157,12 +159,12 @@ apt install -y caddy
 ### 3.4 Get the code
 
 ```sh
-git clone https://github.com/<owner>/<repository>.git /opt/recap
+git clone https://github.com/mrkinglollipop/Recap.git /opt/recap
 cd /opt/recap
-git rev-parse --short HEAD
+git rev-parse HEAD
 ```
 
-Replace `<owner>/<repository>` with the public Recap repository, or your own fork if you made one (see [GITHUB.md](GITHUB.md)). The latest reviewed code is on `main`. The last command prints a short code such as `a1b2c3d`: that is the **release** you are about to run. Write it down.
+Use your own fork instead if you made one (see [GITHUB.md](GITHUB.md)). The latest reviewed code is on `main`. The last command prints the full 40-character commit, such as `5205c015c2376fdf2848f215699b4229fc2efb3b`: that is the **release** you are about to run. Write it down. Use the full commit wherever `RECAP_RELEASE` is set and in image tags; `deploy/start-worker.sh` requires it.
 
 ### 3.5 Make the data and secrets folders
 
@@ -187,12 +189,12 @@ Change these lines. Leave every other line as it is. Nothing in this file is sec
 
 | Setting | Route B (someone's TestFlight build) | Route C (your own build) |
 | --- | --- | --- |
-| `RECAP_RELEASE` | The release code from step 3.4 | Same |
+| `RECAP_RELEASE` | The full 40-character commit from step 3.4 | Same |
 | `RECAP_PUBLIC_HOST` | `recap.yourdomain.com` | Same |
 | `RECAP_PUBLIC_URL` | `https://recap.yourdomain.com` | Same |
 | `RECAP_OAUTH_ISSUER` | `https://recap.yourdomain.com` | Same |
 | `RECAP_PASSKEY_RP_ID` | `recap.yourdomain.com` | Same |
-| `RECAP_APPLE_AUDIENCE` | The build's bundle id. Ask the person who invited you; it looks like `com.theirname.recap` | Your bundle id, for example `com.yourname.recap` |
+| `RECAP_APPLE_AUDIENCE` | The build's bundle id: `com.matthewschwartz.recap` for the public beta; for another build, ask whoever invited you | Your bundle id, for example `com.yourname.recap` |
 | `RECAP_APP_URL_SCHEME` | The same bundle id as above | Your bundle id |
 | `RECAP_APPLE_TEAM_ID` | Leave as it is | Your 10-character Apple Team ID (sign in to [your developer account](https://developer.apple.com/account) and look under **Membership details**; see [Apple's Team ID page](https://developer.apple.com/help/glossary/team-id/)) |
 | `RECAP_APPLE_APP_ID` | Leave as it is | Your Team ID, a dot, your bundle id: `ABCDE12345.com.yourname.recap` |
@@ -204,11 +206,15 @@ Save (in nano: Ctrl-O, Enter, Ctrl-X). Then make the file readable only by root:
 chmod 0400 /etc/recap/recap.env
 ```
 
+Leave `RECAP_PROCESSING_MASTER_KEY_FILE` as it is; it points at the key you make in step 3.8 for server transcription.
+
 The bundle id matters: when you sign in, Apple gives the app a token addressed to that bundle id, and your server only accepts tokens addressed to the bundle id in `RECAP_APPLE_AUDIENCE`. If it is wrong, sign-in fails.
 
 ### 3.7 Make the server's keys
 
-Two keys protect what the server stores. Make them once. **If you lose them, the server cannot read what it stored**, so you will copy them somewhere safe in step 3.11.
+Three keys protect what the server stores. Make them once. **If you lose them, the server cannot read what it stored**, so you will copy them somewhere safe in step 3.11.
+
+The first is the server's sealing keyring, which opens stored Apple refresh tokens:
 
 ```sh
 cd /opt/recap
@@ -216,7 +222,7 @@ python3 deploy/server-keygen.py /etc/recap/secrets/server_keys.json
 chown 10001:10001 /etc/recap/secrets/server_keys.json
 ```
 
-The second key (the mirror key, which encrypts the copy of your recaps the server keeps for search and the connector) is made in the next step, once the server's image exists.
+The mirror key (which encrypts the copy of your recaps the server keeps for search and the connector) and the processing master key (which protects server transcription data, voiceprints and results) are made in the next step, once the server's image exists. The server never creates the processing master key itself.
 
 ### 3.8 Build and start the server
 
@@ -227,13 +233,13 @@ cd /opt/recap
 dc() { docker compose -p recap -f deploy/compose.yaml --env-file /etc/recap/recap.env "$@"; }
 ```
 
-Build the server's image. This takes a few minutes the first time. Use the release code from step 3.4 in place of `RELEASE`:
+Build the server's image. This takes a few minutes the first time. Use the full 40-character commit from step 3.4 in place of `RELEASE`:
 
 ```sh
 docker build -f deploy/server.Dockerfile -t recap-server:RELEASE .
 ```
 
-Make the mirror key with the image you just built:
+Make the mirror key and the processing master key with the image you just built:
 
 ```sh
 docker run --rm --network none --user 10001:10001 -v /etc/recap/secrets:/keys --entrypoint python recap-server:RELEASE -c "
@@ -243,11 +249,12 @@ fd = os.open('/keys/mirror.key', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
 os.write(fd, Fernet.generate_key())
 os.close(fd)
 print('mirror key made')"
+docker run --rm --network none --user 10001:10001 -v /etc/recap/secrets:/keys --entrypoint python recap-server:RELEASE -m recap_server.processing.keys generate --out /keys/processing_master.key
 chmod 0500 /etc/recap/secrets
 ls -ln /etc/recap/secrets
 ```
 
-The list should show `mirror.key` and `server_keys.json`, both owned by `10001 10001` and readable only by their owner (`-r--------`).
+The list should show `mirror.key`, `processing_master.key` and `server_keys.json`, all owned by `10001 10001` and readable only by their owner (`-r--------`).
 
 Create the database, then start the server:
 
@@ -311,7 +318,7 @@ From your own computer:
 scp -r root@recap.yourdomain.com:/etc/recap/secrets ./recap-server-secrets
 ```
 
-Then move `recap-server-secrets` into your safe place and delete the copy from your Downloads or desktop.
+Then move `recap-server-secrets` into your safe place and delete the copy from your Downloads or desktop. The folder holds `server_keys.json`, `mirror.key`, `processing_master.key` and any Apple `.p8` keys you add later. Without `mirror.key`, the server's copy of your recaps cannot be read; without `processing_master.key`, server transcription data cannot be decrypted.
 
 Your server is ready. Go on to the app.
 
@@ -319,15 +326,22 @@ Your server is ready. Go on to the app.
 
 ### Route B: someone's TestFlight build
 
+**Public beta.** Join the public beta at [https://testflight.apple.com/join/2aWsVdPR](https://testflight.apple.com/join/2aWsVdPR). TestFlight shows the app as **Recap Pendant** (**Recap** on the Home Screen). The beta follows `main` but can be some days behind; it needs iOS 27.0 or later, is iPhone only, and places are limited. Its bundle id is `com.matthewschwartz.recap`: use it for `RECAP_APPLE_AUDIENCE` and `RECAP_APP_URL_SCHEME`.
+
+The build's default sign-in goes to the owner's own server, which takes no new accounts. On first launch, choose **Use Your Own Server…** or **Set Up Later** before you sign in. See [First run](#5-first-run-on-the-iphone).
+
+**Another shared build:**
+
 1. Give the person who ships the build the email address of your Apple Account. They add you as an **external tester** in App Store Connect. (Apple reviews the first build of each version before external testers can install it, so the first invitation can take a day or two.)
 2. On your iPhone, install [TestFlight](https://apps.apple.com/app/testflight/id899247664) from the App Store.
 3. Open the invitation email on the iPhone and tap **View in TestFlight**, then **Accept** and **Install**.
 4. Go on to [First run](#5-first-run-on-the-iphone).
 
-Two things to know about a shared build:
+Things to know about a shared build:
 
 - The build's owner can see its crash reports (which device, which screen, the error), but not your recordings, transcripts or recaps.
 - When the owner stops shipping builds, TestFlight builds expire after 90 days. Plan to move to Route C if you depend on it.
+- Sign in with Apple works without a Sign in with Apple key from the build's owner. Deleting your account in the app on Route B cannot revoke Recap's Apple sign-in, because the server has no key for the build's team; to unlink it, revoke access in your Apple Account settings under **Sign in with Apple** ([Apple's instructions](https://support.apple.com/en-us/102571)).
 
 ### Route A or C: build it yourself
 
@@ -342,7 +356,7 @@ brew install xcodegen
 **4.2 Get the code.**
 
 ```sh
-git clone https://github.com/<owner>/<repository>.git ~/Code/Recap
+git clone https://github.com/mrkinglollipop/Recap.git ~/Code/Recap
 cd ~/Code/Recap
 ```
 
@@ -381,7 +395,7 @@ xcodebuild -project Recap.xcodeproj -scheme Recap -configuration Debug \
 
 Boot an iPhone simulator, then drag `DerivedData/simulator/Build/Products/Debug-iphonesimulator/Recap.app` onto it. Keep local signing on: turning signing off builds the app but prevents it from opening its Keychain at launch. The simulator is useful for trying text import; speech models and pendant pairing still need an iPhone check.
 
-**4.5 Set up Sign in with Apple on your server (Route C).** The server needs a Sign in with Apple key to finish sign-in properly and to unlink Apple when you delete your account.
+**4.5 Set up Sign in with Apple on your server (Route C).** Sign in with Apple works without a key: the server verifies Apple's signed identity token. A Sign in with Apple key lets the server exchange the authorization code and revoke Apple sign-in when you delete your account. The key belongs to the app's Apple team, so on Route B skip this step and leave `RECAP_APPLE_KEY_ID` empty; to unlink Apple after deleting your account, revoke access in your Apple Account settings under **Sign in with Apple** ([Apple's instructions](https://support.apple.com/en-us/102571)).
 
 1. In [Certificates, Identifiers & Profiles](https://developer.apple.com/account/resources/identifiers/list), open your app's identifier (`com.yourname.recap`), check that **Sign in with Apple** is on and set as a primary App ID, and save.
 2. Go to **Keys**, click **+**, name it "Recap server", tick **Sign in with Apple**, click **Configure**, choose your primary App ID, then **Save**, **Continue** and **Register** ([Apple's instructions](https://developer.apple.com/help/account/configure-app-capabilities/create-a-sign-in-with-apple-private-key)).
@@ -412,9 +426,9 @@ Boot an iPhone simulator, then drag `DerivedData/simulator/Build/Products/Debug-
 ## 5. First run on the iPhone
 
 1. Open Recap. You can decline the contacts and motion prompts to try an import. Allow Bluetooth when pairing a pendant. Notifications are optional.
-2. **Route B only:** before signing in, tap **Use Your Own Server…** (below Set Up Later). In the **Your Server** sheet, type your server's address in **Server Address** (`recap.yourdomain.com`; `https://` is optional, and only HTTPS works) and tap the checkmark. The app checks your server answers before saving. If it says "No Recap server answered at that address", check the address and step 3.10. The sign-in page then shows your server with a **Change** link. You can change servers only while signed out. If you tapped Set Up Later, the same button is on the sign-in card at the top of Settings. After you sign in, Settings, Account & Backup shows your server under the "Signed in with…" line.
+2. **Route B only:** the build starts pointed at its owner's server, which takes no new accounts. Before signing in, tap **Use Your Own Server…** (below Set Up Later). In the **Your Server** sheet, type your server's address in **Server Address** (`recap.yourdomain.com`; `https://` is optional, and only HTTPS works) and tap the checkmark. The app checks your server answers before saving. If it says "No Recap server answered at that address", check the address and step 3.10. The sign-in page then shows your server with a **Change** link. You can change servers only while signed out. If you tapped Set Up Later, the same button is on the sign-in card at the top of Settings. After you sign in, Settings, Account & Backup shows your server under the "Signed in with…" line.
 3. Tap **Sign in with Apple** (Routes B and C), or **Set Up Later** (Route A, or to try it first). Sign-in creates your account on your server.
-4. If you set up an account and backup, save the **recovery code** the app shows. It is the only way back into your backup if you lose every signed-in device. Keep it with your server keys. This step does not apply when you choose Set Up Later.
+4. If you set up an account and backup, save the **recovery code** the app shows (the app hides the code while the screen is being recorded or mirrored). It is the only way back into your backup if you lose every signed-in device. Keep it with your server keys. This step does not apply when you choose Set Up Later.
 5. Pair the pendant when the app offers to, or later in Settings, Pendant; otherwise import audio or a transcript from Home's ⋯ menu.
 6. Follow the [iPhone-first quickstart](#iphone-first-quickstart) to set up transcription and recaps.
 7. Check your transcript and recap; if you signed in, check your backup status in Settings, Account & Backup.
@@ -428,10 +442,10 @@ To update to the latest code on `main`:
 ```sh
 cd /opt/recap
 git pull
-git rev-parse --short HEAD
+git rev-parse HEAD
 ```
 
-Note the new release code, then:
+Note the new full 40-character commit, then:
 
 ```sh
 dc() { docker compose -p recap -f deploy/compose.yaml --env-file /etc/recap/recap.env "$@"; }
@@ -445,9 +459,17 @@ dc up -d service
 sleep 20; curl -fsS http://127.0.0.1:8850/v1/health
 ```
 
+If you use transcription and speaker labels on the server, rebuild and restart the voice worker at the new commit too:
+
+```sh
+RECAP_SRC=/opt/recap bash deploy/start-worker.sh
+```
+
+It builds `recap-worker:NEWRELEASE` from the updated checkout and restarts the worker; the models stay in `/srv/recap-models` and are verified again.
+
 If the template `deploy/recap.caddy.template` changed in the update, repeat step 3.9.
 
-To go back to the previous version, set `RECAP_RELEASE` back to the old code and run `dc up -d service`. If the update ran a database migration, also stop the service and put the copy from `/root/recap-before-NEWRELEASE.sqlite` back first.
+To go back to the previous version, check out its commit in `/opt/recap`, set `RECAP_RELEASE` back to it, and run `dc up -d service`. If you use the voice worker, run `RECAP_SRC=/opt/recap bash deploy/start-worker.sh` too. If the update ran a database migration, also stop the service and put the copy from `/root/recap-before-NEWRELEASE.sqlite` back first.
 
 ### Update the app
 
@@ -458,9 +480,10 @@ To go back to the previous version, set `RECAP_RELEASE` back to the old code and
 
 What the server stores:
 
-- `/srv/recap/recap-server.sqlite`: the database (accounts, the encrypted copy of your recaps).
+- `/srv/recap/recap-server.sqlite`: the database (accounts, the encrypted copy of your recaps, processing job records).
 - `/srv/recap/objects/`: your phone's backup files. The phone encrypts these before upload; the server cannot read them.
-- `/etc/recap/secrets/`: the keys. Without `mirror.key` the database's copy of your recaps cannot be read.
+- `/srv/recap/processing/`: if you use server transcription, the encrypted audio, voice data and results kept there. It is **not** included in the nightly script below.
+- `/etc/recap/secrets/`: the keys (`server_keys.json`, `mirror.key`, `processing_master.key` and any `.p8` files). Without `mirror.key` the database's copy of your recaps cannot be read; without `processing_master.key` server transcription data cannot be decrypted. Keep your safe copy from step 3.11.
 
 A simple nightly backup, as root on the server:
 
@@ -478,11 +501,11 @@ chmod 0755 /etc/cron.daily/recap-backup
 /etc/cron.daily/recap-backup && ls -l /var/backups/recap
 ```
 
-That keeps a week of copies **on the same server**, which protects you from mistakes but not from losing the server. Copy `/var/backups/recap` off the server regularly (your provider's backup service, `rclone` to cloud storage, or `scp` to your own computer). Keep the keys from step 3.11 separate from these copies.
+The nightly script copies the database and `/srv/recap/objects/`. It does **not** copy `/srv/recap/processing/` or `/etc/recap/secrets/`; copy `/srv/recap/processing/` separately if you use server transcription, and keep the keys from step 3.11 off the server. The script keeps a week of copies **on the same server**, which protects you from mistakes but not from losing the server. Copy `/var/backups/recap` (and any processing copy) off the server regularly (your provider's backup service, `rclone` to cloud storage, or `scp` to your own computer). Keep the keys from step 3.11 separate from these copies.
 
 ## 7. Optional extras
 
-These are for Route C. Each is independent; skip any you do not need.
+Each is independent; skip any you do not need. Server push is for Route C. The connector works on Route C, and on Route B only with a Services ID from the build owner's team. Server transcription works on Route B and Route C.
 
 ### Server push (instant "Send to Recap")
 
@@ -503,16 +526,40 @@ Without push, the app checks the server for new items on its own schedule. With 
 
 ### Use your recaps from Claude (the connector)
 
-The server includes a connector so an AI assistant such as Claude can search and read your recaps after you sign in with Apple in the browser. It needs a **Services ID** for Sign in with Apple on the web:
+The server includes a connector so an AI assistant such as Claude can search, read and change your recaps. It needs three separate things: an account signed in on your iPhone, the app's **Recap in Claude** upload, and a **Services ID** for Sign in with Apple on the web.
 
-1. In Certificates, Identifiers & Profiles, **Identifiers**, **+**, choose **Services IDs**, and register one such as `com.yourname.recap.web`.
-2. Open it, tick **Sign in with Apple**, **Configure**: primary App ID your app; domain `recap.yourdomain.com`; return URL `https://recap.yourdomain.com/oauth/apple/callback`. Save ([Apple's instructions](https://developer.apple.com/documentation/signinwithapple/configuring-your-environment-for-sign-in-with-apple)).
-3. In `/etc/recap/recap.env` set `RECAP_APPLE_WEB_SERVICES_ID=com.yourname.recap.web`, then `dc up -d --force-recreate service`.
-4. In Claude, add a custom connector with the address `https://recap.yourdomain.com/mcp` and sign in with the same Apple Account you use in the app.
+1. In the app, go to **Settings** → **Recap in Claude** and turn on **Use Recap in Claude**. Choose **Include Audio** if you want audio in the mirror. If another iPhone already shares with Claude, tap **Use This iPhone for Claude**. Uploads go to your Recap server, not to a Claude account, and the server stores them encrypted with `mirror.key`.
+2. In Certificates, Identifiers & Profiles, **Identifiers**, **+**, choose **Services IDs**, and register one such as `com.yourname.recap.web`.
+3. Open it, tick **Sign in with Apple**, **Configure**: primary App ID your app; domain `recap.yourdomain.com`; return URL `https://recap.yourdomain.com/oauth/apple/callback`. Save ([Apple's instructions](https://developer.apple.com/documentation/signinwithapple/configuring-your-environment-for-sign-in-with-apple)).
+4. In `/etc/recap/recap.env` set `RECAP_APPLE_WEB_SERVICES_ID=com.yourname.recap.web`, then `dc up -d --force-recreate service`.
+5. In Claude, add a custom connector with the address `https://recap.yourdomain.com/mcp` and sign in with the same Apple Account you use in the app.
 
-### Transcription and recaps on the server
+On Route C, create the Services ID in your own Apple team as above. On Route B, a Services ID from your own Apple team returns a different Apple user identifier for the same Apple Account, so it does not match the account the TestFlight build created. On Route B the connector works only if the build's owner creates the Services ID in the build's team, registers your domain and return URL, and gives you the Services ID to set here. Passkeys and the recovery code do not link the two.
 
-The server can also transcribe recordings and write recaps itself, so the phone does less work. This uses a separate voice worker with large speech models and more setup. The voice worker is optional; see [`worker/README.md`](../worker/README.md) before you try it.
+### Transcription and speaker labels on the server
+
+The server can transcribe recordings and label speakers, so the phone does less work. Recaps are still written on the iPhone, with its on-device model or your cloud AI. This uses a separate voice worker with large speech models and more disk, memory and CPU (see [What you need](#2-what-you-need)). It works on Route B and Route C.
+
+1. Make sure `/etc/recap/recap.env` has `RECAP_RELEASE` set to the full 40-character commit you built the server image from (step 3.4), `RECAP_PUBLIC_URL=https://recap.yourdomain.com` (just the scheme and host, no path or port), and `RECAP_PROCESSING_MASTER_KEY_FILE=/run/recap-secrets/processing_master.key` (already in the example). If you set anything, run `dc up -d --force-recreate service`.
+
+   If `/etc/recap/secrets/processing_master.key` does not exist yet (for example on a server set up before this step), create it with the server image and copy it off the server with step 3.11 (replace `RELEASE` with the full commit). The secrets folder is normally mode `0500`, so open it for writing first and close it again:
+
+   ```sh
+   chmod 0700 /etc/recap/secrets
+   docker run --rm --network none --user 10001:10001 -v /etc/recap/secrets:/keys --entrypoint python recap-server:RELEASE -m recap_server.processing.keys generate --out /keys/processing_master.key
+   chmod 0500 /etc/recap/secrets
+   ```
+
+2. Run the worker script as root from the checkout. It builds `recap-worker:RELEASE`, downloads about 1.3 GB of models to `/srv/recap-models` if they are not there yet (checked against pinned SHA-256 hashes), starts the worker and checks it. Later runs verify the models and skip the download.
+
+   ```sh
+   cd /opt/recap
+   RECAP_SRC=/opt/recap bash deploy/start-worker.sh
+   ```
+
+   Wait for `OK: worker running`. Optional: to use OpenRouter cloud speech for the worker, set `RECAP_WORKER_CLOUD_ASR=openrouter` in `/etc/recap/recap.env`, put an OpenRouter key in `/etc/recap/secrets/openrouter.key` owned by `10001` with mode `0400`, and rerun the script; Parakeet stays as the fallback.
+
+3. In the app, go to **Settings** → **Transcription** → **Where Recap Does Its Work** and choose **Recap Server** or **Recap Server Only**. Leave **On-Device Only** off. The **Now** line should say **Using Recap server**.
 
 ## Troubleshooting
 
@@ -523,9 +570,11 @@ The server can also transcribe recordings and write recaps itself, so the phone 
 - A message about the mirror key refusing to start: the key in `/etc/recap/secrets/mirror.key` is not the one the database was made with. Put the right one back from your safe copy. Never make a new one for an existing database.
 - `Permission denied`: check the folders and files are owned by `10001` (step 3.5 and `ls -ln /etc/recap/secrets`).
 
+**The app does not show Where Recap Does Its Work.** The server reports processing unavailable when `RECAP_PROCESSING_MASTER_KEY_FILE` is unset or the master key file is missing. Check `ls -ln /etc/recap/secrets` (step 3.8) and `dc logs service | tail -40`.
+
 **`https://recap.yourdomain.com/v1/health` fails but the local check works.** It is Caddy or the network. Check `journalctl -u caddy --since "10 min ago"`. The usual causes are DNS not pointing at the server yet, or ports 80 and 443 blocked by a firewall.
 
-**Sign in with Apple fails in the app.** `RECAP_APPLE_AUDIENCE` does not match the app's bundle id. For Route B, confirm the bundle id with the build's owner. Fix the setting and run `dc up -d --force-recreate service`.
+**Sign in with Apple fails in the app.** `RECAP_APPLE_AUDIENCE` does not match the app's bundle id. For Route B, confirm the bundle id with the build's owner (`com.matthewschwartz.recap` for the public beta). Fix the setting and run `dc up -d --force-recreate service`.
 
 **Xcode cannot sign the app.** Check `RECAP_TEAM_ID` in `Config/Local.xcconfig` matches the team selected in Xcode, and that your bundle id is not already taken by someone else (pick another). After changing `Local.xcconfig`, run `xcodegen generate` again.
 

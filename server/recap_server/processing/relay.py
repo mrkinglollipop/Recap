@@ -11,8 +11,9 @@ How a span travels (the worker has no network; the relay Mac has no inbound port
 1. `cloud_asr.CloudSpeech` hands each span to `Chain`. If a relay agent has asked for work in the last `SEEN_FRESH_MS`,
    is ready and is not paused, `RelayClient` seals the span's WAV to its key. The `stt_relay_task` row holds the sealed
    audio and the public half of a one-use reply key pair.
-2. The agent (`server/tools/stt-relay/agent.py`) long-polls `POST /v1/stt-relay/claim` with its token, opens the audio,
-   transcribes it, seals `{text, words, model}` to the reply key and posts it to `/v1/stt-relay/result`.
+2. The agent (a separate program, not included in this repository) long-polls `POST /v1/stt-relay/claim` with its
+   token, opens the audio, transcribes it, seals `{text, words, model}` to the reply key and posts it to
+   `/v1/stt-relay/result`.
 3. The worker opens the reply, deletes the row and processes the words as it does the cloud provider's reply
    (`cloud_asr.CloudSpeech._timed`).
 
@@ -22,7 +23,7 @@ after claiming, or returns a failure or invalid reply. A failed agent pauses for
 `PAUSE_S`; an answer clears the count. A pause does not discard work already waiting or claimed. An agent can poll
 with `ready: false` or release claimed work it cannot run; unclaimed spans move on without waiting.
 
-A relay Mac can run on demand (`agent.py ondemand`): a poller checks for its own work and starts a model process only
+A relay host can run on demand: a poller checks for its own work and starts a model process only
 when memory, swap and load allow. The process exits when idle. Each agent claims only its own rows. The worker
 removes the task row regardless of outcome, without changing the job's stored audio. Logs record counts, durations
 and failure kinds, never audio, text or tokens.

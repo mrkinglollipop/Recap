@@ -47,18 +47,18 @@ If unsure, **just download**. You can switch later.
 On your Mac (for the app) and on your server (for the server):
 
 ```sh
-git clone https://github.com/<owner>/<repository>.git
+git clone https://github.com/mrkinglollipop/Recap.git
 ```
 
-`<owner>/<repository>` is the Recap repository's address, as shown on its GitHub page under the green **Code** button.
+To clone your own fork instead, use its address from below.
 
 ### Fork
 
-1. Open the Recap repository on GitHub and click **Fork** (top right), then **Create fork**. GitHub makes `https://github.com/<you>/<repository>`.
+1. Open the Recap repository on GitHub and click **Fork** (top right), then **Create fork**. GitHub makes `https://github.com/<you>/Recap`.
 2. Clone **your fork**, not the original:
 
    ```sh
-   git clone https://github.com/<you>/<repository>.git
+   git clone https://github.com/<you>/Recap.git
    ```
 
 3. Commit and push your changes to it as usual (`git add`, `git commit`, `git push`).
@@ -73,7 +73,7 @@ GitHub does not allow a private fork of a public repository, so make a new priva
 2. On your Mac:
 
    ```sh
-   git clone https://github.com/<owner>/<repository>.git recap
+   git clone https://github.com/mrkinglollipop/Recap.git recap
    cd recap
    git remote rename origin upstream
    git remote add origin https://github.com/<you>/recap.git
@@ -106,7 +106,7 @@ git push origin main
 After updating:
 
 - **App:** run `xcodegen generate` and build again in Xcode (SETUP.md, section 6).
-- **Server:** follow "Update the server" in SETUP.md, section 6. Always update the server and the app to the same revision, or update the server first: a newer app may need a newer server.
+- **Server:** follow "Update the server" in SETUP.md, section 6. Always update the server, its voice worker if you use server transcription, and the app to the same revision, or update the server first: a newer app may need a newer server.
 
 If `git pull` stops with a message about conflicts, you changed a file the update also changed. If you made no changes you want to keep, `git reset --hard upstream/main` (private copy) or `git reset --hard origin/main` (download or fork) throws your changes away and matches the update. This does not touch `Config/Local.xcconfig`, because git ignores it.
 
@@ -118,7 +118,7 @@ Recap is built so that nothing personal is in the code. Keep it that way in your
 | --- | --- | --- |
 | Your Team ID, bundle id, server host | `Config/Local.xcconfig` on your Mac | **No.** Listed in `.gitignore` |
 | Server settings | `/etc/recap/recap.env` on the server | **No.** Outside the code folder |
-| Server keys (`server_keys.json`, `mirror.key`, `.p8` files) | `/etc/recap/secrets` on the server, plus your safe copy | **Never** |
+| Server keys (`server_keys.json`, `mirror.key`, `processing_master.key`, `.p8` files) | `/etc/recap/secrets` on the server, plus your safe copy | **Never** |
 | AI keys | The iPhone's keychain, entered in the app | **Never** |
 | Your recordings and recaps | Your iPhone, your iCloud, your server | **Never** |
 
@@ -175,7 +175,7 @@ Security problems go privately, not in an issue: see [SECURITY.md](../SECURITY.m
 
 | I want to | Do this |
 | --- | --- |
-| Get the code | `git clone https://github.com/<owner>/<repository>.git` |
+| Get the code | `git clone https://github.com/mrkinglollipop/Recap.git` |
 | See which commit I have | `git rev-parse --short HEAD` |
 | Get the latest code | `git pull` (fork: **Sync fork** first; private copy: `git pull upstream main`) |
 | See what I changed | `git status` and `git diff` |
