@@ -1,0 +1,99 @@
+import Foundation
+@testable import Recap
+import XCTest
+
+final class HostedCloudUsageTests: XCTestCase {
+    func testReservationsCountAndOneLimitDoesNotPauseTheOthers() throws {
+        let usage = try fixture()
+        XCTAssertEqual(usage.status(for: .audio), .near)
+        XCTAssertEqual(usage.status(for: .recap), .paused(resetAt: 1_800_000_000_000))
+        XCTAssertEqual(usage.status(for: .ask), .available)
+        XCTAssertEqual(usage.status(for: .summary), .paused(resetAt: 1_799_971_200_000))
+        XCTAssertEqual(usage.allowance(for: .audio)?.remaining, 21_600_000)
+        XCTAssertEqual(usage.requestLimit(for: .ask)?.maxOutputTokens, 16000)
+    }
+
+    func testUsageDoesNotInventAFeatureOrAReset() throws {
+        let usage = try fixture(features: #"["audio","some_future_feature"]"#)
+        XCTAssertEqual(usage.status(for: .ask), .unavailable)
+        XCTAssertNil(usage.requestLimit(for: .ask))
+        XCTAssertNil(usage.monthlyResetAt)
+        XCTAssertEqual(usage.status(for: .audio), .near)
+    }
+
+    func testOperatorPauseAndUnknownFutureStopsFailClosedWithoutChangingUsage() throws {
+        for stop in [#""spending-paused""#, #""a-new-stop""#] {
+            let usage = try fixture(stop: stop)
+            XCTAssertEqual(usage.status(for: .ask), .servicePaused)
+            XCTAssertEqual(usage.allowance(for: .ask)?.remaining, 300)
+            XCTAssertEqual(usage.status(for: .summary), .servicePaused)
+        }
+    }
+
+    func testOverLimitAndExtremeValuesDoNotUnderflow() throws {
+        let data = Data(#"{"used":9223372036854775807,"reserved":9223372036854775807,"limit":300,"reset_at_ms":null}"#.utf8)
+        let allowance = try JSONDecoder().decode(HostedCloudUsage.Allowance.self, from: data)
+        XCTAssertEqual(allowance.remaining, 0)
+        XCTAssertEqual(allowance.fractionUsed, 1)
+    }
+
+    func testNegativeCountsAreNotPresentedAsMoreAllowance() {
+        let data = Data(#"{"used":-1,"reserved":0,"limit":300,"reset_at_ms":null}"#.utf8)
+        XCTAssertThrowsError(try JSONDecoder().decode(HostedCloudUsage.Allowance.self, from: data))
+    }
+
+    func testUsageReadsOnlyThePinnedEnrolledAccount() async throws {
+        let configuration = try hostedConfiguration()
+        let http = FakeAccountHTTP()
+        http.responses = [(200, fixtureJSON())]
+        let usage = try await HostedCloudUsageClient(http: http).read(configuration: configuration,
+                                                                      membership: membership(configuration), onDeviceOnly: false)
+        XCTAssertEqual(usage.status(for: .recap), .paused(resetAt: 1_800_000_000_000))
+        let request = try XCTUnwrap(http.requests.first)
+        XCTAssertEqual(request.url?.absoluteString, "https://cloud.example.com/v1/hosted/usage")
+        XCTAssertEqual(request.httpMethod, "GET")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture-session")
+    }
+
+    func testDisabledOnDeviceOnlyAndMismatchedHostDoNotSendUsage() async throws {
+        let http = FakeAccountHTTP()
+        let config = try hostedConfiguration()
+        let client = HostedCloudUsageClient(http: http)
+        let member = membership(config)
+        let other = try hostedConfiguration(address: "https://different.example.com")
+        for (candidate, enrollment, local) in [(nil, member, false), (config, nil, false),
+                                               (config, member, true), (other, member, false)] {
+            do {
+                _ = try await client.read(configuration: candidate, membership: enrollment, onDeviceOnly: local)
+                XCTFail("Usage should not have been sent")
+            } catch HostedCloudUsageClient.Failure.unavailable {}
+        }
+        XCTAssertTrue(http.requests.isEmpty)
+    }
+
+    private func hostedConfiguration(address: String = "https://cloud.example.com") throws -> HostedCloudConfiguration {
+        try XCTUnwrap(HostedCloudConfiguration(info: ["RecapHostedURL": address, "RecapHostedProcessingDisclosure": "Fixture",
+                                                      "RecapSignInWithApple": true]))
+    }
+
+    private func membership(_ configuration: HostedCloudConfiguration) -> HostedCloudMembership {
+        HostedCloudMembership(origin: configuration.origin,
+                              session: AccountSession(token: "fixture-session", accountID: "fixture-account", appleUser: "", created: true),
+                              joinedAt: 1000, active: true)
+    }
+
+    private func fixture(features: String = #"["audio","recap","ask","summary"]"#, stop: String = "null") throws -> HostedCloudUsage {
+        try JSONDecoder().decode(HostedCloudUsage.self, from: Data(fixtureJSON(features: features, stop: stop).utf8))
+    }
+
+    private func fixtureJSON(features: String = #"["audio","recap","ask","summary"]"#, stop: String = "null") -> String {
+        """
+        {"features":\(features),"stop_reason":\(stop),
+        "request_limits":{"ask":{"max_body_bytes":16777216,"max_part_bytes":131072,"max_input_tokens":32768,"max_output_tokens":16000,"max_parts":1}},
+        "audio":{"used":172800000,"reserved":21600000,"limit":216000000,"reset_at_ms":null},
+        "recap":{"used":299,"reserved":1,"limit":300,"reset_at_ms":1800000000000},
+        "ask":{"used":0,"reserved":0,"limit":300,"reset_at_ms":1800000000000},
+        "summary":{"used":400,"reserved":0,"limit":400,"reset_at_ms":1799971200000}}
+        """
+    }
+}

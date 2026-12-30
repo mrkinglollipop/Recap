@@ -320,6 +320,7 @@ struct RecapsList: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.controlsAboveTabBar) private var controlsAboveTabBar
+    @Environment(\.hostedCloudSettings) private var hostedCloudSettings
     /// HDR2: the unfolded sidebar's ideal width. On the Duo the system gives it about 320 pt whatever this says.
     static let sidebarWidth: CGFloat = 420
     /// The split view, its sheets and alerts; `body` adds the observers (split so the type checker keeps up).
@@ -496,6 +497,11 @@ struct RecapsList: View {
         settingsTarget = SettingsTarget(page: .ai, request: settingsRequest)
         openSettings()
     }
+    private func openHostedUsage() {
+        settingsRequest += 1
+        settingsTarget = SettingsTarget(page: .hostedUsage, request: settingsRequest)
+        openSettings()
+    }
     private func openIncomingImport() {
         guard !sample, library == nil, sidebarState.wrappedValue.consumeImportRequest(importRouter.request) else { return }
         pendant = false
@@ -661,6 +667,9 @@ struct RecapsList: View {
                                 HomeEmptyRecapHelp(openSettings: openAISettings)
                                     .listRowBackground(Color.clear)
                             }
+                        }
+                        if !selecting, !sample, showsToday, library == nil, let hostedCloudSettings {
+                            HostedCloudHomeNotice(model: hostedCloudSettings.usage, viewUsage: openHostedUsage)
                         }
                         // At accessibility sizes Library follows the days, so conversations show first.
                         if !typeSize.isAccessibilitySize { librarySection }
