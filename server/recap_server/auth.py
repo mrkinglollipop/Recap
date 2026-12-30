@@ -72,7 +72,10 @@ def _token_fields(payload, bad):
 
 
 def sign_in_fields(raw):
-    payload = _body(raw)
+    return _sign_in_fields(_body(raw))
+
+
+def _sign_in_fields(payload):
     bad = []
     token, nonce = _token_fields(payload, bad)
     user = _optional_text(payload, 'user', USER_MAX, bad)
@@ -131,11 +134,13 @@ def register(app, ctx):
 
     @app.post('/v1/auth/apple')
     async def sign_in(request: Request):
-        token, nonce, user, code, label = sign_in_fields(await request.body())
+        payload = _body(await request.body())
+        token, nonce, user, code, label = _sign_in_fields(payload)
         identity = await verified(token, nonce, user, status=401)
 
         def work(conn):
-            return accounts.sign_in_with_apple(conn, identity, nonce, label, now_ms=ctx.now(), config=ctx.config)
+            return accounts.sign_in_with_apple(conn, identity, nonce, label, now_ms=ctx.now(), config=ctx.config,
+                                               invite_code=payload.get('inviteCode'))
         signed_in = await run_in_threadpool(ctx.run, work)
         if code is not None:  # After the commit, outside any transaction. Its failure never changes the answer.
             failed = None

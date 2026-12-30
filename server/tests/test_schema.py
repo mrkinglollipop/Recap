@@ -13,7 +13,7 @@ from recap_server.config import Config
 
 # Not account-owned, and no foreign key to `account`, on purpose (001's header says why).
 NOT_ACCOUNT_OWNED = {'server', 'rate_limit', 'deletion_log', 'file_purge', 'oauth_client',
-                     'apple_revoke', 'apple_notification'}
+                     'apple_revoke', 'apple_notification', 'hosted_invite'}
 # processing_purge outlives the account (it names files and objects still to remove); processing_worker_state is the
 # worker's one row (cloud processing contract 5.4).
 # stt_relay_task holds a sealed span without an account identifier. The worker deletes its row; the API sweeps
@@ -57,7 +57,8 @@ def test_the_tables_are_2_1s_plus_server_file_purge_and_apple_nonce_and_all_stri
                                  'change_feed', 'device_push_token', 'diagnostic_metric', 'diagnostic_consent', 'diagnostic_request',
                                      'family_invite', 'family_link', 'recap_share',
                                      'mirror_account_projection', 'semantic_vector_usage',
-                                     'footnote_voice', 'footnote_voice_operation', 'footnote_claim_check'} | BOOKKEEPING | MIRROR_TABLES | PROCESSING_TABLES
+                                     'footnote_voice', 'footnote_voice_operation', 'footnote_claim_check',
+                                     'hosted_invite', 'hosted_enrollment'} | BOOKKEEPING | MIRROR_TABLES | PROCESSING_TABLES
     strict = {row[1] for row in conn.execute('PRAGMA table_list') if row[5]}
     assert names <= strict
     conn.close()
@@ -87,6 +88,7 @@ def test_every_account_owned_table_cascades_from_account(harness):
 def _fill(conn, account_id, session_id):
     """One row in every account-owned table."""
     key_id = uuid.uuid4().bytes
+    conn.execute('INSERT INTO hosted_enrollment(account_id, enrolled_at) VALUES (?, 1)', (account_id,))
     conn.execute('INSERT INTO apple_identity(sub, account_id, linked_at) VALUES (?, ?, 1)', (str(uuid.uuid4()), account_id))
     conn.execute('INSERT INTO passkey(id, account_id, credential_id, public_key, sign_count, name, created_at) '
                  "VALUES (?, ?, ?, x'01', 0, 'iPhone', 1)", (str(uuid.uuid4()), account_id, uuid.uuid4().bytes))
