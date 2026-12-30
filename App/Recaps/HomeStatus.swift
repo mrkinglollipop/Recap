@@ -60,11 +60,11 @@ enum HomeEmptyStart {
         if appleReady { return false }
         do {
             return try await PriorityWork.run(.utility) {
-                guard (try KeyStore().allAIKeysAbsent()) else { return false }
+                guard try KeyStore().allAIKeysAbsent() else { return false }
                 let items = SystemArchiveSecItems()
-                let hasNoServer = (try AccountSessionStore(items: items).read() == nil
-                    && RecapServerChoiceStore(items: items).read() == nil)
-                return showsRecapHelp(appleReady: false, keysAbsent: true, serverCanWrite: !hasNoServer)
+                let session = try AccountSessionStore(items: items).read()
+                let serverChoice = try RecapServerChoiceStore(items: items).read()
+                return showsRecapHelp(appleReady: false, keysAbsent: true, serverCanWrite: !(session == nil && serverChoice == nil))
             }
         } catch { return false }
     }

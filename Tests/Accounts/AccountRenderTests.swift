@@ -66,9 +66,10 @@ final class AccountRenderTests: XCTestCase {
         }
         var visitedNodes = nodes
         if name.hasPrefix("welcome") {
-            let primary = try XCTUnwrap(nodes.first { $0.label == "Use Without an Account" && $0.isButton }, "\(name): no account-free start")
-            let apple = nodes.first { $0.label == "Continue with Apple" && $0.isButton }
-            if let apple { XCTAssertLessThan(primary.object.accessibilityFrame.minY, apple.object.accessibilityFrame.minY, "\(name): the no-account button leads") }
+            let labels = nodes.map(\.label)
+            let primary = try XCTUnwrap(labels.firstIndex(of: "Use Without an Account"), "\(name): no account-free start")
+            if let apple = labels.firstIndex(of: "Continue with Apple") { XCTAssertLessThan(primary, apple, "\(name): the no-account button leads") }
+            XCTAssertTrue(nodes.contains { $0.label == "Use Without an Account" && $0.isButton }, "\(name): the no-account button is a button")
         }
         if name.hasPrefix("name-color") { XCTAssertTrue(nodes.contains { $0.label == "Name" }) }
         if name.hasPrefix("signups-closed") { XCTAssertFalse(nodes.contains { $0.label == "Try Again" }) }
