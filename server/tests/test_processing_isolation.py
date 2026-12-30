@@ -110,7 +110,8 @@ def test_nothing_outside_processing_imports_it_but_the_app_deletion_and_the_mirr
     # request upload bound its own stream; both authenticate the account and writer themselves.
     # footnote_voices.py (Footnote voices; its phone routes share voice_routes' writer and API checks): matches against the account's own voice documents through `voices` and
     # `voice_quality` (the same rule, read-only); every read names the token's account_id.
-    allowed = {'app.py': {'routes', 'voice_routes', 'relay', 'first_recaps', 'first_recap_requests'}, 'deletion.py': None, 'mirror.py': {'keys'},
+    # Hosted job payloads use only the wrapped key for the isolated hosted storage scope, not processing storage or routes.
+    allowed = {'hosted_jobs.py': {'keys'}, 'app.py': {'routes', 'voice_routes', 'relay', 'first_recaps', 'first_recap_requests'}, 'deletion.py': None, 'mirror.py': {'keys'},
                'server_audio.py': {'opuslog', 'store', 'tiering'}, 'footnote_voices.py': {'voices', 'voice_quality', 'processing.voice_routes'}}
     for source in sorted(PACKAGE.rglob('*.py')):
         if PROCESSING in source.parents:

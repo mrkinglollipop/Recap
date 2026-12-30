@@ -9,16 +9,16 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
-from . import hosted_delete, hosted_invites, hosted_meter, hosted_provider, registry, writers
+from . import hosted_delete, hosted_meter, hosted_provider, registry, writers
 from .config import DAY_MS, HOUR_MS
 from .errors import Failure, busy, invalid, not_found, not_writer
 from .objects import sessions_header
-from .processing import first_recap_requests, keys
+from .processing import keys
 
 PATH = '/v1/hosted/jobs'
 REQUEST_MS = 72 * HOUR_MS
 RESULT_MS = 7 * DAY_MS
-SEND_MS = 2 * 60 * 1000
+SEND_MS = 5 * 60 * 1000
 PARTS = frozenset(str(i) for i in range(1, 65))
 LOG = logging.getLogger(__name__)
 NO_STORE = {'Cache-Control': 'no-store'}
@@ -50,11 +50,12 @@ def _view(row, job):
 
 def _gate(conn, ctx, request):
     session, account = ctx.authenticate(conn, sessions_header(request))
-    if hosted_invites.enrolled_at(conn, account) is None:
+    enrollment = conn.execute('SELECT admission_epoch FROM hosted_enrollment WHERE account_id=?', (account,)).fetchone()
+    if enrollment is None:
         raise not_found()
     if not writers.is_writer(conn, account, session):
         raise not_writer()
-    return account
+    return account, enrollment[0]
 
 
 def release_unsent(conn, account, job=None):
@@ -208,24 +209,32 @@ def _ack(conn, account, job, raw, now):
     _finish(conn, account, job, row, 'acknowledged', outcome=outcome)
 
 
-def register(app, ctx):
+def available(config):
+    return config.hosted_enabled and hosted_provider.configured(config) is not None and keys.available(config)
+
+
+def register(app, ctx, *, read_envelope):
     uploads = asyncio.Semaphore(2)
 
-    async def run(request, work):
+    async def run(request, work=None, *, same_enrollment=None):
         def tx(conn):
-            account = _gate(conn, ctx, request)
-            return work(conn, account, _uuid(request.path_params['job_id']))
+            account, epoch = _gate(conn, ctx, request)
+            job = _uuid(request.path_params['job_id'])
+            if same_enrollment is not None and epoch != same_enrollment:
+                raise not_found()
+            return epoch if work is None else work(conn, account, job)
         return await run_in_threadpool(ctx.run, tx)
 
     @app.put(PATH + '/{job_id}')
     async def admit(request: Request):
-        await run(request, lambda conn, account, job: None)
+        enrollment = await run(request)
         if uploads.locked():
             raise busy()
         async with uploads:
             body_limit = min(ctx.config.hosted_job_body_bytes, hosted_provider.MAX_BODY)
-            raw = await first_recap_requests.read_envelope(request, 90, limit=body_limit, idle_seconds=15)
-            status, body = await run(request, lambda conn, account, job: _admit(conn, ctx, account, job, raw))
+            raw = await read_envelope(request, 90, limit=body_limit, idle_seconds=15)
+            status, body = await run(request, lambda conn, account, job: _admit(conn, ctx, account, job, raw),
+                                     same_enrollment=enrollment)
         return JSONResponse(body, status_code=status, headers=NO_STORE)
 
     @app.get(PATH + '/{job_id}')
@@ -370,7 +379,19 @@ def tick(ctx, *, send=None):
     dispatch = ctx.run(lambda conn: _claim(conn, ctx, upstream))
     if dispatch is None:
         return False
-    reply = (send or hosted_provider.send)(upstream, dispatch.body)
+    # This is the last gate before transport. Never start a part whose claim was fenced by cancellation or erasure.
+    def may_send(conn):
+        return conn.execute(
+            'SELECT 1 FROM hosted_job j JOIN hosted_job_part p ON p.account_id=j.account_id AND p.job_id=j.id '
+            'JOIN hosted_job_charge c ON c.id=p.send_id WHERE j.account_id=? AND j.id=? AND p.part=? AND c.id=? '
+            "AND j.state='sending' AND j.expires_at>? AND c.deadline>?",
+            (dispatch.account, dispatch.job, dispatch.part, dispatch.send_id, ctx.now(), ctx.now()),
+        ).fetchone() is not None
+
+    if ctx.run(may_send):
+        reply = (send or hosted_provider.send)(upstream, dispatch.body)
+    else:
+        reply = hosted_provider.Reply(error='provider-refused', cost=0)  # No transport call was made.
     ctx.run(lambda conn: _complete(conn, ctx, dispatch, reply))
     return True
 

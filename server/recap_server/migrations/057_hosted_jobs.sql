@@ -1,3 +1,10 @@
+-- An upload begun under a deleted enrollment must not be admitted under its replacement.
+ALTER TABLE hosted_enrollment ADD COLUMN admission_epoch TEXT NOT NULL DEFAULT '';
+UPDATE hosted_enrollment SET admission_epoch=lower(hex(randomblob(16)));
+CREATE TRIGGER hosted_enrollment_epoch AFTER INSERT ON hosted_enrollment BEGIN
+    UPDATE hosted_enrollment SET admission_epoch=lower(hex(randomblob(16))) WHERE account_id=new.account_id;
+END;
+
 -- Minimal retained receipts are enrollment-scoped. Payloads are sealed with the hosted-only storage key.
 CREATE TABLE hosted_job (
     account_id TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,

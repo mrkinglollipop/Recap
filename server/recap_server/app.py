@@ -415,7 +415,7 @@ def create_app(config: Config, *, clock=None, free_bytes=None, free_inodes=None,
     from . import hosted_delete, hosted_usage
     hosted_usage.register(app, ctx)
     hosted_delete.register(app, ctx)
-    hosted_jobs.register(app, ctx)
+    hosted_jobs.register(app, ctx, read_envelope=first_recap_requests.read_envelope)
     me.register(app, ctx)
     mirror.register(app, ctx)
     semantic_routes.register(app, ctx)

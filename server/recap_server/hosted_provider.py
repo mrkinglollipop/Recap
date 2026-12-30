@@ -19,7 +19,7 @@ LIMITS = {
 }
 MAX_BODY = max(limit['max_body_bytes'] for limit in LIMITS.values())
 MAX_REPLY = 1024**2
-SEND_SECONDS = 60
+SEND_SECONDS = 180
 
 
 def limits_for(config):
@@ -176,8 +176,10 @@ def send(upstream, body, *, transport=None):
     deadline = time.monotonic() + SEND_SECONDS
     try:
         with httpx.Client(transport=transport, trust_env=False, follow_redirects=False,
-                          timeout=httpx.Timeout(20, connect=10)) as client:
+                          timeout=httpx.Timeout(90, connect=10)) as client:
             with client.stream('POST', upstream.endpoint, headers=headers, content=data) as response:
+                if response.headers.get('Content-Encoding', 'identity').lower() != 'identity':
+                    return Reply(error='send-unconfirmed')
                 raw = bytearray()
                 for chunk in response.iter_bytes():
                     if time.monotonic() > deadline or len(raw) + len(chunk) > MAX_REPLY:

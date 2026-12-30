@@ -3,8 +3,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from . import hosted_meter, hosted_provider
-from .processing import keys
+from . import hosted_jobs, hosted_meter, hosted_provider
 from .objects import sessions_header
 
 
@@ -14,7 +13,7 @@ def register(app, ctx):
         def work(conn):
             _, account = ctx.authenticate(conn, sessions_header(request))
             state = hosted_meter.usage(conn, ctx.config, account, ctx.now())
-            if ctx.config.hosted_enabled and hosted_provider.configured(ctx.config) is not None and keys.available(ctx.config):
+            if hosted_jobs.available(ctx.config):
                 limits = hosted_provider.limits_for(ctx.config)
                 state.update(features=list(limits), request_limits=limits)
             elif state['stop_reason'] is None:

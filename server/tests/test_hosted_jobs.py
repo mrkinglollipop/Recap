@@ -273,7 +273,7 @@ def test_restart_after_process_loss_does_not_repeat_a_dispatched_part(relay):
     h = relay()
     with h.client() as client:
         assert not _tick(h, lambda *_: pytest.fail('dispatched part was sent a second time'))
-        h.clock.advance(120_000)
+        h.clock.advance(10 * 60_000)
         assert _get(client, owner, job).json()['job']['error'] == 'send-unconfirmed'
         assert _get(client, owner, job, '/result/1').status_code == 409
 
@@ -347,3 +347,78 @@ def test_api_lifespan_runs_jobs_without_a_polling_phone(relay, monkeypatch):
         assert _put(client, owner, job, _body()).status_code == 202
         assert complete.wait(5), 'server did not dispatch and settle the synthetic job'
         assert _get(client, owner, job).json()['job']['state'] == 'ready'
+
+
+def test_admission_cannot_cross_a_hosted_deletion_and_reenrollment(relay, monkeypatch):
+    from recap_server import deletion, hosted_delete
+    from recap_server.app import first_recap_requests
+
+    receipt = tokens.new_token()
+    read = first_recap_requests.read_envelope
+
+    async def replace_enrollment(request, *args, **kwargs):
+        raw = await read(request, *args, **kwargs)
+        context = h.app.state.context
+        context.run(lambda conn: hosted_delete._accept(
+            conn, owner.session_id, owner.account_id, receipt, now_ms=h.clock.now_ms()))
+        deletion.run_due(h.config, h.storage, now_ms=h.clock.now_ms())
+        with db.transaction(h.config.database_path) as conn:
+            hosted_invites.enroll(conn, owner.account_id, now_ms=h.clock.now_ms())
+        return raw
+
+    monkeypatch.setattr(first_recap_requests, 'read_envelope', replace_enrollment)
+    h = relay()
+    owner = _enroll(h)
+    with h.client() as client:
+        response = _put(client, owner, _job_id(), _body())
+        assert (response.status_code, response.json()) == (404, {'error': 'not-found'})
+    assert h.rows('SELECT count(*) FROM hosted_job') == [(0,)]
+    assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(0, 0)]
+
+
+def test_deletion_after_claim_but_before_post_does_not_send(relay, monkeypatch):
+    from recap_server import hosted_jobs
+
+    h = relay()
+    owner = _enroll(h)
+    job = _job_id()
+    with h.client() as client:
+        assert _put(client, owner, job, _body(parts=[REQUEST, REQUEST])).status_code == 202
+        context = h.app.state.context
+        run = context.run
+
+        def delete_after_claim(work):
+            value = run(work)
+            if isinstance(value, hosted_jobs.Dispatch):
+                response = client.put('/v1/hosted/deletion', headers=owner.headers, json={'receipt': tokens.new_token()})
+                assert response.status_code == 202
+            return value
+
+        monkeypatch.setattr(context, 'run', delete_after_claim)
+        _tick(h, lambda *_: pytest.fail('a deleted claim reached the provider'))
+    assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(0, 0)]
+
+
+@pytest.mark.parametrize('response_kind', ['redirect', 'compressed'])
+def test_provider_transport_does_not_follow_redirects_or_decode_compressed_replies(relay, response_kind):
+    import gzip
+    import httpx
+    from recap_server import hosted_provider
+
+    h = relay()
+    upstream = hosted_provider.configured(h.config)
+    wire, _ = hosted_provider.prepare(REQUEST, hosted_provider.LIMITS['recap'])
+    count = 0
+
+    def upstream_response(_):
+        nonlocal count
+        count += 1
+        if response_kind == 'redirect':
+            return httpx.Response(307, headers={'Location': 'https://other.example/v1/chat/completions'})
+        content = b'{"choices":[{"message":{"content":"fixture result"},"finish_reason":"stop"}]}'
+        return httpx.Response(200, headers={'Content-Encoding': 'gzip'}, content=gzip.compress(content))
+
+    reply = hosted_provider.send(upstream, wire, transport=httpx.MockTransport(upstream_response))
+    assert count == 1
+    assert reply.error == ('provider-refused' if response_kind == 'redirect' else 'send-unconfirmed')
+    assert reply.content is None
