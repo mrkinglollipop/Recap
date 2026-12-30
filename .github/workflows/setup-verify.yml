@@ -1,0 +1,109 @@
+name: Setup verification (temporary)
+
+on:
+  push:
+    branches: [docs/setup-corrections]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-setup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Follow the documented server and worker setup in containers
+        run: |
+          set -euxo pipefail
+          sudo rm -rf /opt/recap
+          sudo git clone --branch docs/setup-corrections --single-branch https://github.com/mrkinglollipop/Recap.git /opt/recap
+          cd /opt/recap
+          RELEASE=$(git rev-parse HEAD)
+          test ${#RELEASE} -eq 40
+          echo "RELEASE=$RELEASE"
+
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq git python3 sqlite3 gettext-base ca-certificates curl
+          docker compose version
+
+          sudo install -d -o 10001 -g 10001 -m 0700 /srv/recap
+          sudo install -d -m 0755 /etc/recap
+          sudo install -d -o 10001 -g 10001 -m 0700 /etc/recap/secrets
+
+          sudo cp deploy/recap.env.example /etc/recap/recap.env
+          sudo sed -i \
+            -e "s|^RECAP_RELEASE=.*|RECAP_RELEASE=$RELEASE|" \
+            -e "s|^RECAP_PUBLIC_HOST=.*|RECAP_PUBLIC_HOST=recap.example.test|" \
+            -e "s|^RECAP_PUBLIC_URL=.*|RECAP_PUBLIC_URL=https://recap.example.test|" \
+            -e "s|^RECAP_OAUTH_ISSUER=.*|RECAP_OAUTH_ISSUER=https://recap.example.test|" \
+            -e "s|^RECAP_PASSKEY_RP_ID=.*|RECAP_PASSKEY_RP_ID=recap.example.test|" \
+            -e "s|^RECAP_APPLE_AUDIENCE=.*|RECAP_APPLE_AUDIENCE=com.matthewschwartz.recap|" \
+            -e "s|^RECAP_APP_URL_SCHEME=.*|RECAP_APP_URL_SCHEME=com.matthewschwartz.recap|" \
+            -e "s|^RECAP_OWNER_TIME_ZONE=.*|RECAP_OWNER_TIME_ZONE=UTC|" \
+            /etc/recap/recap.env
+          sudo chmod 0400 /etc/recap/recap.env
+          grep -E '^RECAP_RELEASE=|^RECAP_PROCESSING_MASTER_KEY_FILE=|^RECAP_APPLE_AUDIENCE=|^RECAP_APP_URL_SCHEME=' /etc/recap/recap.env
+
+          sudo python3 deploy/server-keygen.py /etc/recap/secrets/server_keys.json
+          sudo chown 10001:10001 /etc/recap/secrets/server_keys.json
+
+          sudo docker build -f deploy/server.Dockerfile -t "recap-server:$RELEASE" .
+          sudo docker image inspect -f 'server image bytes={{.Size}}' "recap-server:$RELEASE"
+
+          sudo docker run --rm --network none --entrypoint python -e RECAP_DATA_DIR=/srv/recap "recap-server:$RELEASE" -c "from recap_server.config import Config; from recap_server.processing import keys; print('capabilities_without_master_key:', keys.available(Config.from_env()))"
+
+          sudo docker run --rm --network none --user 10001:10001 -v /etc/recap/secrets:/keys --entrypoint python "recap-server:$RELEASE" -c "
+import os
+from cryptography.fernet import Fernet
+fd = os.open('/keys/mirror.key', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
+os.write(fd, Fernet.generate_key())
+os.close(fd)
+print('mirror key made')"
+          sudo docker run --rm --network none --user 10001:10001 -v /etc/recap/secrets:/keys --entrypoint python "recap-server:$RELEASE" -m recap_server.processing.keys generate --out /keys/processing_master.key
+          sudo chmod 0500 /etc/recap/secrets
+          sudo ls -ln /etc/recap/secrets
+          for f in server_keys.json mirror.key processing_master.key; do
+            test "$(sudo stat -c '%u %g %a' /etc/recap/secrets/$f)" = "10001 10001 400"
+          done
+
+          dc() { sudo docker compose -p recap -f deploy/compose.yaml --env-file /etc/recap/recap.env "$@"; }
+          dc run --rm service migrate
+          dc up -d service
+          sleep 20
+          curl -fsS http://127.0.0.1:8850/v1/health
+          sudo docker logs recap-service-1 2>&1 | tail -20
+          sudo docker logs recap-service-1 2>&1 | grep -F 'mirror key: using RECAP_MIRROR_KEY_FILE (outside the data volume)'
+          sudo docker logs recap-service-1 2>&1 | grep -F 'Application startup complete.'
+
+          TOKEN=$(sudo docker exec -i recap-service-1 python - <<'PY'
+          import time, uuid
+          from recap_server.config import Config
+          from recap_server import db, sessions
+          cfg = Config.from_env()
+          with db.transaction(cfg.database_path) as conn:
+              account_id = str(uuid.uuid4())
+              conn.execute('INSERT INTO account(id, created_at) VALUES (?, ?)', (account_id, int(time.time() * 1000)))
+              started = sessions.start(conn, account_id, 'apple', 'setup check')
+          print(started.token)
+          PY
+          )
+          CAP=$(curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8850/v1/processing/capabilities)
+          echo "capabilities: $CAP"
+          python3 -c "import json,sys; d=json.loads(sys.argv[1]); assert d['processing'] is True; print('processing reported available')" "$CAP"
+
+          sudo RECAP_SRC=/opt/recap bash deploy/start-worker.sh 2>&1 | tee /tmp/start-worker.log
+          grep -F 'image built in' /tmp/start-worker.log
+          grep -F 'keys.available in worker: True' /tmp/start-worker.log
+          grep -F 'heartbeat age s:' /tmp/start-worker.log
+          grep -F 'OK: worker running' /tmp/start-worker.log
+
+          sudo docker inspect -f 'worker: {{.State.Status}} restarts={{.RestartCount}} image={{.Config.Image}} net={{.HostConfig.NetworkMode}}' recap-worker-1
+          sudo docker inspect -f 'service: {{.State.Status}} health={{.State.Health.Status}} image={{.Config.Image}}' recap-service-1
+          sudo docker image inspect -f 'worker image bytes={{.Size}}' "recap-worker:$RELEASE"
+          sudo du -sm /srv/recap-models
+          sudo find /srv/recap-models -type f | wc -l
+
+          CAP=$(curl -fsS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8850/v1/processing/capabilities)
+          echo "capabilities after worker: $CAP"
+          python3 -c "import json,sys; d=json.loads(sys.argv[1]); assert d['processing'] is True" "$CAP"

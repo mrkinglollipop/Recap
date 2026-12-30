@@ -17,8 +17,8 @@ result are in the [server's processing package](../server/recap_server/processin
 | `recap_worker/grouping.py` | The phone's speaker grouping (community-1: powerset segmentation, PLDA, VBx), `grouping='phone'` (default) |
 | `recap_worker/speakers.py` | Fingerprint averaging, linking speakers across windows (0.5, the phone's `clusterThreshold`), the phone's naming rule (`>= 0.6`, `>= 0.05` ahead) |
 | `recap_worker/pipeline.py`, `__main__.py` | `process(path, loaders) -> Result` and the CLI |
-| `recap_worker/result.py` | The CLI's result shape, in one module (`recap.worker.result/1`); the server's format 1 is built by track 1.4 |
-| `fetch_models.py` | Host-side model download (standard library only, SHA-256 pinned) |
+| `recap_worker/result.py` | The CLI's result shape, in one module (`recap.worker.result/1`); the server's format 1 is built by `server/recap_server/processing/result.py` |
+| `fetch_models.py` | Host-side model download (SHA-256 pinned; needs the worker Python packages) |
 | `benchmark.py`, `make_sample_audio.py` | Stage 0.1: speed, memory, word error and the fingerprint check over public audio (`--grouping` picks the speaker grouping) |
 | `compare_mirror.py` | Compare the models against the phone's results on one account's mirrored recordings (words, coverage, speakers, time); numbers only |
 | `bakeoff_mirror.py`, `fetch_bakeoff_models.py` | Compare candidate speech models against the baseline through the phone's front end; uses a separate model folder |
@@ -46,12 +46,13 @@ voice.close()
 
 Times are relative to the array given. `speech.stamps` and `voice.stamps` name the files and hashes
 (`ModelStamp(name, file, sha256)`). `opuslog.CaptureFileReader` plus `opuslog.SegmentAudioReader` give the
-phone's decoded frames with wall ms, for 1.4's reader or to check it against.
+phone's decoded frames with wall ms, for the server's reader or to check it against.
 
 ## Models: no login, no token
 
-The five model files are public sherpa-onnx release assets on GitHub, and the two PLDA files are public
-FluidInference files on Hugging Face; **no Hugging Face token is needed**.
+The model files are public release assets on GitHub and Hugging Face; **no Hugging Face token is needed**.
+`fetch_models.py` downloads both speech models (v2 and v3), Silero VAD, the speaker segmentation and
+fingerprinting models, and the PLDA files.
 
 | Role | File | Size |
 |---|---|---|
@@ -79,30 +80,42 @@ Two fixes that the measurements forced, both general:
   long silence (the same audio a few hundred ms later transcribes fine). Blind 15 s pieces gave 17 % word
   error on the benchmark; pieces that start where Silero VAD hears speech give 4.6 %. It also skips silence.
 
-**Where the models live: a host folder, mounted read-only at `/models`**, not the image. The image stays at
-552 MB instead of about 1.2 GB, a deploy rebuilds without downloading 560 MB again, and models change on
-their own schedule. Each result stamps the hashes it ran with, and `load()` re-hashes the files against
-code-pinned values (about 2 s), so changing both a model and its adjacent manifest cannot authorize it.
-The host directory is outside the writable Recap data volume and must stay root-owned, mode 0755.
-The Parakeet files come from fixed upstream Hugging Face revisions and match the existing runtime pins.
+**Where the models live: a host folder, mounted read-only at `/models`**, not the image. The image holds
+the code and packages; the model files are about 1.3 GB in total. A deploy rebuilds the image without
+downloading the models again, and models change on their own schedule. Each result stamps the hashes it
+ran with, and `load()` re-hashes the files against code-pinned values (about 2 s), so changing both a
+model and its adjacent manifest cannot authorize it. The host directory is outside the writable Recap
+data volume and must stay root-owned, mode 0755. The Parakeet files come from fixed upstream Hugging Face
+revisions and match the existing runtime pins.
+
+On the server host, `deploy/start-worker.sh` runs the download inside the worker image into
+`/srv/recap-models` and verifies it on later runs. To download or verify by hand, use the worker's Python
+packages (see "Run" below):
 
 ```sh
 sudo install -d -o root -g root -m 0755 /srv/recap-models
-sudo python3 worker/fetch_models.py /srv/recap-models   # on the server host; about 1 minute
+sudo server/.venv/bin/python worker/fetch_models.py /srv/recap-models
 ```
 
 ## Run
 
+The server uses `deploy/start-worker.sh` (docs/SETUP.md, "Transcription and speaker labels on the
+server"). It builds `recap-worker:$RECAP_RELEASE`, fetches or verifies the models in `/srv/recap-models`,
+starts the worker and checks it.
+
+For the host commands below, install libopus0 (`apt install -y libopus0`) and
+[uv](https://docs.astral.sh/uv/), then from the repository root:
+
 ```sh
-# Anywhere with the packages (server/pyproject.toml extra `worker`) and libopus0:
-python -m recap_worker transcribe segment.opuslog --models /srv/recap-models -o result.json
+cd server && uv sync --frozen --extra worker --extra benchmark && cd ..
+
+# Transcribe with the host packages:
+PYTHONPATH=worker server/.venv/bin/python -m recap_worker transcribe segment.opuslog --models /srv/recap-models -o result.json
 
 # Benchmark/sample generation additionally needs the `benchmark` extra (PyAV); it is deliberately
 # absent from the production worker image.
-uv sync --extra worker --extra benchmark
-
 # To measure `.opuslog` in the worker image, with the container limits of deploy/compose.yaml:
-docker compose -p recap -f deploy/compose.yaml --profile worker build worker
+RECAP_RELEASE=local docker compose -p recap -f deploy/compose.yaml --profile worker build worker
 docker run --rm --user 10001:10001 --read-only --tmpfs /tmp:size=64m --cap-drop ALL \
   --security-opt no-new-privileges --memory 3g --memory-swap 3g --cpus 2 --cpu-shares 256 --network none \
   -v /srv/recap-models:/models:ro -v /srv/recap/worker-bench:/bench:ro \
@@ -114,13 +127,9 @@ Benchmark audio: `make_sample_audio.py LIBRISPEECH_DIR OUT_DIR` builds a 10-minu
 conversation (as `.opuslog` and `.m4a`, with its truth file) and two 15 s clips per speaker, from any
 LibriSpeech subset (CC BY 4.0, https://www.openslr.org/12). Never use anyone's recordings.
 
-Tests: `python -m pytest worker/tests` (no models; libopus and PyAV needed). With
+Tests: `server/.venv/bin/python -m pytest worker/tests` after the host setup above (no models; libopus and PyAV needed). With
 `RECAP_WORKER_MODELS=/path/to/models` two more tests run the real models on the first minute of
 `App/Resources/SyntheticSoak.opuslog`.
-
-Do **not** start Compose with `--profile worker` yet. Track 1.4 must first add the configured
-`recap_server.processing.worker` module, or the restart policy will crash-loop. The host's mirror key
-must also have been moved out of `/srv/recap`: until then the worker's required data mount exposes it.
 
 ## Measured before the current purity and gap-handling changes (2026-11-22, cloud container, not a production host)
 
@@ -274,8 +283,8 @@ embeddings' 3.3-4.2, and VBx gets the already-scaled features), with the same re
 |---|---|---|---|---|---|---|
 | `phone` | **4** | **1.000** | 1.000 | 9.2 % (9.0 / 0.3 / 0.0) | 101 s (6.0x) | 1,147 MB |
 | `pyannote` | 4 | 1.000 | 1.000 | 9.2 % | 122 s | |
-| `sherpa` (default) | 7 | 0.996 | 0.954 | 12.5 % (confusion 4.1) | 260 s (2.3x) | 365 MB |
+| `sherpa` | 7 | 0.996 | 0.954 | 12.5 % (confusion 4.1) | 260 s (2.3x) | 365 MB |
 
 Whole `benchmark.py` job, same contended container: `phone` 4 of 4 speakers, purity 1.0, word error
 4.6 %, turns 147 s, peak 1,214 MB; `sherpa` 7 of 4, purity 0.996, 4.6 %, turns 192 s, peak 1,211 MB.
-The default stays `sherpa` until the coordinator switches it.
+The default is `phone`; `sherpa` is the alternative shown above.

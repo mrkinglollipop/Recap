@@ -30,7 +30,7 @@ services:
       RECAP_NEW_APPLE_ACCOUNTS: ${RECAP_NEW_APPLE_ACCOUNTS:-on}
       RECAP_PASSKEY_RP_ID: ${RECAP_PASSKEY_RP_ID:?set RECAP_PASSKEY_RP_ID in /etc/recap/recap.env}
       # Mirror key: read from the read-only secrets mount; while that file is absent the server uses the
-      # old copy on the data volume, with a warning. deploy/README.md, "Mirror key location".
+      # old copy on the data volume, with a warning.
       RECAP_MIRROR_KEY_FILE: ${RECAP_MIRROR_KEY_FILE:-/run/recap-secrets/mirror.key}
       RECAP_MIRROR_KEY_LEGACY_FILE: /srv/recap/mirror.key
       RECAP_APPLE_WEB_SERVICES_ID: ${RECAP_APPLE_WEB_SERVICES_ID:-}
@@ -42,8 +42,8 @@ services:
       RECAP_PUBLIC_URL: ${RECAP_PUBLIC_URL:?set RECAP_PUBLIC_URL in /etc/recap/recap.env}
       # The API maintenance pass owns tiering, hydration and object deletion. Workers remain networkless.
       RECAP_PROCESSING_OBJECT_STORE_FILE: ${RECAP_PROCESSING_OBJECT_STORE_FILE:-/run/recap-secrets/recap-audio.conf}
-      # Cloud processing switches (deploy/README.md, "Cloud processing (stage 1) host steps"). Both are off until
-      # recap.env sets them: no master key means processing answers processing-unavailable; account keys stay off.
+      # Cloud processing switches. Both are off until recap.env sets them: no master key means processing
+      # answers processing-unavailable; account keys stay off.
       RECAP_PROCESSING_MASTER_KEY_FILE: ${RECAP_PROCESSING_MASTER_KEY_FILE:-}
       RECAP_FIRST_RECAP_SENDS: ${RECAP_FIRST_RECAP_SENDS:-off}
       RECAP_FIRST_RECAP_PILOT_SESSION: ${RECAP_FIRST_RECAP_PILOT_SESSION:-}
@@ -125,13 +125,9 @@ services:
       driver: json-file
       options: {max-size: 10m, max-file: '3'}
 
-  # Stage-1 voice worker (cloud-processing contract, section 8). Behind the `worker` profile, so
-  # recap-deploy (which builds and starts only `service`) and a plain `docker compose up` leave it
-  # off. Do not start the profile until track 1.4 supplies recap_server.processing.worker and the
-  # host mirror key has moved out of /srv/recap; either omission would crash-loop or expose the key.
-  # Once those preconditions are met, benchmark with
-  #   docker compose -p recap -f deploy/compose.yaml --env-file /etc/recap/recap.env --profile worker run --rm worker \
-  #     benchmark ... (see worker/README.md)
+  # Voice worker. Behind the `worker` profile, so a plain `docker compose up` leaves it off.
+  # deploy/start-worker.sh starts it: it builds the image, fetches or verifies the models, starts
+  # the worker and checks it (docs/SETUP.md).
   worker:
     profiles: [worker]
     image: recap-worker:${RECAP_WORKER_RELEASE:-${RECAP_RELEASE:-local}}
@@ -144,7 +140,7 @@ services:
         UV_SHA256_ARM64: ${UV_SHA256_ARM64:-c366847fc6260c3fa101be0a99ed1ac8613537ea3ec4fa6e4aac5d1a173945ec}
         LIBOPUS_VERSION: ${LIBOPUS_VERSION:-1.5.2-2*}
     user: '10001:10001'
-    # Entry point `python -m` at nice 19; the module is track 1.4's job runner.
+    # Entry point `python -m` at nice 19; the module runs the job supervisor.
     command: [recap_server.processing.worker]
     environment:
       RECAP_DATA_DIR: /srv/recap

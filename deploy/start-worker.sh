@@ -1,7 +1,7 @@
 #!/bin/bash
-# Start or rebuild the stage-1 voice worker (compose profile `worker`) for the live release. Prints only status and numbers.
+# Start or rebuild the voice worker (compose profile `worker`) for the release in /etc/recap/recap.env. Prints only status and numbers.
 # Run on the host as root, with RECAP_SRC set to a full source tree (server/, deploy/, worker/) at the live
-# release commit; see docs/deploy/LIVE.md, "Start or rebuild the worker". Not run by recap-deploy.
+# release commit; see docs/SETUP.md, "Transcription and speaker labels on the server".
 set -euo pipefail
 : "${RECAP_SRC:?set RECAP_SRC to the source tree at the live release}"
 REL=$(sed -n 's/^RECAP_RELEASE=//p' /etc/recap/recap.env | tail -1)
@@ -11,8 +11,8 @@ MODELS=/srv/recap-models
 PUBLIC_URL=$(sed -n 's/^RECAP_PUBLIC_URL=//p' /etc/recap/recap.env | tail -1)
 [[ "$PUBLIC_URL" =~ ^https://[A-Za-z0-9.-]+$ ]] || { echo "STOP: RECAP_PUBLIC_URL in recap.env must be https://<host>"; exit 1; }
 PUBLIC_HOST=${PUBLIC_URL#https://}
-# Cloud transcripts (OpenRouter) are off unless recap.env says RECAP_WORKER_CLOUD_ASR=openrouter (docs/deploy/LIVE.md,
-# "Cloud transcripts (OpenRouter)"). Off: compose.yaml alone, and the worker keeps `network_mode: none`.
+# Cloud transcripts (OpenRouter) are off unless recap.env says RECAP_WORKER_CLOUD_ASR=openrouter
+# (deploy/recap.env.example). Off: compose.yaml alone, and the worker keeps `network_mode: none`.
 CLOUD=$(sed -n 's/^RECAP_WORKER_CLOUD_ASR=//p' /etc/recap/recap.env | tail -1 | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
 CLOUD=${CLOUD:-off}
 case "$CLOUD" in
@@ -26,7 +26,7 @@ if [[ $CLOUD == openrouter ]]; then
   [[ -f $KEYFILE ]] || { echo "STOP: cloud transcripts are on but $KEYFILE is missing"; exit 1; }
   [[ "$(stat -c '%u %a' "$KEYFILE")" == "10001 400" ]] || { echo "STOP: $KEYFILE must be owner 10001, mode 0400"; exit 1; }
 fi
-# An optional Mac relay runs before the provider (compose.stt-relay.yaml).
+# An optional Mac speech relay (not included in this repository) runs before the provider.
 # Enable it with cloud transcripts and RECAP_STT_RELAY=on.
 RELAY=$(sed -n 's/^RECAP_STT_RELAY=//p' /etc/recap/recap.env | tail -1 | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
 RELAY=${RELAY:-off}
@@ -41,7 +41,7 @@ case "$RELAY" in
 esac
 echo "cloud transcripts: $CLOUD, STT relay: $RELAY"
 cd "$RECAP_SRC"
-chmod -R go+rX "$RECAP_SRC"   # as recap-deploy does; the upload is umask 077
+chmod -R go+rX "$RECAP_SRC"   # make the checkout readable by the container user even if uploaded with umask 077
 dcw() { docker compose -p recap "${FILES[@]}" --env-file deploy/pins.env --env-file /etc/recap/recap.env --profile worker "$@"; }
 started=no
 cleanup() {

@@ -1,7 +1,8 @@
 # Cloud speech-to-text for the voice worker (OpenRouter), OFF unless /etc/recap/recap.env sets
 # RECAP_WORKER_CLOUD_ASR=openrouter. Only deploy/start-worker.sh adds this file, and only then; with the switch
 # off neither this file nor anything in it is used, and the worker keeps `network_mode: none` from compose.yaml.
-# Turning it on and off: docs/deploy/LIVE.md, "Cloud transcripts (OpenRouter)".
+# Turning it on and off: set RECAP_WORKER_CLOUD_ASR=off or openrouter in /etc/recap/recap.env (deploy/recap.env.example)
+# and rerun deploy/start-worker.sh.
 #
 # Network reach when on: the worker joins `recap-stt`, an internal network (no route out) whose only other member is
 # `stt-egress`. That container is a CONNECT proxy (recap_server.processing.egress) that opens tunnels to

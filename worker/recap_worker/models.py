@@ -1,6 +1,6 @@
 """The models, behind two small interfaces: load, run on a 16 kHz PCM window, release.
 
-This is the interface the server's job code binds to (contract section 10: track 1.4's
+This is the interface the server's job code binds to (the server's
 `processing/asr.py` and `processing/diarize.py` are thin adapters over it):
 
     speech = SpeechModel.load(models_root, threads=2)   # Parakeet v2, no VAD (speech_gate='silero': with Silero)

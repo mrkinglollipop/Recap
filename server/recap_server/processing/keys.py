@@ -1,4 +1,4 @@
-"""Processing keys (docs/architecture/cloud-processing-contract.md, section 5.2).
+"""Processing keys (cloud processing contract, section 5.2).
 
 **Master key.** One Fernet key in the read-only secrets mount, named by `RECAP_PROCESSING_MASTER_KEY_FILE`
 (`/run/recap-secrets/processing_master.key` in the container, `/etc/recap/secrets/processing_master.key` on the host,

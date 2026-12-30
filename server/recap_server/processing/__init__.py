@@ -1,1 +1,1 @@
-"""Cloud processing, stage 1 (docs/architecture/cloud-processing-contract.md). Package marker only."""
+"""Cloud processing, stage 1. Package marker only."""
