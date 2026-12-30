@@ -1,0 +1,204 @@
+import Foundation
+import GRDB
+
+/// Submits and collects recap and summary jobs through the hosted relay. Only new conversations of an active
+/// member are owned; anything older, private or on-device-only stays with the phone's existing path.
+actor HostedRecapRuntime {
+    private let queue: ProcessingQueue
+    private let configuration: HostedCloudConfiguration
+    private let membershipStore: HostedCloudMembershipStore
+    private let jobStore: HostedJobStore
+    private let http: any AccountHTTPTransport
+    private let now: () -> Int64
+    private let onDeviceOnly: @Sendable () -> Bool
+    private let pollDelay: Int64 = 5_000
+    private let retryDelay: Int64 = 60_000
+
+    init(queue: ProcessingQueue, configuration: HostedCloudConfiguration,
+         membershipStore: HostedCloudMembershipStore = HostedCloudMembershipStore(),
+         jobStore: HostedJobStore, http: any AccountHTTPTransport = AccountURLSession(timeout: 20),
+         now: @escaping () -> Int64 = { Int64((Date().timeIntervalSince1970 * 1000).rounded()) },
+         onDeviceOnly: @escaping @Sendable () -> Bool = { false }) {
+        self.queue = queue; self.configuration = configuration; self.membershipStore = membershipStore
+        self.jobStore = jobStore; self.http = http; self.now = now; self.onDeviceOnly = onDeviceOnly
+    }
+
+    private func currentMembership() -> HostedCloudMembership? {
+        guard let membership = try? membershipStore.read(), membership.origin == configuration.origin else { return nil }
+        return membership
+    }
+
+    /// True when hosted routing is responsible for this queued job. It must not fall back to a personal key
+    /// while membership is active, even if the relay is offline or a limit is currently paused.
+    func owns(_ job: ProcessingQueue.Job) -> Bool {
+        guard let membership = currentMembership(), membership.active,
+              !onDeviceOnly(), job.desired, job.state == "queued",
+              ["extract", "day", "week"].contains(job.kind), job.reason != "ask", !job.route.hasPrefix("hosted:") else { return false }
+        do {
+            guard try !queue.isKeptPrivate(job) else { return false }
+            return try queue.store.database.queue.read { db in
+                try Self.eligible(db, job, membership: membership, queue: queue, onDeviceOnly: false)
+            }
+        } catch { return false }
+    }
+
+    private static func eligible(_ db: Database, _ job: ProcessingQueue.Job, membership: HostedCloudMembership,
+                                 queue: ProcessingQueue, onDeviceOnly: Bool) throws -> Bool {
+        guard !onDeviceOnly, job.desired, ["extract", "day", "week"].contains(job.kind), job.reason != "ask",
+              !job.route.hasPrefix("hosted:"), try !queue.isKeptPrivate(db, job) else { return false }
+        if job.kind == "extract" {
+            guard let id = Int64(job.target),
+                  let conv = try Row.fetchOne(db, sql: "SELECT state,start_time,transcript_rev FROM conversation WHERE id=?", arguments: [id]),
+                  (conv["state"] as String) == "closed",
+                  (conv["start_time"] as Int64) > membership.joinedAt,
+                  job.inputRev >= (conv["transcript_rev"] as Int64) else { return false }
+            return true
+        }
+        // Summary inputs must not include any conversation that predates joining this phone.
+        guard let material = try RollupInputBuilder.collect(db, key: job.target, timeZone: queue.store.timeZone),
+              !material.isEmpty else { return false }
+        let starts = material.items.map(\.conversationStart) + material.conversations.map(\.startTime)
+        return !starts.isEmpty && starts.allSatisfy { $0 > membership.joinedAt }
+    }
+
+    private func readUsage(_ membership: HostedCloudMembership) async -> HostedCloudUsage? {
+        do {
+            return try await HostedCloudUsageClient(http: http).read(configuration: configuration, membership: membership,
+                                                                     onDeviceOnly: false)
+        } catch { return nil }
+    }
+
+    /// Called by the processing transport for one picked hosted job. True means this path owns the job now,
+    /// including when it stays queued for a paused limit or an unavailable relay.
+    func submit(_ picked: ProcessingQueue.Job, settings: (() -> ConversationBuilder.JobSettings)?) async -> Bool {
+        guard let membership = currentMembership(), membership.active, !onDeviceOnly() else { return false }
+        do {
+            guard try await queue.store.database.queue.read({ db in
+                try Self.eligible(db, picked, membership: membership, queue: queue, onDeviceOnly: onDeviceOnly())
+            }) else { return false }
+        } catch { return false }
+        let feature: HostedCloudFeature = picked.kind == "extract" ? .recap : .summary
+        guard let usage = await readUsage(membership) else {
+            try? queue.deferHosted(generation: picked.generation, until: now() + retryDelay)
+            return true
+        }
+        let status = usage.status(for: feature)
+        switch status {
+        case .available, .near:
+            break
+        case .paused(let reset):
+            try? queue.deferHosted(generation: picked.generation, until: max(now() + retryDelay, reset ?? 0))
+            return true
+        case .unavailable, .servicePaused:
+            try? queue.deferHosted(generation: picked.generation, until: now() + 5 * retryDelay)
+            return true
+        }
+        guard let limit = usage.requestLimit(for: feature) else {
+            try? queue.deferHosted(generation: picked.generation, until: now() + 5 * retryDelay)
+            return true
+        }
+        let hostedID = UUID()
+        let onDevice = onDeviceOnly()
+        let prepared: (ProcessingQueue.Job, [ProcessingQueue.Prepared])?
+        do {
+            prepared = try queue.prepareHosted(picked, limits: limit, hostedID: hostedID, gate: { db in
+                try Self.eligible(db, picked, membership: membership, queue: queue, onDeviceOnly: onDevice)
+            })
+        } catch { return true }
+        guard let (job, parts) = prepared else { return true }
+        let kind: HostedJobKind = picked.kind == "extract" ? .recap : .summary
+        do {
+            let envelope = try HostedChatWire.envelope(kind: kind, requestBodies: parts.map(\.body))
+            let scope = HostedJobScope(origin: membership.origin, accountID: membership.session.accountID)
+            let target = HostedJobTarget(key: "\(picked.kind):\(job.target)", version: job.generation)
+            let stored = try await jobStore.prepare(scope: scope, target: target, kind: kind, body: envelope, id: hostedID)
+            let progress = try await advance(stored, scope: scope, allowSubmit: true)
+            if progress == .pending { try? queue.scheduleHostedPoll(hostedID: hostedID, until: now() + pollDelay) }
+        } catch {
+            try? queue.scheduleHostedPoll(hostedID: hostedID, until: now() + pollDelay)
+        }
+        return true
+    }
+
+    private func advance(_ stored: HostedStoredJob, scope: HostedJobScope, allowSubmit: Bool) async throws -> HostedJobCollector.Progress {
+        let remote = HostedJobClient(configuration: configuration, http: http) { _ in
+            (try? membershipStore.read()) ?? nil
+        }
+        let collector = HostedJobCollector(store: jobStore, remote: remote)
+        let queue = self.queue
+        return try await collector.advance(id: stored.id, scope: scope, now: now(), allowSubmit: allowSubmit, need: { _ in
+            guard let state = try? queue.hostedNeed(forHostedID: stored.id) else { return .obsolete }
+            switch state.need {
+            case .needed: return .needed
+            case .obsolete: return .obsolete
+            case .alreadyApplied: return .alreadyApplied
+            }
+        }, applyIfCurrentOnce: { job, parts in
+            guard let state = try? queue.hostedNeed(forHostedID: job.id) else { return .discarded }
+            switch state.need {
+            case .alreadyApplied: return .applied
+            case .obsolete: return .discarded
+            case .needed:
+                let outcome = try queue.receiveHosted(generation: state.generation, hostedID: job.id, parts: parts)
+                return outcome == .applied ? .applied : .discarded
+            }
+        })
+    }
+
+    /// At every wake, recover any reservation first, then follow its original ID. A per-job lock is implicit
+    /// in this actor; a task cancelled by iOS stops before a new ID could ever be minted.
+    func reconcile() async {
+        guard let membership = currentMembership() else {
+            // Hosted enrollment was deleted (or this build no longer points at it): give any local rows back
+            // to the phone's ordinary path and close the device outbox. Nothing is sent hosted again.
+            for pending in (try? await jobStore.allPendingIDs()) ?? [] where !Task.isCancelled {
+                if let route = try? queue.hostedNeed(forHostedID: pending.id) { try? queue.releaseUnsentHosted(generation: route.generation) }
+                try? await jobStore.close(pending.id, scope: pending.scope)
+            }
+            return
+        }
+        let scope = HostedJobScope(origin: membership.origin, accountID: membership.session.accountID)
+        if let routes = try? queue.hostedRouteIDs() {
+            for route in routes where !Task.isCancelled {
+                if (try? await jobStore.read(route.id, scope: scope)) == nil,
+                   let snapshot = try? queue.hostedSnapshot(hostedID: route.id) {
+                    let kind: HostedJobKind = snapshot.kind == "extract" ? .recap : .summary
+                    if let envelope = try? HostedChatWire.envelope(kind: kind, requestBodies: snapshot.requestBodies) {
+                        let target = HostedJobTarget(key: "\(snapshot.kind):\(snapshot.target)", version: snapshot.generation)
+                        _ = try? await jobStore.prepare(scope: scope, target: target, kind: kind, body: envelope, id: route.id)
+                    }
+                }
+            }
+        }
+        let ids = (try? await jobStore.pendingIDs(scope: scope)) ?? []
+        for id in ids where !Task.isCancelled {
+            guard let stored = try? await jobStore.read(id, scope: scope), !stored.closed else { continue }
+            let active = currentMembership()?.active == true
+            let route = try? queue.hostedNeed(forHostedID: id)
+            do {
+                let progress = try await advance(stored, scope: scope, allowSubmit: active)
+                switch progress {
+                case .replacement(let newID):
+                    guard let generation = route?.generation else { break }
+                    if active {
+                        try? queue.rebindHosted(generation: generation, to: newID)
+                        try? queue.scheduleHostedPoll(hostedID: newID, until: now() + pollDelay)
+                    } else {
+                        try? queue.releaseUnsentHosted(generation: generation)
+                        try? await jobStore.close(newID, scope: scope)
+                    }
+                case .notFound:
+                    if let generation = route?.generation { try? queue.releaseUnsentHosted(generation: generation) }
+                    try? await jobStore.close(id, scope: scope)
+                case .pending:
+                    try? queue.scheduleHostedPoll(hostedID: id, until: now() + pollDelay)
+                case .closed:
+                    break
+                }
+            } catch {
+                // Keep the same identity and bytes. A network error or interrupted wake only postpones lookup.
+                try? queue.scheduleHostedPoll(hostedID: id, until: now() + max(pollDelay, retryDelay))
+            }
+        }
+    }
+}

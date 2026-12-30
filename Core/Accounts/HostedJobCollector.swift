@@ -4,17 +4,16 @@ import Foundation
 /// applies validated results with a durable job-ID marker in its own transaction.
 actor HostedJobCollector {
     enum Need { case needed, obsolete, alreadyApplied }
-    enum Progress: Equatable { case pending, replacement(UUID), closed, failed(String?) }
+    enum Progress: Equatable { case pending, replacement(UUID), closed, notFound, failed(String?) }
     private let store: HostedJobStore
     private let remote: any HostedJobRemote
     private var advancing: Set<UUID> = []
 
     init(store: HostedJobStore, remote: any HostedJobRemote) {
-        self.store = store
-        self.remote = remote
+        self.store = store; self.remote = remote
     }
 
-    func advance(id: UUID, scope: HostedJobScope, now: Int64,
+    func advance(id: UUID, scope: HostedJobScope, now: Int64, allowSubmit: Bool = true,
                  need: (HostedStoredJob) async throws -> Need,
                  applyIfCurrentOnce: (HostedStoredJob, [String]) async throws -> HostedJobOutcome) async throws -> Progress {
         guard advancing.insert(id).inserted else { return .pending }
@@ -25,6 +24,7 @@ actor HostedJobCollector {
         let receipt: HostedJobReceipt
         if job.firstAttemptAt == nil {
             guard try await need(job) == .needed else { return try await close(job) }
+            guard allowSubmit else { return .notFound }
             switch try await store.beginSubmission(id, scope: scope, now: now) {
             case .started(let marked): receipt = try await remote.submit(marked)
             case .backoff: return .pending
@@ -36,7 +36,8 @@ actor HostedJobCollector {
             do {
                 receipt = try await remote.lookup(job)
             } catch HostedJobClient.Failure.unknownHostedJob {
-                guard try await need(job) == .needed else { return try await discardPending(job) }
+                guard try await need(job) == .needed else { return try await close(job) }
+                guard allowSubmit else { return .notFound }
                 switch try await store.beginSubmission(id, scope: scope, now: now, after: .unknownHostedJob) {
                 case .started(let marked): receipt = try await remote.submit(marked)
                 case .backoff: return .pending

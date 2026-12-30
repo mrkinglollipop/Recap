@@ -55,7 +55,7 @@ struct HostedJobClient: HostedJobRemote {
     }
 
     func lookup(_ job: HostedStoredJob) async throws -> HostedJobReceipt {
-        let data = try await send(job, method: "GET", success: [200], lookup: true)
+        let data = try await send(job, method: "GET", success: [200], lookup: true, allowInactive: true)
         return try HostedJobReceipt.decode(data, for: job)
     }
 
@@ -66,7 +66,7 @@ struct HostedJobClient: HostedJobRemote {
     }
 
     func result(_ job: HostedStoredJob, part: Int) async throws -> String {
-        let data = try await send(job, method: "GET", suffix: "/result/\(part)", success: [200])
+        let data = try await send(job, method: "GET", suffix: "/result/\(part)", success: [200], allowInactive: true)
         guard let reply = try? JSONDecoder().decode(Completion.self, from: data),
               reply.choices.count == 1, let only = reply.choices.first, only.finishReason == "stop",
               !only.message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw Failure.invalidResult }
@@ -75,18 +75,18 @@ struct HostedJobClient: HostedJobRemote {
 
     func acknowledge(_ job: HostedStoredJob, outcome: HostedJobOutcome) async throws {
         _ = try await send(job, method: "POST", suffix: "/ack", body: JSONEncoder().encode(Acknowledgement(outcome: outcome)),
-                           success: [204])
+                           success: [204], allowInactive: true)
     }
 
     func cancel(_ job: HostedStoredJob) async throws {
-        let data = try await send(job, method: "DELETE", success: [200])
+        let data = try await send(job, method: "DELETE", success: [200], allowInactive: true)
         let receipt = try HostedJobReceipt.decode(data, for: job)
         guard receipt.state == .cancelled else { throw Failure.invalidResponse }
     }
 
     private func send(_ job: HostedStoredJob, method: String, suffix: String = "", body: Data? = nil,
-                      success: Set<Int>, lookup: Bool = false) async throws -> Data {
-        guard let membership = try await access(job), membership.active, membership.session.accountID == job.scope.accountID,
+                      success: Set<Int>, lookup: Bool = false, allowInactive: Bool = false) async throws -> Data {
+        guard let membership = try await access(job), allowInactive || membership.active, membership.session.accountID == job.scope.accountID,
               configuration.origin == job.scope.origin, membership.origin == job.scope.origin else { throw Failure.noAccess }
         let url = configuration.origin.appendingPathComponent("v1/hosted/jobs/\(job.id.uuidString.lowercased())\(suffix)")
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)

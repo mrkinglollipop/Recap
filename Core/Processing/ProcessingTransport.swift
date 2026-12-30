@@ -162,6 +162,7 @@ actor ProcessingTransport {
     /// P9: the xAI batch route; nil leaves it out (P6 to P8's tests).
     private let batch: BatchWorker?
     private let serverRecaps: ServerFirstRecapRuntime?
+    private let hostedRecaps: HostedRecapRuntime?
 
     init(queue: ProcessingQueue, http: ProcessingHTTP, keys: ProviderKeyStoring, pauses: ProcessingPausing,
          isOnDeviceOnly: @escaping @Sendable () -> Bool, maxLive: Int = 4,
@@ -169,7 +170,8 @@ actor ProcessingTransport {
          now: @escaping () -> Int64 = { Int64((Date().timeIntervalSince1970 * 1000).rounded()) }, batch: BatchWorker? = nil,
          sleep: @escaping @Sendable (UInt64) async -> Void = { try? await Task.sleep(nanoseconds: $0) },
          defaults: AccountSettings = .standard, isActive: (@Sendable () async -> Bool)? = nil,
-         serverRecaps: ServerFirstRecapRuntime? = nil, sendWindow: (@Sendable () async -> TimeInterval)? = nil) {
+         serverRecaps: ServerFirstRecapRuntime? = nil, sendWindow: (@Sendable () async -> TimeInterval)? = nil,
+         hostedRecaps: HostedRecapRuntime? = nil) {
         self.isActive = isActive
         self.sendWindow = sendWindow
         self.defaults = defaults
@@ -183,6 +185,7 @@ actor ProcessingTransport {
         self.admission = admission
         self.pushes = ProcessingWork(admission: admission)
         self.serverRecaps = serverRecaps
+        self.hostedRecaps = hostedRecaps
     }
 
     func setHook(_ hook: @escaping (ProcessingStep) throws -> Void) {
@@ -267,6 +270,7 @@ actor ProcessingTransport {
             recovered = true
         }
         if !stopping { await serverRecaps?.reconcile(settings: settings) }
+        if !stopping, let hostedRecaps, !deleted { await hostedRecaps.reconcile() }
         guard !deleted else { return }
         var sends: [Int64: Int] = [:]
         repeat {
@@ -470,6 +474,11 @@ actor ProcessingTransport {
         // (the probe's included), with no suspension until the request exists. A switch turned
         // on between `pick` and here leaves the job untouched: no key read, no `URLRequest`.
         guard !deleted, !isOnDeviceOnly() else { return }
+        if let hostedRecaps, await hostedRecaps.owns(job) {
+            guard !stopping else { return }
+            _ = await hostedRecaps.submit(job, settings: settings)
+            return
+        }
         if let serverRecaps, try serverRecaps.owns(job) {
             guard !stopping else { return }
             let sentOrReserved = try? await serverRecaps.submit(job, settings: settings)
