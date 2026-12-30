@@ -326,7 +326,7 @@ Your server is ready. Go on to the app.
 
 ### Route B: someone's TestFlight build
 
-**Public beta.** Join the public beta at [https://testflight.apple.com/join/2aWsVdPR](https://testflight.apple.com/join/2aWsVdPR). Build 20262206.16 is named **Recap Pendant**. Its app code is identical to `main`, it needs iOS 27.0 or later, it is iPhone only, and places are limited. For this build, the bundle id is `com.matthewschwartz.recap`: use it for `RECAP_APPLE_AUDIENCE` and `RECAP_APP_URL_SCHEME`.
+**Public beta.** Join the public beta at [https://testflight.apple.com/join/2aWsVdPR](https://testflight.apple.com/join/2aWsVdPR). TestFlight shows the app as **Recap Pendant** (**Recap** on the Home Screen). The beta follows `main` but can be some days behind; it needs iOS 27.0 or later, is iPhone only, and places are limited. Its bundle id is `com.matthewschwartz.recap`: use it for `RECAP_APPLE_AUDIENCE` and `RECAP_APP_URL_SCHEME`.
 
 The build's default sign-in goes to the owner's own server, which takes no new accounts. On first launch, choose **Use Your Own Server…** or **Set Up Later** before you sign in. See [First run](#5-first-run-on-the-iphone).
 
