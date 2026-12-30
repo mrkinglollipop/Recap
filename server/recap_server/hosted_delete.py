@@ -44,7 +44,7 @@ def _read(conn, secret, now_ms):
 
 
 def _accept(conn, session, account, receipt, *, now_ms):
-    from . import deletion
+    from . import deletion, hosted_jobs
 
     digest = tokens.hash_token(receipt)
     active = conn.execute('SELECT receipt_hash FROM hosted_deletion_active WHERE account_id=?', (account,)).fetchone()
@@ -60,6 +60,7 @@ def _accept(conn, session, account, receipt, *, now_ms):
     scope = row[0]
     conn.execute('INSERT INTO hosted_deletion_receipt(receipt_hash,storage_account_id) VALUES (?,?)', (digest, scope))
     conn.execute('INSERT INTO hosted_deletion_active(account_id,receipt_hash) VALUES (?,?)', (account, digest))
+    hosted_jobs.release_unsent(conn, account)
     if scope is not None:
         # The scope has its own keys, objects and jobs, and no Apple identity. Never purge the sign-in account here.
         deletion._delete(conn, scope, now_ms, record=False)
