@@ -422,3 +422,90 @@ def test_provider_transport_does_not_follow_redirects_or_decode_compressed_repli
     assert count == 1
     assert reply.error == ('provider-refused' if response_kind == 'redirect' else 'send-unconfirmed')
     assert reply.content is None
+
+def test_invalid_late_upload_does_not_bind_an_unsubmitted_cancellation(relay):
+    h = relay()
+    owner = _enroll(h)
+    job = _job_id()
+    with h.client() as client:
+        assert client.delete(f'{ROOT}/{job}', headers=owner.headers).status_code == 200
+        assert _put(client, owner, job, b'broken JSON').status_code == 422
+        response = _put(client, owner, job, _body())
+        assert (response.status_code, response.json()['job']['state']) == (200, 'cancelled')
+        assert _put(client, owner, job, _body() + b'\n').json() == {'error': 'idempotency-conflict'}
+        assert _usage(client, owner)['recap']['reserved'] == 0
+
+
+@pytest.mark.parametrize('busy_at', [2, 3])
+def test_transient_database_busy_does_not_lose_a_known_reply_or_resend(relay, monkeypatch, busy_at):
+    from recap_server.errors import busy
+
+    h = relay()
+    owner = _enroll(h)
+    job = _job_id()
+    with h.client() as client:
+        assert _put(client, owner, job, _body()).status_code == 202
+        context = h.app.state.context
+        run = context.run
+        transactions, sends = 0, 0
+
+        def one_busy_transaction(work):
+            nonlocal transactions
+            transactions += 1
+            if transactions == busy_at:
+                raise busy()
+            return run(work)
+
+        def upstream_send(upstream, body):
+            nonlocal sends
+            sends += 1
+            return _reply(upstream, body)
+
+        with monkeypatch.context() as seam:
+            seam.setattr(context, 'run', one_busy_transaction)
+            assert _tick(h, upstream_send)
+        assert sends == 1
+        assert _get(client, owner, job, '/result/1').status_code == 200
+    assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(30, 0)]
+
+
+def test_exhausted_busy_gate_releases_a_proven_unsent_hold(relay, monkeypatch):
+    from recap_server.errors import busy
+
+    h = relay()
+    owner = _enroll(h)
+    job = _job_id()
+    with h.client() as client:
+        assert _put(client, owner, job, _body()).status_code == 202
+        context = h.app.state.context
+        run = context.run
+        transactions = 0
+
+        def busy_gate(work):
+            nonlocal transactions
+            transactions += 1
+            if 2 <= transactions <= 4:
+                raise busy()
+            return run(work)
+
+        with monkeypatch.context() as seam:
+            seam.setattr(context, 'run', busy_gate)
+            assert _tick(h, lambda *_: pytest.fail('a send with no clean gate reached the provider'))
+        assert _get(client, owner, job).json()['job']['error'] == 'busy'
+        assert _usage(client, owner)['recap']['reserved'] == 0
+    assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(0, 0)]
+
+
+def test_success_without_billing_usage_keeps_cost_unresolved_not_zero(relay):
+    from recap_server.hosted_provider import Reply
+
+    h = relay()
+    owner = _enroll(h)
+    job = _job_id()
+    with h.client() as client:
+        assert _put(client, owner, job, _body()).status_code == 202
+        assert _tick(h, lambda *_: Reply(content='a usable result with unknown cost'))
+        assert client.post(f'{ROOT}/{job}/ack', headers=owner.headers, json={'outcome': 'applied'}).status_code == 204
+        assert _usage(client, owner)['recap']['used'] == 1
+    assert h.rows('SELECT cost_microusd FROM hosted_spend_reservation') == [(None,)]
+    assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(0, 32968)]

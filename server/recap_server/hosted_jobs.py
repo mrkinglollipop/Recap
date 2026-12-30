@@ -103,18 +103,7 @@ def _lookup(conn, account, job, now):
     return _job(conn, account, job)
 
 
-def _admit(conn, ctx, account, job, raw):
-    now, config = ctx.now(), ctx.config
-    digest = hashlib.sha256(raw).hexdigest()
-    row = _job(conn, account, job)
-    if row is not None:
-        if row['digest'] is not None and row['digest'] != digest:
-            raise Failure(409, 'idempotency-conflict')
-        if row['digest'] is None:  # DELETE won the race. Bind the ID but do not admit work.
-            conn.execute('UPDATE hosted_job SET digest=? WHERE account_id=? AND id=?', (digest, account, job))
-        return 200, _view(_lookup(conn, account, job, now), job)
-    if not config.hosted_enabled:
-        raise Failure(503, 'hosted-disabled')
+def _submission(config, raw):
     payload = registry.body(raw)
     if not {'kind', 'requests'} <= payload.keys() or payload.keys() - {'kind', 'requests', 'replaces_expired_job_id'}:
         raise invalid('body')
@@ -127,9 +116,26 @@ def _admit(conn, ctx, account, job, raw):
     if not isinstance(requests, list) or not 1 <= len(requests) <= limit['max_parts']:
         raise invalid('requests')
     prepared = [hosted_provider.prepare(request, limit) for request in requests]
-    previous = None
-    if 'replaces_expired_job_id' in payload:
-        previous = _uuid(payload['replaces_expired_job_id'], 'replaces_expired_job_id')
+    previous = (_uuid(payload['replaces_expired_job_id'], 'replaces_expired_job_id')
+                if 'replaces_expired_job_id' in payload else None)
+    return kind, limit, prepared, previous
+
+
+def _admit(conn, ctx, account, job, raw):
+    now, config = ctx.now(), ctx.config
+    digest = hashlib.sha256(raw).hexdigest()
+    row = _job(conn, account, job)
+    if row is not None:
+        if row['digest'] is not None and row['digest'] != digest:
+            raise Failure(409, 'idempotency-conflict')
+        if row['digest'] is None:  # DELETE won the race. Bind only a valid submission; never admit it.
+            _submission(config, raw)
+            conn.execute('UPDATE hosted_job SET digest=? WHERE account_id=? AND id=?', (digest, account, job))
+        return 200, _view(_lookup(conn, account, job, now), job)
+    if not config.hosted_enabled:
+        raise Failure(503, 'hosted-disabled')
+    kind, limit, prepared, previous = _submission(config, raw)
+    if previous is not None:
         replaced = _lookup(conn, account, previous, now)
         if replaced['kind'] != kind or replaced['state'] != 'expired' or replaced['error'] != 'result-expired':
             raise invalid('replaces_expired_job_id')
@@ -341,6 +347,8 @@ def _complete(conn, ctx, dispatch, reply):
         else:
             conn.execute('UPDATE hosted_spend_total SET spent_microusd=spent_microusd+?,'
                          'reserved_microusd=reserved_microusd-? WHERE one=1', (reply.cost, charge[0]))
+    # A known response can still have unknown billing. End its dispatch lease, but leave the spending
+    # reservation unresolved rather than reporting an estimate as a received bill.
     if reply.error != 'send-unconfirmed':
         conn.execute('DELETE FROM hosted_job_charge WHERE id=?', (send_id,))
     if not current or row['state'] != 'sending':
@@ -373,6 +381,16 @@ def _complete(conn, ctx, dispatch, reply):
                      (ctx.now() + RESULT_MS, account, job))
 
 
+def _retry_busy(ctx, work):
+    """Retry the same database transaction, never the provider call. Context.run already bounds each lock wait."""
+    for attempt in range(3):
+        try:
+            return ctx.run(work)
+        except Failure as error:
+            if error.code != 'busy' or attempt == 2:
+                raise
+
+
 def tick(ctx, *, send=None):
     """Spend a persisted receipt before any network call; do not retry a previously started send."""
     upstream = hosted_provider.configured(ctx.config) if ctx.config.hosted_enabled else None
@@ -388,11 +406,17 @@ def tick(ctx, *, send=None):
             (dispatch.account, dispatch.job, dispatch.part, dispatch.send_id, ctx.now(), ctx.now()),
         ).fetchone() is not None
 
-    if ctx.run(may_send):
+    refusal = 'provider-refused'
+    try:
+        allowed = _retry_busy(ctx, may_send)
+    except Failure as error:
+        # A failed database gate didn't start the transport. Settle that proved non-send at zero.
+        allowed, refusal = False, error.code
+    if allowed:
         reply = (send or hosted_provider.send)(upstream, dispatch.body)
     else:
-        reply = hosted_provider.Reply(error='provider-refused', cost=0)  # No transport call was made.
-    ctx.run(lambda conn: _complete(conn, ctx, dispatch, reply))
+        reply = hosted_provider.Reply(error=refusal, cost=0)
+    _retry_busy(ctx, lambda conn: _complete(conn, ctx, dispatch, reply))
     return True
 
 
