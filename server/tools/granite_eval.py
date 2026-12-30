@@ -179,7 +179,7 @@ class FixtureMirror(Mirror):
         yield self.conn
 
     @contextmanager
-    def _snapshot(self, deadline=None):
+    def _snapshot(self, deadline=None, need=None, filters=None):
         yield self.conn
 
 
