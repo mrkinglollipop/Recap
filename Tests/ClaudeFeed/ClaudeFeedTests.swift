@@ -37,9 +37,11 @@ import BackgroundTasks
 final class FakeClaudeDownload: ClaudeAudioDownloading {
     let source: URL
     var count = 0
+    var error: Error?
     init(source: URL) { self.source = source }
     func download(_ url: URL, maxBytes: Int64) async throws -> URL {
         count += 1
+        if let error { throw error }
         let target = source.deletingLastPathComponent().appendingPathComponent(UUID().uuidString).appendingPathExtension("wav")
         try FileManager.default.copyItem(at:source,to:target); return target
     }
@@ -76,6 +78,65 @@ final class ClaudeFeedTests: XCTestCase {
         if kind == "import_audio" { payload.url = "https://fixture.invalid/audio.wav"; payload.max_bytes = 536_870_912; payload.content_type = "audio/wav" }
         return ClaudeFeedItem(id:id,kind:kind,payload:payload)
     }
+    @MainActor func testInterruptedAudioRetriesWholeBeforeAcknowledgingExactlyOnce() async throws {
+        let f = try Fixture(), source = try f.local.source(seconds: 30)
+        var interrupt = true
+        // Use the real placement/converter with a deterministic expiration during decode.
+        f.applier.handlers["import_audio"] = { _, key, control in
+            let interrupted = interrupt, local = f.local
+            return .addition(try await Task.detached {
+                let session = local.session(source)
+                let probe = try OutsideAudioReader.probe(session, now: local.now)
+                return try local.placement.add(session: session, probe: probe, hash: key, evidence: nil,
+                    control: control, capacity: { 100_000_000_000 }) { milliseconds in
+                        if interrupted && milliseconds >= 10_000 { control.cancel() }
+                    }
+            }.value)
+        }
+        await f.start([Self.item(1, "import_audio")])
+        let first = await f.client.refresh()
+        XCTAssertFalse(first)
+        XCTAssertTrue(f.wire.acks.isEmpty)
+        XCTAssertNil(try f.applier.store.outcome(account: f.session.accountID, id: 1))
+        XCTAssertEqual(try f.local.scalar("SELECT count(*) FROM outside_import WHERE state='ready'"), 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: source.path), "The complete source remains available for retry")
+
+        interrupt = false
+        let retried = await f.client.refresh()
+        XCTAssertTrue(retried)
+        let row = try XCTUnwrap(f.local.placement.imports().first { $0.state == "ready" })
+        XCTAssertGreaterThanOrEqual(row.duration, 30_000)
+        XCTAssertLessThanOrEqual(row.duration, 30_040)
+        XCTAssertEqual(try f.local.scalar("SELECT count(*) FROM outside_import WHERE state='ready'"), 1)
+        XCTAssertEqual(try f.count("claude_feed_application"), 1)
+        XCTAssertEqual(f.wire.acks.map(\.0), [1])
+        let again = await f.client.refresh()
+        XCTAssertTrue(again)
+        XCTAssertEqual(try f.local.scalar("SELECT count(*) FROM outside_import WHERE state='ready'"), 1)
+        XCTAssertEqual(try f.count("owner_action"), 1)
+    }
+
+    @MainActor func testUnavailableAudioReportsRejectionButNetworkFailureStaysRetryable() async throws {
+        let f = try Fixture()
+        await f.start([Self.item(1, "import_audio")])
+        f.downloader.error = URLError(.networkConnectionLost)
+        let interrupted = await f.client.refresh()
+        XCTAssertFalse(interrupted)
+        XCTAssertTrue(f.wire.acks.isEmpty)
+        XCTAssertNotNil(f.client.message)
+        XCTAssertNil(try f.applier.store.outcome(account: f.session.accountID, id: 1))
+
+        // The real downloader rejects non-success HTTP responses, including expired links.
+        let reason = "The download wasn’t supported audio within the 512 MiB limit."
+        f.downloader.error = ClaudeFeedRejection(reason: reason)
+        let rejected = await f.client.refresh()
+        XCTAssertTrue(rejected)
+        XCTAssertEqual(f.wire.acks.map(\.1), ["rejected"])
+        XCTAssertEqual(f.wire.acks.first?.2, reason, "The source receives the rejection, not an applied acknowledgment")
+        XCTAssertEqual(try f.applier.store.outcome(account: f.session.accountID, id: 1)?.state, "rejected")
+        XCTAssertEqual(try f.count("outside_import"), 0)
+    }
+
     @MainActor func testEveryKindDeliveredTwiceAppliesOnceAcknowledgesAndAdvances() async throws {
         let f = try Fixture(); f.wire.consume = false
         await f.start([Self.item(1,"save_to_recap"),Self.item(2),Self.item(3,"import_audio")])
@@ -291,6 +352,11 @@ final class ClaudeFeedTests: XCTestCase {
         XCTAssertFalse(ClaudeAudioDownload.accepts(response("audio/mp4"),bytes:101,limit:100))
         XCTAssertFalse(ClaudeAudioDownload.accepts(response("audio/mp4",length:"101"),bytes:1,limit:100))
         XCTAssertFalse(ClaudeAudioDownload.accepts(response("text/html"),bytes:100,limit:100))
+        for status in [403, 404, 410] {
+            let expired = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil,
+                                          headerFields: ["Content-Type": "audio/mp4", "Content-Length": "100"])!
+            XCTAssertFalse(ClaudeAudioDownload.accepts(expired, bytes: 100, limit: 100))
+        }
     }
     /// Audit 2 #20: the iPhone checks the address itself when it fetches the audio link.
     func testAudioLinkMustResolveToAPublicAddressAtFetchTime() async throws {

@@ -58,7 +58,7 @@ import GRDB
     func apply(_ item: ClaudeFeedItem, account: String) async throws {
         guard try store.outcome(account:account,id:item.id) == nil else { return }
         guard let handler = handlers[item.kind] else { throw ClaudeFeedError.unsupportedKind }
-        let control = ImportControl(), key = Self.key(account:account,id:item.id)
+        let control = ImportControl(keepsCancelledProgress: false), key = Self.key(account:account,id:item.id)
         if ["create_reminder","create_event"].contains(item.kind) {
             try await applyExternal(item,account:account,key:key); return
         }
