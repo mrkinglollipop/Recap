@@ -43,7 +43,7 @@ EXPECTED_V1 |= {('/v1/passkeys/sign-in/options', 'POST'), ('/v1/passkeys/sign-in
              ('/v1/me/passkeys/{passkey_id}', 'PATCH'), ('/v1/me/passkeys/{passkey_id}', 'DELETE'),
              ('/v1/me/deletion', 'POST'), ('/v1/me/deletion', 'DELETE'), ('/v1/apple/notifications', 'POST')}
 EXPECTED_V1 |= {('/v1/diagnostics/metrics', 'POST')}
-EXPECTED_V1 |= {('/v1/hosted/usage', 'GET')}
+EXPECTED_V1 |= {('/v1/hosted/usage', 'GET'), ('/v1/hosted/deletion', 'PUT')}
 EXPECTED_V1 |= {('/v1/diagnostics/consent', 'PUT'), ('/v1/diagnostics/request', 'GET'), ('/v1/diagnostics/requests/{id}/start', 'POST'),
                 ('/v1/diagnostics/requests/{id}/chunks/{index}', 'PUT'), ('/v1/diagnostics/requests/{id}/decline', 'POST')}  # DIAG1
 EXPECTED_V1 |= {('/v1/mirror/search/semantic', 'POST')}
@@ -71,6 +71,8 @@ EXPECTED = EXPECTED_V1 | {('/.well-known/oauth-protected-resource', 'GET'),
                         ('/mcp/voices', 'GET'), ('/mcp/voices', 'HEAD'), ('/mcp/voices', 'POST'), ('/mcp/voices', 'DELETE')}
 # The STT relay takes its own bearer token, never a session; test_processing_relay.py checks it refuses without.
 EXPECTED |= {('/v1/stt-relay/claim', 'POST'), ('/v1/stt-relay/result', 'POST')}
+# A hosted deletion status is read with its receipt capability, not an account session.
+EXPECTED |= {('/v1/hosted/deletion', 'GET')}
 # The only routes that take no session (addendum 4.2: sign-in, the nonce and health; Apple notifications are SV4's).
 NO_SESSION = {'/v1/health', '/v1/auth/apple/nonce', '/v1/auth/apple',
               '/v1/passkeys/sign-in/options', '/v1/passkeys/sign-in', '/v1/apple/notifications',
