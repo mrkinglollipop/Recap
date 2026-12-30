@@ -1,0 +1,197 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<key>CFBundleDisplayName</key>
+	<string>Recap</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>$(RECAP_BUNDLE_ID)</string>
+			<key>CFBundleURLSchemes</key>
+			<array><string>$(RECAP_BUNDLE_ID)</string></array>
+		</dict>
+	</array>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
+	<key>NSAccessorySetupBluetoothNames</key>
+	<array>
+		<string>Omi</string>
+	</array>
+	<key>NSAccessorySetupBluetoothServices</key>
+	<array>
+		<string>19B10000-E8F2-537E-4F6C-D104768A1214</string>
+	</array>
+	<key>NSAccessorySetupKitSupports</key>
+	<array>
+		<string>Bluetooth</string>
+	</array>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Recap connects to your Omi pendant to capture your audio on this iPhone.</string>
+	<key>NSMotionUsageDescription</key>
+	<string>Recap uses motion activity to help tell when a conversation has ended, such as when you leave and start driving.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Recap uses the microphone to dictate your questions and record voice samples.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Recap attaches a photo you take to your question.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Recap transcribes captured audio and dictated questions on this iPhone.</string>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>$(RECAP_BUNDLE_ID).snapshot</string>
+		<string>$(RECAP_BUNDLE_ID).pendant.pull</string>
+		<string>$(RECAP_BUNDLE_ID).processing.refresh</string>
+		<string>$(RECAP_BUNDLE_ID).claude.refresh</string>
+		<string>$(RECAP_BUNDLE_ID).transcription.catchup</string>
+		<string>$(RECAP_BUNDLE_ID).import.*</string>
+        <string>$(RECAP_BUNDLE_ID).transcription.continued.*</string>
+	</array>
+	<!-- The Lock Screen recording card (App/LockScreen, Widgets/RecordingLiveActivity.swift). -->
+	<key>NSSupportsLiveActivities</key>
+	<true/>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>bluetooth-central</string>
+		<string>location</string>
+		<string>remote-notification</string>
+		<string>fetch</string>
+		<string>processing</string>
+	</array>
+	<key>UILaunchScreen</key>
+	<dict>
+		<key>UIColorName</key>
+		<string>LaunchBackground</string>
+	</dict>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+	</array>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Audio recording</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.audio</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Video recording</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.movie</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Text transcript</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.plain-text</string>
+				<string>net.daringfireball.markdown</string>
+				<string>org.w3.webvtt</string>
+				<string>org.matroska.subrip</string>
+			</array>
+		</dict>
+	</array>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
+    <key>NSRemindersFullAccessUsageDescription</key>
+    <string>Recap adds reminders you request in Recap or through Claude.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>Recap reads your calendar to follow your recording rules and, if you turn on Use my calendar, to tell where meetings start and end in your conversations. It creates events you request through Claude and finds those events for retries and Undo.</string>
+    <key>NSPhotoLibraryUsageDescription</key>
+    <string>Recap shows photos you took during a conversation in its recap.</string>
+    <key>NSContactsUsageDescription</key>
+    <string>Recap uses your contacts to spell names right and to know who people are in your conversations.</string>
+    <key>NSHealthShareUsageDescription</key>
+    <string>Recap uses your sleep times from Health to show when your day started and ended.</string>
+    <key>NSHealthUpdateUsageDescription</key>
+    <string>Recap never writes to Health. It only reads your sleep times.</string>
+    <key>NSFaceIDUsageDescription</key>
+    <string>Recap uses Face ID to confirm it's you before showing your backup recovery code.</string>
+    <key>NSCalendarsWriteOnlyAccessUsageDescription</key>
+    <string>Recap adds calendar events you request in Recap.</string>
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>Recap uses your location for place recording rules and, when you turn them on, to show where you went on your day summaries and to help tell when a conversation has ended.</string>
+    <key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+    <string>Recap follows your place recording rules and, when you turn them on, uses low-power location changes to show where you went on your day summaries and to help tell when a conversation has ended, including when the app is closed.</string>
+    <key>NSLocationTemporaryUsageDescriptionDictionary</key>
+    <dict>
+        <key>RecordingPlaceRules</key>
+        <string>Precise Location lets Recap detect when you enter or leave a place in your recording rules.</string>
+    </dict>
+	<key>UTImportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>org.w3.webvtt</string>
+			<key>UTTypeDescription</key>
+			<string>WebVTT transcript</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.plain-text</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>vtt</string>
+				</array>
+				<key>public.mime-type</key>
+				<string>text/vtt</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>org.matroska.subrip</string>
+			<key>UTTypeDescription</key>
+			<string>SubRip transcript</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.plain-text</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>srt</string>
+				</array>
+				<key>public.mime-type</key>
+				<string>application/x-subrip</string>
+			</dict>
+		</dict>
+	</array>
+</dict>
+</plist>

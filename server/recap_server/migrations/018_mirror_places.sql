@@ -1,0 +1,3 @@
+-- Coordinates never leave the phone; the server stores names only.
+CREATE TABLE mirror_places (account_id TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,id TEXT NOT NULL,name BLOB NOT NULL,PRIMARY KEY(account_id,id)) STRICT;
+CREATE TABLE mirror_conversation_places (account_id TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,conversation_id TEXT NOT NULL,place_id TEXT NOT NULL,PRIMARY KEY(account_id,conversation_id),FOREIGN KEY(account_id,conversation_id) REFERENCES mirror_conversations(account_id,id) ON DELETE CASCADE,FOREIGN KEY(account_id,place_id) REFERENCES mirror_places(account_id,id) ON DELETE CASCADE) STRICT;

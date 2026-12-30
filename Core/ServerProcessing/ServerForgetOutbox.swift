@@ -1,0 +1,94 @@
+import Foundation
+import GRDB
+
+/// Contract 6.1: every forgotten range reaches the server, retried until the server answers `done` for it. The rows
+/// are written by the `forgotten_range` triggers of `srv1-server-processing`; this sends them, 500 at a time.
+final class ServerForgetOutbox {
+    static let batch = 500
+    let database: RecapDatabase
+    init(database: RecapDatabase) { self.database = database }
+
+    /// Cloud stage 1: deleting an enrollment recording queues an `enrollment-<id>` forget
+    /// (`ServerProcessingSchema.migrateEnrollmentForget`). Every Undo that can bring a recording back (a person deleted,
+    /// Forget voice, a pet kind change, a merge) calls this after its restore: a forget not sent yet is withdrawn for each
+    /// recording that is on the phone again. A forget already sent or on its way (`sending`, `send`) still goes through:
+    /// the phone keeps the recording, and the server lacks that enrollment until it is recorded again. In a voice edit's
+    /// private snapshot (`VoiceEditTransaction`), the delete is part of the row delta replayed to the live database; a send
+    /// that marks the row in between makes the edit plan again, since it read the outbox.
+    static func withdrawUnsentEnrollmentForgets(_ db: Database) throws {
+        guard try db.tableExists("server_forget_outbox") else { return }
+        try db.execute(sql: """
+            DELETE FROM server_forget_outbox WHERE sent_state='new'
+              AND forget_id IN (SELECT 'enrollment-'||enrollment_id FROM voice_sample WHERE enrollment_id IS NOT NULL)
+            """)
+    }
+
+    /// Rows the server has not confirmed (`new`, `sending` while a request carries them, or `pending` while its purge
+    /// finishes).
+    func unconfirmed(limit: Int = ServerForgetOutbox.batch) throws -> [ServerProcessingWire.Forget] {
+        try database.queue.read { try Self.unconfirmed($0, limit: limit) }
+    }
+    private static func unconfirmed(_ db: Database, limit: Int) throws -> [ServerProcessingWire.Forget] {
+        try Row.fetchAll(db, sql: "SELECT forget_id,segment_uid,start_ms,end_ms FROM server_forget_outbox WHERE sent_state<>'done' ORDER BY sent_state='pending',rowid LIMIT ?",
+                         arguments: [limit])
+            .map { ServerProcessingWire.Forget(forgetId: $0["forget_id"], segmentUid: $0["segment_uid"], startMs: $0["start_ms"], endMs: $0["end_ms"]) }
+    }
+    func hasUnconfirmed() throws -> Bool {
+        try database.queue.read { try Bool.fetchOne($0, sql: "SELECT EXISTS(SELECT 1 FROM server_forget_outbox WHERE sent_state<>'done')") ?? false }
+    }
+
+    /// The next batch, read with its unsent rows marked `sending` in one write, so an Undo never withdraws a forget that
+    /// may already be at the server.
+    private func take() throws -> [ServerProcessingWire.Forget] {
+        try database.queue.write { db in
+            let rows = try Self.unconfirmed(db, limit: Self.batch)
+            for row in rows {
+                try db.execute(sql: "UPDATE server_forget_outbox SET sent_state='sending' WHERE forget_id=? AND sent_state='new'",
+                               arguments: [row.forgetId])
+            }
+            return rows
+        }
+    }
+    /// Rows of a batch the server did not take (no answer, a refusal, or left out of its answer) are unsent again, and
+    /// an Undo that ran while they were on their way is applied now.
+    private static func reopen(_ db: Database, _ ids: Set<String>) throws {
+        for id in ids {
+            try db.execute(sql: "UPDATE server_forget_outbox SET sent_state='new' WHERE forget_id=? AND sent_state='sending'", arguments: [id])
+        }
+        try withdrawUnsentEnrollmentForgets(db)
+    }
+
+    /// Sends one batch. True when every row it sent is now `done`. One send at a time (the engine's `inForgetTurn`).
+    @discardableResult
+    func send(api: ServerProcessingAPI, reachability: ServerReachability, now: () -> Int64) async throws -> Bool {
+        let rows = try take()
+        guard !rows.isEmpty else { return true }
+        let sent = Set(rows.map(\.forgetId))
+        let states: [ServerProcessingWire.ForgetState]
+        do {
+            states = try await reachability.observe(.request, now: now) { try await api.forgets(rows) }
+        } catch {
+            _ = try? await database.queue.write { db in try Self.reopen(db, sent) }
+            throw error
+        }
+        try await database.queue.write { db in
+            for answer in states where sent.contains(answer.forgetId) && ["pending", "done"].contains(answer.state) {
+                try db.execute(sql: "UPDATE server_forget_outbox SET sent_state=? WHERE forget_id=?", arguments: [answer.state, answer.forgetId])
+            }
+            try Self.reopen(db, sent)
+        }
+        return states.filter { sent.contains($0.forgetId) && $0.state == "done" }.count == rows.count
+    }
+
+    /// Once the server confirmed a range forget (`fr-…`) its row is history: the id names one range and hull, which no
+    /// later Forget writes again (a hull that returns to it is only confirmed again). Confirmed enrollment forgets stay:
+    /// that row is what keeps a later delete of a recording an Undo brought back from queueing a second forget
+    /// (`INSERT OR IGNORE`). Unsent rows stay in every mode until they go (contract 6.2 step 2).
+    func pruneConfirmedRanges() throws {
+        let confirmed = try database.queue.read {
+            try Bool.fetchOne($0, sql: "SELECT EXISTS(SELECT 1 FROM server_forget_outbox WHERE sent_state='done' AND forget_id LIKE 'fr-%')") ?? false
+        }
+        guard confirmed else { return }
+        try database.queue.write { try $0.execute(sql: "DELETE FROM server_forget_outbox WHERE sent_state='done' AND forget_id LIKE 'fr-%'") }
+    }
+}

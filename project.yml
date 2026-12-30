@@ -1,0 +1,444 @@
+name: Recap
+include:
+  # SIRI273-10: the Siri skills bundle joins the app target only in flag builds (siri.md section 3).
+  # scripts/store-build.sh and the Xcode Cloud TestFlight workflow (ci_scripts/ci_post_clone.sh) set
+  # RECAP_SIRI_SKILLS=YES next to RECAP_SIRI_AI. Unset, the include is skipped and Xcode never sees it.
+  - path: Config/SiriSkills.yml
+    relativePaths: false
+    enable: "${RECAP_SIRI_SKILLS}"
+# Identity (team, bundle id, App Group, iCloud container, server, Sentry): Config/Recap.xcconfig.
+configFiles:
+  Debug: Config/Recap.xcconfig
+  Release: Config/Recap.xcconfig
+options:
+  deploymentTarget:
+    iOS: "27.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+packages:
+  iOSMcuManagerLibrary:
+    url: https://github.com/NordicSemiconductor/IOS-nRF-Connect-Device-Manager.git
+    exactVersion: 1.15.1
+  Markdown:
+    url: https://github.com/swiftlang/swift-markdown.git
+    exactVersion: 0.5.0
+  ZIPFoundation:
+    url: https://github.com/weichsel/ZIPFoundation.git
+    exactVersion: 0.9.20
+  GRDB:
+    url: https://github.com/groue/GRDB.swift.git
+    exactVersion: 7.12.0
+  Ogg:
+    url: https://github.com/sbooth/ogg-binary-xcframework.git
+    exactVersion: 0.1.3
+  Opus:
+    url: https://github.com/sbooth/opus-binary-xcframework.git
+    exactVersion: 0.3.0
+  FluidAudio:  # DZ1: on-device speaker diarization (Core ML)
+    url: https://github.com/FluidInference/FluidAudio.git
+    exactVersion: 0.18.3
+  Sentry:  # crash and hang reports, TestFlight/App Store builds only (App/Performance/CrashReporting.swift)
+    url: https://github.com/getsentry/sentry-cocoa.git
+    exactVersion: 9.33.0
+targets:
+  Recap:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+        excludes: [Resources/mermaid, Resources/ZIPFoundation, Siri/Skills.skillsbundle]
+      - Core
+      - Shared
+      - Assets.xcassets
+      - path: App/Resources/mermaid
+        type: folder
+        buildPhase: resources
+      - path: App/Resources/ZIPFoundation
+        type: folder
+        buildPhase: resources
+    dependencies:
+      - package: iOSMcuManagerLibrary
+      - package: Markdown
+      - package: ZIPFoundation
+      - package: GRDB
+      - package: Ogg
+        product: ogg
+      - package: Opus
+        product: opus
+      - package: FluidAudio
+      - package: Sentry
+      # The Lock Screen recording card (Live Activity).
+      - target: RecapWidgets
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(RECAP_BUNDLE_ID)
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        TARGETED_DEVICE_FAMILY: "1"
+        DEVELOPMENT_TEAM: $(RECAP_TEAM_ID)
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_ENTITLEMENTS: "$(RECAP_ENTITLEMENTS_$(RECAP_CLAUDE_PUSH))"
+        RECAP_CLAUDE_PUSH: NO
+        RECAP_APNS_ENVIRONMENT: development
+        RECAP_ENTITLEMENTS_NO: Config/Recap.entitlements
+        RECAP_ENTITLEMENTS_YES: Config/Recap-SignIn-Push.entitlements
+        RECAP_SIGN_IN_WITH_APPLE: NO
+        RECAP_SERVER_ENABLED: YES
+        RECAP_PASSKEY_DOMAIN: webcredentials:$(RECAP_SERVER_HOST)
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: "$(DERIVED_FILE_DIR)/Recap-Info.plist"
+        RECAP_PAIRING: ask
+      configs:
+        Debug:
+          RECAP_PASSKEY_DOMAIN: webcredentials:$(RECAP_SERVER_HOST)?mode=developer
+          RECAP_SIGN_IN_WITH_APPLE: YES
+          RECAP_ENTITLEMENTS_NO: Config/Recap-SignIn.entitlements
+        Release:
+          CODE_SIGN_ENTITLEMENTS: Config/Recap-SignIn-Push.entitlements
+          RECAP_SIGN_IN_WITH_APPLE: YES
+          RECAP_CLAUDE_PUSH: YES
+          RECAP_APNS_ENVIRONMENT: production
+    configFiles:
+      Release: Config/Recap-Release.xcconfig
+    preBuildScripts:
+      - name: Generate pairing-specific Info.plist
+        inputFiles: ["$(SRCROOT)/Config/Info.plist"]
+        outputFiles: ["$(DERIVED_FILE_DIR)/Recap-Info.plist"]
+        basedOnDependencyAnalysis: false
+        script: |
+          /usr/bin/python3 - <<'PYINFO'
+          import os, plistlib
+          from pathlib import Path
+          mode = os.environ.get("RECAP_PAIRING", "ask")
+          if mode not in ("ask", "scan"):
+              raise SystemExit("RECAP_PAIRING must be ask or scan")
+          with open(os.environ["SRCROOT"] + "/Config/Info.plist", "rb") as source:
+              info = plistlib.load(source)
+          for key in list(info):
+              if key.startswith("NSAccessorySetup"):
+                  del info[key]
+          if mode == "ask":
+              info.update(NSAccessorySetupKitSupports=["Bluetooth"],
+                          NSAccessorySetupBluetoothNames=["Omi"],
+                          NSAccessorySetupBluetoothServices=["19B10000-E8F2-537E-4F6C-D104768A1214"])
+          info["RecapPairing"] = mode
+          apple_sign_in = os.environ.get("RECAP_SIGN_IN_WITH_APPLE", "NO") == "YES"
+          info["RecapSignInWithApple"] = apple_sign_in
+          info["RecapServerEnabled"] = os.environ.get("RECAP_SERVER_ENABLED", "NO") == "YES"
+          info["RecapClaudePush"] = apple_sign_in and os.environ.get("RECAP_CLAUDE_PUSH", "NO") == "YES"
+          info["RecapAPNsEnvironment"] = "sandbox" if os.environ.get("RECAP_APNS_ENVIRONMENT", "development") == "development" else "production"
+          # Identity from Config/Recap.xcconfig, read back by Shared/RecapIdentity.swift.
+          for setting, key in (("RECAP_BUNDLE_ID", "RecapBundleID"), ("RECAP_APP_GROUP", "RecapAppGroup"),
+                               ("RECAP_ICLOUD_CONTAINER", "RecapICloudContainer"), ("RECAP_SERVER_HOST", "RecapServerURL")):
+              if not os.environ.get(setting):
+                  raise SystemExit(setting + " is not set: project.yml must include Config/Recap.xcconfig")
+              info[key] = os.environ[setting]
+          # xcconfig values cannot hold "//", so the scheme is added here.
+          info["RecapServerURL"] = "https://" + info["RecapServerURL"]
+          policy = os.environ.get("RECAP_PRIVACY_POLICY_DESTINATION", "").strip()
+          info["RecapPrivacyPolicyURL"] = "https://" + policy if policy else ""
+          dsn = os.environ.get("RECAP_SENTRY_DSN", "")
+          info["RecapSentryDSN"] = "https://" + dsn if dsn else ""
+          info["RecapOwnerAccountID"] = os.environ.get("RECAP_OWNER_ACCOUNT_ID", "")
+          destination = Path(os.environ["DERIVED_FILE_DIR"]) / "Recap-Info.plist"
+          destination.parent.mkdir(parents=True, exist_ok=True)
+          destination.write_bytes(plistlib.dumps(info))
+          PYINFO
+  RecapWidgets:
+    # The Lock Screen recording card (Live Activity). Status only (R94): it links no GRDB, Keychain or capture code.
+    type: app-extension
+    platform: iOS
+    sources:
+      - Widgets
+      - Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(RECAP_BUNDLE_ID).widgets
+        PRODUCT_NAME: RecapWidgets
+        INFOPLIST_FILE: Widgets/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Widgets/RecapWidgets.entitlements
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1"
+        DEVELOPMENT_TEAM: $(RECAP_TEAM_ID)
+        CODE_SIGN_STYLE: Automatic
+        SKIP_INSTALL: YES
+  RecapTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests
+        excludes: [Fixtures, Ask/F7-MANUAL-CHECKS.md]
+      - path: Tests/Fixtures/asr3-known-script.wav
+        buildPhase: resources
+      - path: Tests/Fixtures/asr3-known-script.txt
+        buildPhase: resources
+      - path: Tests/Fixtures/asr2-known-script.wav
+        buildPhase: resources
+      - path: Tests/Fixtures/asr2-known-script.txt
+        buildPhase: resources
+      - path: Tests/Fixtures/known-speech.frames
+        buildPhase: resources
+      - path: Tests/Fixtures/speakers-a.frames
+        buildPhase: resources
+      - path: Tests/Fixtures/speakers-b.frames
+        buildPhase: resources
+      - path: Tests/Fixtures/speakers-embeddings.json
+        buildPhase: resources
+      - path: Tests/Fixtures/first-recap-envelope.json
+        buildPhase: resources
+      - path: Tests/Fixtures/boundary-activity.opuslog
+        buildPhase: resources
+      - path: Tests/Fixtures/boundary-activity.json
+        buildPhase: resources
+    dependencies:
+      - target: Recap
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(RECAP_BUNDLE_ID).tests
+        DEVELOPMENT_TEAM: $(RECAP_TEAM_ID)
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: YES
+    postBuildScripts:
+      - name: Copy repository snapshot for tests
+        inputFiles:
+          - "$(SRCROOT)/ci/repo-snapshot.txt"
+          - "$(SRCROOT)/Tests/Import/Fixtures"
+          - "$(SRCROOT)/Tests/Fixtures/Firmware"
+          - "$(SRCROOT)/Config"
+          - "$(SRCROOT)/project.yml"
+          - "$(SRCROOT)/Core"
+          - "$(SRCROOT)/App"
+        outputFiles: ["$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/RepoSnapshot/.complete"]
+        script: |
+          set -euo pipefail
+          snapshot="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/RepoSnapshot"
+          rm -rf "$snapshot"
+          mkdir -p "$snapshot"
+          while IFS= read -r relative; do
+            [ -n "$relative" ] || continue
+            destination="$snapshot/$relative"
+            mkdir -p "$(dirname "$destination")"
+            /bin/cp -R "$SRCROOT/$relative" "$destination"
+          done < "$SRCROOT/ci/repo-snapshot.txt"
+          /usr/bin/touch "$snapshot/.complete"
+  RecapTextImportUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: Recap
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(RECAP_BUNDLE_ID).text-import-ui-tests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: Recap
+        DEVELOPMENT_TEAM: $(RECAP_TEAM_ID)
+        CODE_SIGN_STYLE: Automatic
+  RecapLogic:
+    type: framework
+    platform: macOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: Shared/RecapIdentity.swift
+      - path: Core
+        excludes:
+          - Ask/Render/MermaidRenderer.swift
+          - Ask/Render/DocumentPDF.swift
+          - Ask/Render/ChartRender.swift
+          - Ask/Render/ChartView.swift
+          - Import/ImportBench.swift
+          - Recaps/RecapPDF.swift
+          - Recaps/RecapAudioShare.swift
+    dependencies:
+      - package: GRDB
+      - package: FluidAudio
+      - package: Ogg
+        product: ogg
+      - package: Opus
+        product: opus
+      - package: ZIPFoundation
+      - package: Markdown
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_MODULE_NAME: Recap
+        PRODUCT_NAME: RecapLogic
+        PRODUCT_BUNDLE_IDENTIFIER: $(RECAP_BUNDLE_ID).logic
+  RecapLogicTests:
+    type: bundle.unit-test
+    platform: macOS
+    deploymentTarget: "26.0"
+    # Whole test files only. App/UI suites and their dependent shared fixtures remain iOS-only.
+    sources:
+      - Tests/Accounts/AccountKeyProofMigrationTests.swift
+      - Tests/Accounts/AccountKeyTransportTests.swift
+      - Tests/Accounts/AccountRecoveryFakes.swift
+      - Tests/Accounts/AccountsMigrationTests.swift
+      - Tests/Archive/ArchiveCryptoTests.swift
+      - Tests/Archive/ArchiveSchemaTests.swift
+      - Tests/Archive/ArchiveSetupTests.swift
+      - Tests/Archive/RecoveryCodeTests.swift
+      - Tests/Archive/S3SignerTests.swift
+      - Tests/Ask/AskAttachmentTests.swift
+      - Tests/Ask/AskCitationsTests.swift
+      - Tests/Ask/AskStoreTests.swift
+      - Tests/Ask/AskToolFixture.swift
+      - Tests/Ask/AskToolLoopTests.swift
+      - Tests/Ask/AskToolWireTests.swift
+      - Tests/Ask/AskToolsTests.swift
+      - Tests/Ask/AskWebSourcesTests.swift
+      - Tests/Ask/MadeFixture.swift
+      - Tests/Ask/MadeSourceChecksTests.swift
+      - Tests/Ask/OoxmlExcelTests.swift
+      - Tests/Ask/OoxmlPackageTests.swift
+      - Tests/Ask/OoxmlReader.swift
+      - Tests/Ask/SheetCSVTests.swift
+      - Tests/Ask/SourceLabelerTests.swift
+      - Tests/Import/ImportTextDecodingTests.swift
+      - Tests/Import/ImportTextTestSupport.swift
+      - Tests/Import/TranscriptFix3Tests.swift
+      - Tests/Import/TranscriptHostileInputTests.swift
+      - Tests/Import/TranscriptLimitsTests.swift
+      - Tests/Import/TranscriptParserGoldenTests.swift
+      - Tests/Import/TranscriptReviewFixTests.swift
+      - Tests/Import/TranscriptRobustnessTests.swift
+      - Tests/Import/TranscriptRulesTests.swift
+      - Tests/OpusDecoderTests.swift
+      - Tests/Processing/BoundaryShadowLogicTests.swift
+      - Tests/Processing/EV1OwnerDataTests.swift
+      - Tests/Processing/ClaudeFallbackTests.swift
+      - Tests/Processing/CTXI2PhotosTests.swift
+      - Tests/Processing/CTXI3SleepTests.swift
+      - Tests/Processing/ExtractionTests.swift
+      - Tests/Processing/ProcessingSchemaTests.swift
+      - Tests/Processing/ProcessingStoreTests.swift
+      - Tests/Processing/SummaryEvalTests.swift
+      - Tests/ProtocolTests.swift
+      - Tests/Recaps/DayNavigationTests.swift
+      - Tests/Recaps/RecapMarkdownTests.swift
+      - Tests/Recaps/RecapPresentationTests.swift
+      - Tests/Recaps/RecapSelectionTests.swift
+      - Tests/Search/KeywordSearchTests.swift
+      - Tests/Search/SearchFixture.swift
+      - Tests/Settings/SettingsTestSupport.swift
+      - Tests/Support/MigrationTestOrder.swift
+      - Tests/Support/RepoFile.swift
+      - Tests/Storage/S2Fix2Tests.swift
+      - Tests/Storage/S2Fix3Tests.swift
+      - Tests/Storage/S2FixTests.swift
+      - Tests/Storage/S2RewriterTests.swift
+      - Tests/Storage/S2SchemaTests.swift
+      - Tests/Storage/SupportDataExportTests.swift
+      - Tests/Storage/UpgradeFrom536SchemaTests.swift
+      - Tests/Storage/DatabasePoolTests.swift
+      - Tests/StorageTests.swift
+      - Tests/Transcribe/PPL3VoiceEvidenceTests.swift
+      - Tests/Transcribe/VoiceEnrollmentTests.swift
+      - Tests/Transcribe/FXATests.swift
+      - Tests/Transcribe/LDB1Tests.swift
+      - Tests/Transcribe/S2LifecycleTests.swift
+      - Tests/Transcribe/SpeakerDiarizationLiveTests.swift
+      - Tests/Transcribe/TranscriptionAudioTests.swift
+      - Tests/Transcribe/TranscriptionTests.swift
+      - path: Tests/Fixtures/asr3-known-script.wav
+        buildPhase: resources
+      - path: Tests/Fixtures/asr3-known-script.txt
+        buildPhase: resources
+      - path: Tests/Fixtures/asr2-known-script.wav
+        buildPhase: resources
+      - path: Tests/Fixtures/asr2-known-script.txt
+        buildPhase: resources
+      - path: Tests/Fixtures/known-speech.frames
+        buildPhase: resources
+      - path: Tests/Fixtures/speakers-a.frames
+        buildPhase: resources
+      - path: Tests/Fixtures/speakers-b.frames
+        buildPhase: resources
+      - path: Tests/Fixtures/speakers-embeddings.json
+        buildPhase: resources
+    dependencies:
+      - target: RecapLogic
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: $(RECAP_BUNDLE_ID).logic-tests
+        # Framework product and Swift module intentionally have different names.
+        SWIFT_INCLUDE_PATHS: "$(inherited) $(BUILT_PRODUCTS_DIR)/RecapLogic.framework/Modules"
+schemes:
+  Recap:
+    build:
+      targets:
+        Recap: all
+        RecapTests: [test]
+    test:
+      config: Debug
+      targets: [RecapTests]
+  RecapCloud:
+    build:
+      targets:
+        Recap: all
+        RecapTests: [test]
+    test:
+      config: Debug
+      targets:
+        - name: RecapTests
+          parallelizable: true
+  RecapTextImportUI:
+    build:
+      targets:
+        Recap: all
+        RecapTextImportUITests: [test]
+    test:
+      config: Debug
+      targets: [RecapTextImportUITests]
+  RecapScreens:
+    # Xcode Cloud "Recap screens": the screenshot tour only (iPhone and iPad, Light and Dark).
+    build:
+      targets:
+        Recap: all
+        RecapTextImportUITests: [test]
+    test:
+      config: Debug
+      targets:
+        - name: RecapTextImportUITests
+          selectedTests: [GateScreensUITests]
+  RecapPRScreens:
+    # Xcode Cloud "Recap PR screens": VerifyScreensUITests on the screens a PR touched. ci_scripts/ci_post_clone.sh
+    # exports RECAP_VERIFY_SCREENS from the branch name (xcc-screens/<pr>/<stop>+<stop>) before xcodegen runs, so the
+    # list is baked into this scheme's test environment (the test run has no checkout and no CI_* variables).
+    build:
+      targets:
+        Recap: all
+        RecapTextImportUITests: [test]
+    test:
+      config: Debug
+      environmentVariables:
+        RECAP_VERIFY_SCREENS: ${RECAP_VERIFY_SCREENS}
+      targets:
+        - name: RecapTextImportUITests
+          selectedTests: [VerifyScreensUITests/testChangedScreens]
+  RecapPRTests:
+    # Xcode Cloud "Recap PR tests": only the RecapTests classes a PR touched. ci_scripts/ci_post_clone.sh replaces the
+    # placeholder below with the classes in the branch name (xcc-tests/<pr>/<Class>+<Class>) before xcodegen runs.
+    build:
+      targets:
+        Recap: all
+        RecapTests: [test]
+    test:
+      config: Debug
+      targets:
+        - name: RecapTests
+          parallelizable: true
+          selectedTests: [XCC_ONLY_TESTS_PLACEHOLDER]
+  RecapLogic:
+    build:
+      targets:
+        RecapLogic: all
+        RecapLogicTests: [test]
+    test:
+      config: Debug
+      targets: [RecapLogicTests]

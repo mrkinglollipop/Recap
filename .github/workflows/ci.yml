@@ -1,0 +1,138 @@
+# Exported as .github/workflows/ci.yml. The private source repository never runs it.
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  server-tests:
+    # Compare the JSON boolean so an absent field cannot be treated as false.
+    if: toJSON(github.event.repository.private) == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install server test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libopus0 gpg rclone caddy nodejs
+      - name: Install uv
+        run: |
+          archive="$RUNNER_TEMP/uv.tar.gz"
+          curl --fail --silent --show-error --location --retry 2 \
+            https://github.com/astral-sh/uv/releases/download/0.9.21/uv-x86_64-unknown-linux-gnu.tar.gz \
+            --output "$archive"
+          printf '%s  %s\n' 0a1ab27383c28ef1c041f85cbbc609d8e3752dfb4b238d2ad97b208a52232baf "$archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/uv-x86_64-unknown-linux-gnu" >> "$GITHUB_PATH"
+      - name: Run server tests
+        working-directory: server
+        run: |
+          status=0
+          uv run --python 3.12 --frozen --with pytest-xdist==3.8.0 pytest -q -rs -n 4 \
+            | tee "$RUNNER_TEMP/pytest.out" || status=$?
+          if grep -q '^SKIPPED' "$RUNNER_TEMP/pytest.out"; then
+            echo "Server tests skipped; check the test dependencies above." >&2
+            exit 1
+          fi
+          exit "$status"
+
+  privacy:
+    if: toJSON(github.event.repository.private) == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check for private configuration and key files
+        env:
+          SCAN_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          range=HEAD
+          if [[ "$SCAN_BASE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$SCAN_BASE^{commit}" 2>/dev/null; then
+            range="$SCAN_BASE..HEAD"
+          fi
+          printf 'SCAN_RANGE=%s\n' "$range" >> "$GITHUB_ENV"
+          git ls-files -z > "$RUNNER_TEMP/tracked-files"
+          git log --diff-merges=first-parent --format= --name-only -z --diff-filter=AMR "$range" -- >> "$RUNNER_TEMP/tracked-files"
+          bad=0
+          while IFS= read -r -d '' path; do
+            case "${path##*/}" in
+              .env.example|.env.sample|.env.template) ;;
+              Owner.xcconfig|Local.xcconfig|owner.env|recap.env|server_keys.json|.env|.env.*|*.p8|*.p12|*.key|*.mobileprovision)
+                printf 'Do not commit local settings or keys: %q\n' "$path" >&2
+                bad=1
+                ;;
+            esac
+          done < "$RUNNER_TEMP/tracked-files"
+          exit "$bad"
+      - name: Scan the checked-out tree and incoming commits for secrets
+        run: |
+          archive="$RUNNER_TEMP/gitleaks.tar.gz"
+          curl --fail --silent --show-error --location --retry 2 \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
+            --output "$archive"
+          printf '%s  %s\n' 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb "$archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" dir . --config .gitleaks.toml --gitleaks-ignore-path /dev/null --no-banner --redact=100
+          "$RUNNER_TEMP/gitleaks" git . --log-opts="--diff-merges=first-parent $SCAN_RANGE" --config .gitleaks.toml \
+            --gitleaks-ignore-path /dev/null --no-banner --redact=100
+
+  lint:
+    if: toJSON(github.event.repository.private) == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run SwiftLint
+        run: |
+          archive="$RUNNER_TEMP/swiftlint.zip"
+          curl --fail --silent --show-error --location --retry 2 \
+            https://github.com/realm/SwiftLint/releases/download/0.65.1/swiftlint_linux_amd64.zip \
+            --output "$archive"
+          printf '%s  %s\n' caeed6f4a679c35539ffaf124f6c4ab4a8416917f7d8796279dc52b74026059d "$archive" | sha256sum -c -
+          unzip -q "$archive" -d "$RUNNER_TEMP/swiftlint"
+          swift_bin="$(readlink -f "$(command -v swift)")"
+          swift_lib="$(dirname "$swift_bin")/../lib"
+          test -r "$swift_lib/libsourcekitdInProc.so"
+          export LD_LIBRARY_PATH="$swift_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          "$RUNNER_TEMP/swiftlint/swiftlint" lint --quiet --no-cache --lenient
+
+  app-build:
+    if: toJSON(github.event.repository.private) == 'false'
+    runs-on: xcode-27
+    timeout-minutes: 35
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Select Xcode 27.3 and generate the project
+        run: |
+          xcodebuild -version
+          brew install xcodegen
+          xcodegen generate
+      - name: Compile the app for the iOS simulator (no signing)
+        run: |
+          xcodebuild build -project Recap.xcodeproj -scheme Recap \
+            -configuration Debug -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/recap-derived" -jobs 2 \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO COMPILER_INDEX_STORE_ENABLE=NO

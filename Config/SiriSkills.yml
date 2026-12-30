@@ -1,0 +1,11 @@
+# Included by project.yml only when RECAP_SIRI_SKILLS=YES, which scripts/store-build.sh and
+# ci_scripts/ci_post_clone.sh (Recap TestFlight workflow) set for RECAP_SIRI_AI builds.
+# Paths are relative to the repository root (relativePaths: false in project.yml).
+# The bundle is one file reference in Copy Bundle Resources, as Xcode's Skills Bundle template adds
+# it; Xcode validates and compiles it at build time. Default builds leave it out (siri.md section 3).
+targets:
+  Recap:
+    sources:
+      - path: App/Siri/Skills.skillsbundle
+        type: file
+        buildPhase: resources

@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-Y5dnsR3R7Uk1W/k+ix799YS1D8e+hzoqma7OwnjlYs0='; style-src 'unsafe-inline'; connect-src 'none'">
+<title>Recap diagram</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #ffffff; }
+  #host { display: inline-block; padding: 16px; background: #ffffff; }
+</style>
+</head>
+<body>
+<div id="host"></div>
+<script src="mermaid.min.js"></script>
+<script>
+// Recap's diagram page (ask-and-files.md, flow 4). Loaded from the app bundle; it makes no network request.
+// The source text arrives only as a function argument and is never built into script text.
+(function () {
+  var appearance;
+  function setup(dark) {
+    dark = !!dark;
+    if (appearance === dark) { return; }
+    document.documentElement.style.background = dark ? '#141a21' : '#ffffff';
+    document.body.style.background = dark ? '#141a21' : '#ffffff';
+    document.getElementById('host').style.background = dark ? '#141a21' : '#ffffff';
+    var foreground = dark ? '#f0f5fa' : '#172b3a';
+    var variables = {
+      darkMode: dark, background: dark ? '#141a21' : '#ffffff',
+      primaryColor: dark ? '#233b50' : '#e7f1f8', primaryTextColor: foreground,
+      primaryBorderColor: dark ? '#8cb4d2' : '#52758f',
+      secondaryColor: dark ? '#2c413c' : '#e8f3ed',
+      tertiaryColor: dark ? '#40394e' : '#f0ebf7',
+      lineColor: dark ? '#b0bdca' : '#526575', textColor: foreground, fontSize: '17px',
+      git0: dark ? '#365f7d' : '#b8d6ea', gitBranchLabel0: foreground
+    };
+    // Mindmap has its own section palette; base-theme dark defaults otherwise become black.
+    var palette = dark
+      ? ['#355c73', '#3c6350', '#5b4f76', '#725a45', '#4d607a', '#70506a']
+      : ['#c6dfef', '#d4e6d8', '#dfd6ee', '#eddcca', '#d3dded', '#e9d4e4'];
+    for (var i = 0; i < 12; i++) {
+      variables['cScale' + i] = palette[i % palette.length];
+      variables['cScaleLabel' + i] = foreground;
+    }
+    mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', suppressErrorRendering: true,
+                         theme: 'base', fontFamily: '-apple-system, BlinkMacSystemFont, sans-serif',
+                         themeVariables: variables,
+                         flowchart: { useMaxWidth: false, htmlLabels: false, nodeSpacing: 36, rankSpacing: 48 },
+                         mindmap: { useMaxWidth: false, padding: 18 } });
+    appearance = dark;
+  }
+  function message(error) {
+    return String((error && error.message) ? error.message : error);
+  }
+  // Resolves { ok: true }, or { ok: false, message } when Mermaid's parser refuses the text.
+  window.recapParse = async function (text) {
+    setup();
+    try { await mermaid.parse(String(text)); return { ok: true }; }
+    catch (error) { return { ok: false, message: message(error) }; }
+  };
+  // Rejects with the parser's message for text that does not parse, so Mermaid's own error picture never
+  // reaches the page. Otherwise draws the SVG and returns its bounding rect in CSS pixels.
+  window.recapRender = async function (text, dark) {
+    setup(dark);
+    text = String(text);
+    await mermaid.parse(text);
+    var result = await mermaid.render('recap-diagram', text);
+    var host = document.getElementById('host');
+    host.innerHTML = result.svg;
+    var svg = host.querySelector('svg');
+    if (!svg) { throw new Error('No diagram was drawn.'); }
+    var box = svg.viewBox && svg.viewBox.baseVal;
+    if (box && box.width > 0 && box.height > 0) {
+      svg.setAttribute('width', String(box.width));
+      svg.setAttribute('height', String(box.height));
+    }
+    svg.style.maxWidth = 'none';
+    await document.fonts.ready;
+    var rect = host.getBoundingClientRect();
+    return { x: rect.left + window.scrollX, y: rect.top + window.scrollY, width: rect.width, height: rect.height };
+  };
+})();
+</script>
+</body>
+</html>

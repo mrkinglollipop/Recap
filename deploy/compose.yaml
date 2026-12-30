@@ -1,0 +1,202 @@
+# Owner-operated only. Caddy runs on the host; rclone and its credentials stay there.
+name: recap
+services:
+  service:
+    image: recap-server:${RECAP_RELEASE:?set the release}
+    build:
+      context: ..
+      dockerfile: deploy/server.Dockerfile
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.12.14-slim@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1ac9b536e184ea}
+        UV_SHA256_AMD64: ${UV_SHA256_AMD64:-560b00403b9cf82e2ae7d6d680c6d54c3f5c709b3b6357e092059c5d4b682baa}
+        UV_SHA256_ARM64: ${UV_SHA256_ARM64:-c366847fc6260c3fa101be0a99ed1ac8613537ea3ec4fa6e4aac5d1a173945ec}
+    user: '10001:10001'
+    command: [serve, --host, 0.0.0.0, --port, '8850']
+    # Caddy reaches only this host-loopback publication. The fixed bridge gateway
+    # gives Uvicorn one exact forwarded-header peer to trust.
+    ports: ['127.0.0.1:8850:8850']
+    environment:
+      RECAP_DATA_DIR: /srv/recap
+      # SV4 passkeys, Apple exchange/revocation and server token sealing.
+      RECAP_SERVER_KEYS_FILE: ${RECAP_SERVER_KEYS_FILE:-/run/recap-secrets/server_keys.json}
+      RECAP_APPLE_PRIVATE_KEY_FILE: ${RECAP_APPLE_PRIVATE_KEY_FILE:-/run/recap-secrets/siwa_key.p8}
+      # The server's identity (Apple team, app bundle id, passkey domain, public URL) has no default: each comes
+      # from /etc/recap/recap.env (deploy/recap.env.example), and compose stops if one is missing.
+      RECAP_APPLE_TEAM_ID: ${RECAP_APPLE_TEAM_ID:?set RECAP_APPLE_TEAM_ID in /etc/recap/recap.env}
+      RECAP_APPLE_AUDIENCE: ${RECAP_APPLE_AUDIENCE:?set RECAP_APPLE_AUDIENCE in /etc/recap/recap.env}
+      RECAP_APP_URL_SCHEME: ${RECAP_APP_URL_SCHEME:?set RECAP_APP_URL_SCHEME in /etc/recap/recap.env}
+      RECAP_OWNER_TIME_ZONE: ${RECAP_OWNER_TIME_ZONE:-UTC}
+      RECAP_APPLE_KEY_ID: ${RECAP_APPLE_KEY_ID:-}
+      RECAP_NEW_APPLE_ACCOUNTS: ${RECAP_NEW_APPLE_ACCOUNTS:-on}
+      RECAP_PASSKEY_RP_ID: ${RECAP_PASSKEY_RP_ID:?set RECAP_PASSKEY_RP_ID in /etc/recap/recap.env}
+      # Mirror key: read from the read-only secrets mount; while that file is absent the server uses the
+      # old copy on the data volume, with a warning. deploy/README.md, "Mirror key location".
+      RECAP_MIRROR_KEY_FILE: ${RECAP_MIRROR_KEY_FILE:-/run/recap-secrets/mirror.key}
+      RECAP_MIRROR_KEY_LEGACY_FILE: /srv/recap/mirror.key
+      RECAP_APPLE_WEB_SERVICES_ID: ${RECAP_APPLE_WEB_SERVICES_ID:-}
+      RECAP_OAUTH_ISSUER: ${RECAP_OAUTH_ISSUER:?set RECAP_OAUTH_ISSUER in /etc/recap/recap.env}
+      RECAP_APNS_KEY_FILE: ${RECAP_APNS_KEY_FILE:-}
+      RECAP_APNS_KEY_ID: ${RECAP_APNS_KEY_ID:-}
+      RECAP_APNS_TEAM_ID: ${RECAP_APNS_TEAM_ID:-}
+      RECAP_APNS_TOPIC: ${RECAP_APNS_TOPIC:-}
+      RECAP_PUBLIC_URL: ${RECAP_PUBLIC_URL:?set RECAP_PUBLIC_URL in /etc/recap/recap.env}
+      # The API maintenance pass owns tiering, hydration and object deletion. Workers remain networkless.
+      RECAP_PROCESSING_OBJECT_STORE_FILE: ${RECAP_PROCESSING_OBJECT_STORE_FILE:-/run/recap-secrets/recap-audio.conf}
+      # Cloud processing switches (deploy/README.md, "Cloud processing (stage 1) host steps"). Both are off until
+      # recap.env sets them: no master key means processing answers processing-unavailable; account keys stay off.
+      RECAP_PROCESSING_MASTER_KEY_FILE: ${RECAP_PROCESSING_MASTER_KEY_FILE:-}
+      RECAP_FIRST_RECAP_SENDS: ${RECAP_FIRST_RECAP_SENDS:-off}
+      RECAP_FIRST_RECAP_PILOT_SESSION: ${RECAP_FIRST_RECAP_PILOT_SESSION:-}
+      RECAP_FIRST_RECAP_PILOT_ACCOUNT: ${RECAP_FIRST_RECAP_PILOT_ACCOUNT:-}
+      RECAP_MIRROR_ACCOUNT_KEYS: ${RECAP_MIRROR_ACCOUNT_KEYS:-off}
+      RECAP_GRANITE_SOCKET: ${RECAP_GRANITE_SOCKET:-}
+    volumes:
+      - type: bind
+        source: ${RECAP_DATA_PATH:-/srv/recap}
+        target: /srv/recap
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${RECAP_SECRETS_PATH:-/etc/recap/secrets}
+        target: /run/recap-secrets
+        read_only: true
+        bind: {create_host_path: false}
+      - type: volume
+        source: granite-socket
+        target: /run/recap-granite
+        read_only: true
+    read_only: true
+    tmpfs: ['/tmp:size=128m,mode=1777,noexec,nosuid']
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    # The API keeps 1 GB. Model inference has its own resource limits.
+    mem_limit: 1g
+    memswap_limit: 1g
+    pids_limit: 64
+    stop_grace_period: 45s
+    healthcheck:
+      test: [CMD, python, -c, 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8850/v1/health", timeout=3).close()']
+      interval: 30s
+      timeout: 5s
+      retries: 4
+      start_period: 20s
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: '3'}
+    networks: [service]
+
+  granite:
+    profiles: [granite]
+    image: recap-granite:${RECAP_GRANITE_RELEASE:-${RECAP_RELEASE:-local}}
+    build:
+      context: ..
+      dockerfile: deploy/granite.Dockerfile
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.12.14-slim@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1ac9b536e184ea}
+    user: '10001:10001'
+    init: true
+    volumes:
+      - type: volume
+        source: granite-socket
+        target: /run/recap-granite
+      - type: bind
+        source: ${RECAP_GRANITE_MODEL_PATH:-/srv/recap-granite/47ea694b257b703fee9253d75c2b1f2985180498}
+        target: /models/granite
+        read_only: true
+        bind: {create_host_path: false}
+    network_mode: none
+    read_only: true
+    tmpfs: ['/tmp:size=64m,mode=1777,noexec,nosuid']
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 2g
+    memswap_limit: 2g
+    cpus: 2
+    cpu_shares: 256
+    pids_limit: 64
+    healthcheck:
+      test: [CMD, python, -m, recap_server.granite_worker, --check]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: '3'}
+
+  # Stage-1 voice worker (cloud-processing contract, section 8). Behind the `worker` profile, so
+  # recap-deploy (which builds and starts only `service`) and a plain `docker compose up` leave it
+  # off. Do not start the profile until track 1.4 supplies recap_server.processing.worker and the
+  # host mirror key has moved out of /srv/recap; either omission would crash-loop or expose the key.
+  # Once those preconditions are met, benchmark with
+  #   docker compose -p recap -f deploy/compose.yaml --env-file /etc/recap/recap.env --profile worker run --rm worker \
+  #     benchmark ... (see worker/README.md)
+  worker:
+    profiles: [worker]
+    image: recap-worker:${RECAP_WORKER_RELEASE:-${RECAP_RELEASE:-local}}
+    build:
+      context: ..
+      dockerfile: deploy/worker.Dockerfile
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.12.14-slim@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1ac9b536e184ea}
+        UV_SHA256_AMD64: ${UV_SHA256_AMD64:-560b00403b9cf82e2ae7d6d680c6d54c3f5c709b3b6357e092059c5d4b682baa}
+        UV_SHA256_ARM64: ${UV_SHA256_ARM64:-c366847fc6260c3fa101be0a99ed1ac8613537ea3ec4fa6e4aac5d1a173945ec}
+        LIBOPUS_VERSION: ${LIBOPUS_VERSION:-1.5.2-2*}
+    user: '10001:10001'
+    # Entry point `python -m` at nice 19; the module is track 1.4's job runner.
+    command: [recap_server.processing.worker]
+    environment:
+      RECAP_DATA_DIR: /srv/recap
+      RECAP_PROCESSING_MASTER_KEY_FILE: ${RECAP_PROCESSING_MASTER_KEY_FILE:-/run/recap-secrets/processing_master.key}
+      RECAP_WORKER_MODELS: /models
+      # Use every core of a 4-core host for one job at a time. nice 19 and cpu_shares 256 still give the API priority
+      # when it needs CPU.
+      RECAP_WORKER_THREADS: '4'
+      OMP_NUM_THREADS: '4'
+    volumes:
+      # Same data volume as the API: the shared SQLite file and /srv/recap/processing (contract 5.1, 8.9).
+      # The worker never deletes audio; purges are the API's (track 1.2).
+      - type: bind
+        source: ${RECAP_DATA_PATH:-/srv/recap}
+        target: /srv/recap
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${RECAP_SECRETS_PATH:-/etc/recap/secrets}/processing_master.key
+        target: /run/recap-secrets/processing_master.key
+        read_only: true
+        bind: {create_host_path: false}
+      # Models, fetched on the host by worker/fetch_models.py; never written by the worker.
+      - type: bind
+        source: ${RECAP_MODELS_PATH:-/srv/recap-models}
+        target: /models
+        read_only: true
+        bind: {create_host_path: false}
+    read_only: true
+    tmpfs: ['/tmp:size=64m,mode=1777,noexec,nosuid']
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    # Contract section 8: 3 GB and no swap, 4 cores at a quarter of the default CPU weight.
+    mem_limit: 3g
+    memswap_limit: 3g
+    cpus: 4
+    cpu_shares: 256
+    pids_limit: 64
+    # No network: tiering, remote purges, and hydration run in the API maintenance pass. The worker
+    # only reads local audio and writes local results, so it remains network-isolated.
+    network_mode: none
+    stop_grace_period: 60s
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: '3'}
+
+volumes:
+  granite-socket:
+
+networks:
+  service:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+          gateway: 172.30.0.1

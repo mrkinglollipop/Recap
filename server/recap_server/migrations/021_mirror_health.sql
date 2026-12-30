@@ -1,0 +1,1 @@
+CREATE TABLE mirror_health (account_id TEXT PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,value BLOB NOT NULL,updated_at BLOB NOT NULL) STRICT;

@@ -1,0 +1,8 @@
+// Release settings for the Recap app target.
+// Xcode Cloud's "Recap TestFlight" workflow writes Config/Generated/Cloud.xcconfig in
+// ci_scripts/ci_post_clone.sh to add the flags scripts/store-build.sh passes as xcargs
+// (RECAP_SIRI_AI). Locally and in every other workflow the file doesn't exist, and the
+// optional include does nothing.
+// The Siri skills bundle is not a build setting: the same script and workflow set RECAP_SIRI_SKILLS=YES
+// for xcodegen, and project.yml then includes Config/SiriSkills.yml.
+#include? "Generated/Cloud.xcconfig"

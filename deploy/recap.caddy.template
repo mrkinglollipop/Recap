@@ -1,0 +1,109 @@
+# Imported into the host Caddyfile. Reload Caddy, never restart it.
+# No access log. Caddy streams uploads: deliberately no request_buffers.
+(recap_routes) {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		X-Frame-Options DENY
+		X-Robots-Tag "noindex, nofollow"
+		-Server
+		Cache-Control no-store
+	}
+	handle /robots.txt {
+		header Content-Type "text/plain; charset=utf-8"
+		respond "User-agent: *
+Disallow: /
+" 200
+	}
+	handle /.well-known/apple-app-site-association {
+		header Content-Type application/json
+		respond `{"webcredentials":{"apps":["${RECAP_APPLE_APP_ID}"]}}` 200
+	}
+	handle /v1/objects/* {
+		request_body {
+			max_size 2147483648
+		}
+		reverse_proxy {$RECAP_UPSTREAM:127.0.0.1:8850}
+	}
+	handle /v1/mirror/* {
+		request_body {
+			max_size 5MB
+		}
+		reverse_proxy {$RECAP_UPSTREAM:127.0.0.1:8850}
+	}
+	# Processing uploads send audio in 1 MiB pieces plus encryption overhead (ServerSegmentUploader.chunkBytes);
+	# the app caps each chunk or enrollment-audio PUT at 4 MiB (CHUNK_BODY in server/recap_server/processing/routes.py).
+	# A 1 MB cap on /v1/* would reject every full upload chunk once encryption overhead is included.
+	handle /v1/processing/* {
+		request_body {
+			max_size 4MiB
+		}
+		reverse_proxy {$RECAP_UPSTREAM:127.0.0.1:8850} {
+			header_up Expect 100-continue
+			transport http {
+				expect_continue_timeout 10s
+			}
+		}
+	}
+	# Sealed relay answers can exceed 1 MB when they include a fingerprint for every turn. The app caps the result
+	# at 8 MiB for the voices agent and 512 KiB for a speech relay (relay.py).
+	handle /v1/stt-relay/result {
+		request_body {
+			max_size 8MiB
+		}
+		reverse_proxy {$RECAP_UPSTREAM:127.0.0.1:8850} {
+			header_up Expect 100-continue
+			transport http {
+				expect_continue_timeout 10s
+			}
+		}
+	}
+	handle /v1/* {
+		request_body {
+			max_size 1MB
+		}
+		reverse_proxy {$RECAP_UPSTREAM:127.0.0.1:8850} {
+			# Let the app refuse a declared oversized body before sending it.
+			# Otherwise its early 413 races the request writer and can lose its body.
+			header_up Expect 100-continue
+			transport http {
+				expect_continue_timeout 10s
+			}
+		}
+	}
+	# /mcp/voices: Footnote's voice tools (server/recap_server/footnote_voices.py), one embedding a call.
+	handle /mcp/voices {
+		request_body {
+			max_size 64KB
+		}
+		reverse_proxy {$RECAP_UPSTREAM:127.0.0.1:8850}
+	}
+	handle /mcp {
+		request_body {
+			max_size 2MB
+		}
+		reverse_proxy {$RECAP_UPSTREAM:127.0.0.1:8850} {
+			# As for /v1/*: the app refuses a declared oversized body (413) before reading it. Without this the
+			# refusal races Caddy's body writer and comes back as a 502 or a reset (server tests on the Macs, #862).
+			header_up Expect 100-continue
+			transport http {
+				expect_continue_timeout 10s
+			}
+		}
+	}
+	@oauth path /oauth/* /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/mcp /.well-known/oauth-authorization-server
+	handle @oauth {
+		request_body {
+			max_size 1MB
+		}
+		reverse_proxy {$RECAP_UPSTREAM:127.0.0.1:8850}
+	}
+	handle {
+		respond 404
+	}
+}
+
+${RECAP_PUBLIC_HOST} {
+	import recap_routes
+}

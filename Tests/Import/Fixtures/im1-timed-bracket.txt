@@ -1,0 +1,4 @@
+[0:05] Welcome back to the workshop.
+[0:09] Today we are wiring up the garden lights.
+[0:15] First, check the transformer rating.
+[1:20] That is all for now.

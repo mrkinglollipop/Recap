@@ -1,0 +1,34 @@
+// Recap's identity: the ids the app is signed and found by. Every target reads these through
+// project.yml, Info.plist and the entitlements; no Swift file names an owner's ids
+// (Shared/RecapIdentity.swift reads them back at run time).
+//
+// The defaults below are placeholders that build for the simulator. To build your own copy,
+// put your values in Config/Local.xcconfig (git-ignored), for example:
+//   RECAP_TEAM_ID = ABCDE12345
+//   RECAP_BUNDLE_ID = com.yourname.recap
+//   RECAP_SERVER_HOST = recap.yourdomain.com
+//
+// xcconfig treats "//" as a comment even inside a value, so no value here holds "https://": the build adds
+// the scheme (project.yml's Info.plist step).
+
+// The signing team (DEVELOPMENT_TEAM of the iOS targets in project.yml).
+RECAP_TEAM_ID =
+RECAP_BUNDLE_ID = com.example.recap
+// The App Group the app shares with its Lock Screen widget, and the CloudKit container.
+RECAP_APP_GROUP = group.$(RECAP_BUNDLE_ID)
+RECAP_ICLOUD_CONTAINER = iCloud.$(RECAP_BUNDLE_ID)
+// The Recap server (server/). Also the passkey relying party and associated domain.
+RECAP_SERVER_HOST = recap.example.com
+// A public privacy policy, as host/path without "https://". Empty hides the Settings link.
+RECAP_PRIVACY_POLICY_DESTINATION =
+// Sentry crash reports, Release builds only (App/Performance/CrashReporting.swift): the DSN without
+// "https://", e.g. key@o123.ingest.us.sentry.io/456. Empty: off.
+RECAP_SENTRY_DSN =
+// The owner's Recap account id: "Let Claude Request Diagnostics" starts on for that account only
+// (App/Diagnostics/ClaudeDiagnostics.swift). Empty: it starts off for every account.
+RECAP_OWNER_ACCOUNT_ID =
+
+// The owner's values. Private repository only: the public export leaves this file out.
+#include? "Owner.xcconfig"
+// Your own values, never committed.
+#include? "Local.xcconfig"

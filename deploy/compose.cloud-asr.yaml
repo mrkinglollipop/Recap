@@ -1,0 +1,53 @@
+# Cloud speech-to-text for the voice worker (OpenRouter), OFF unless /etc/recap/recap.env sets
+# RECAP_WORKER_CLOUD_ASR=openrouter. Only deploy/start-worker.sh adds this file, and only then; with the switch
+# off neither this file nor anything in it is used, and the worker keeps `network_mode: none` from compose.yaml.
+# Turning it on and off: docs/deploy/LIVE.md, "Cloud transcripts (OpenRouter)".
+#
+# Network reach when on: the worker joins `recap-stt`, an internal network (no route out) whose only other member is
+# `stt-egress`. That container is a CONNECT proxy (recap_server.processing.egress) that opens tunnels to
+# openrouter.ai:443 and nothing else. TLS runs end to end from the worker to OpenRouter inside the tunnel, so the
+# proxy never sees the key, the audio or the text. The proxy has no key, no data volume and no secrets mount.
+services:
+  stt-egress:
+    profiles: [worker]
+    image: recap-worker:${RECAP_WORKER_RELEASE:-${RECAP_RELEASE:-local}}
+    user: '10001:10001'
+    command: [recap_server.processing.egress]
+    environment:
+      RECAP_EGRESS_ALLOW: openrouter.ai:443
+      RECAP_EGRESS_LISTEN: 0.0.0.0:3128
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 96m
+    memswap_limit: 96m
+    cpus: 0.5
+    pids_limit: 16
+    networks: [stt-inside, stt-outside]
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: '3'}
+
+  worker:
+    # Replaces compose.yaml's `none`: the worker reaches only stt-egress (the network is internal).
+    network_mode: recap-stt
+    environment:
+      RECAP_WORKER_CLOUD_ASR: openrouter
+      RECAP_OPENROUTER_KEY_FILE: /run/recap-secrets/openrouter.key
+      RECAP_OPENROUTER_STT_MODEL: ${RECAP_OPENROUTER_STT_MODEL:-x-ai/grok-stt-2.0}
+      RECAP_STT_EGRESS: stt-egress:3128
+    volumes:
+      # Root-made key file (owner 10001, mode 0400), read-only, in the worker only.
+      - type: bind
+        source: ${RECAP_SECRETS_PATH:-/etc/recap/secrets}/openrouter.key
+        target: /run/recap-secrets/openrouter.key
+        read_only: true
+        bind: {create_host_path: false}
+
+networks:
+  stt-inside:
+    name: recap-stt
+    internal: true
+  stt-outside:
+    name: recap-stt-out

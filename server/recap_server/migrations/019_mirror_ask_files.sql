@@ -1,0 +1,1 @@
+CREATE TABLE mirror_ask_files (account_id TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,uid TEXT NOT NULL,name BLOB NOT NULL,mime_type BLOB NOT NULL,created_at BLOB NOT NULL,size BLOB NOT NULL,exchange_title BLOB NOT NULL,content BLOB NOT NULL,PRIMARY KEY(account_id,uid)) STRICT;

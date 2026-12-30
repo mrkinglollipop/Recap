@@ -1,0 +1,81 @@
+Recap
+Copyright 2026 Matthew Schwartz
+
+Licensed under the GNU Affero General Public License, version 3 (AGPL-3.0, see LICENSE). If you want
+to use Recap under other terms, for example in a commercial product or service, a separate commercial
+license is available from the copyright holder (see "License and commercial licensing" in README.md).
+
+Third-party components keep their own licenses, listed below. The permissive ones (MIT, BSD, ISC,
+Apache-2.0) are compatible with the AGPL-3.0. Apache-2.0 code can be combined with GPLv3 and AGPLv3
+code, though not with GPLv2-only code. The Eclipse Layout Kernel (EPL-2.0 OR GPL-3.0-or-later) is
+only compatible with the AGPL-3.0 through its GPL-3.0-or-later option, which is the one Recap uses
+(see App/Resources/mermaid/THIRD_PARTY_NOTICES.txt).
+
+Third-party software
+--------------------
+
+The iOS app is built with these Swift packages (fetched by Swift Package Manager, not stored in this
+repository). Each keeps its own license:
+
+- nRF Connect Device Manager (iOSMcuManagerLibrary), Nordic Semiconductor ASA: Apache-2.0
+- swift-markdown, Apple Inc. and the Swift project authors: Apache-2.0
+- ZIPFoundation, Thomas Zoechling: MIT (text in App/Resources/ZIPFoundation/LICENSE)
+- GRDB.swift, Gwendal Roué: MIT
+- ogg-binary-xcframework and opus-binary-xcframework, packaged by Stephen F. Booth: builds of libogg,
+  libopus, opusfile and libopusenc, Xiph.Org Foundation and contributors: BSD-3-Clause
+- FluidAudio, FluidInference: Apache-2.0
+- sentry-cocoa, Functional Software, Inc. (Sentry): MIT
+
+App/Resources/mermaid/mermaid.min.js is the unmodified Mermaid 12.3.0 browser build (MIT). It bundles
+other packages, including the Eclipse Layout Kernel (elkjs, EPL-2.0 or GPL-3.0-or-later, used under the GPL option) and DOMPurify
+(distributed under Apache-2.0); App/Resources/mermaid/THIRD_PARTY_NOTICES.txt lists them all with their
+license texts and says where their source is available.
+
+Parts of worker/recap_worker (frontend.py, voiceprint.py, grouping.py) reimplement in Python how
+FluidAudio 0.18.3 (Apache-2.0, Copyright FluidInference) windows audio and extracts speaker
+embeddings, so the server's results match the phone's.
+
+Speech models
+-------------
+
+No model weights are stored in this repository. The app downloads models when needed; the server
+can fetch models separately from Hugging Face or sherpa-onnx release assets. Model licenses:
+
+- Parakeet TDT 0.6B v3, NVIDIA (Core ML conversion by FluidInference): CC-BY-4.0
+  https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3
+- Parakeet TDT 0.6B v2, NVIDIA (ONNX conversion by sherpa-onnx): CC-BY-4.0
+  https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2
+- Parakeet Ultra, Moondream (Core ML conversion by FluidInference): CC-BY-4.0
+  https://huggingface.co/moondream/parakeet-ultra
+- pyannote speaker-diarization-community-1, pyannote (Core ML conversion by FluidInference): CC-BY-4.0
+  https://huggingface.co/pyannote/speaker-diarization-community-1
+- WeSpeaker ResNet34-LM, trained on VoxCeleb, published by pyannote: CC-BY-4.0
+  https://huggingface.co/pyannote/wespeaker-voxceleb-resnet34-LM
+- pyannote segmentation 3.0: MIT  https://huggingface.co/pyannote/segmentation-3.0
+- Silero VAD: MIT  https://huggingface.co/FluidInference/silero-vad-coreml
+- Underdog Bark 3.0 Clean (optional, chosen in Settings): CC-BY-NC-4.0, non-commercial use only
+  https://huggingface.co/ConwayResearch/Underdog-Bark-3.0-Clean
+- Granite Embedding English R2, IBM (optional server text embeddings): Apache-2.0
+  https://huggingface.co/ibm-granite/granite-embedding-english-r2
+
+The optional benchmark downloader (worker/fetch_bakeoff_models.py) records the upstream source
+and license for each additional speech model it can fetch.
+
+Synthetic audio
+---------------
+
+Tests/Fixtures/asr2-known-script.wav, asr3-known-script.wav, known-speech.frames, speakers-a.frames
+and speakers-b.frames use original Recap scripts synthesized with Kokoro-82M v1.0 by hexgrad, using
+the af_heart, am_michael and bf_emma voices. The upstream model and ONNX voice pack are Apache-2.0.
+The DEBUG SampleAudioImporter embeds known-speech.frames byte for byte.
+The boundary-activity recording reuses the synthetic known-speech packets. The speaker embeddings
+were computed from those recordings with FluidAudio and WeSpeaker. No Kokoro weights or voice files
+are included.
+https://huggingface.co/hexgrad/Kokoro-82M
+https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/tree/1939ad2a8e416c0acfeecc08a694d14ef25f2231
+
+App/Resources/SyntheticSoak.opuslog is original scripted speech synthesized with eSpeak NG's
+built-in en-us+m3 and en-us+f3 voices, with pauses added and encoded as Opus. No eSpeak NG code
+or voice files are included. The eSpeak NG license (GPL-3.0-or-later) covers its program; the
+generated recording contains only speech from Recap's scripts, not eSpeak NG's code or voice data.
+https://github.com/espeak-ng/espeak-ng

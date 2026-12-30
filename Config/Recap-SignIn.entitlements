@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- TP1: Parakeet uses CPU/Neural Engine while transcription continues in the background. -->
+	<key>com.apple.developer.background-tasks.continued-processing.inference</key>
+	<true/>
+	<!-- Diarization runs on all compute units, so background work may use the GPU. It must be enabled on the App ID. -->
+	<key>com.apple.developer.background-tasks.continued-processing.gpu</key>
+	<true/>
+	<key>com.apple.developer.associated-domains</key>
+	<array><string>$(RECAP_PASSKEY_DOMAIN)</string></array>
+	<key>com.apple.developer.applesignin</key>
+	<array>
+		<string>Default</string>
+	</array>
+	<key>com.apple.developer.kernel.extended-virtual-addressing</key>
+	<true/>
+	<key>com.apple.developer.kernel.increased-memory-limit</key>
+	<true/>
+	<key>com.apple.developer.icloud-container-identifiers</key>
+	<array>
+		<string>$(RECAP_ICLOUD_CONTAINER)</string>
+	</array>
+	<key>com.apple.developer.icloud-services</key>
+	<array>
+		<string>CloudKit</string>
+	</array>
+	<!-- CTXI3: read sleep from Health for the day page. Needs HealthKit enabled on the App ID. -->
+	<key>com.apple.developer.healthkit</key>
+	<true/>
+	<!-- Lock Screen control: shared status between the app and the RecapWidgets extension (no database, no keys). -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>$(RECAP_APP_GROUP)</string>
+	</array>
+</dict>
+</plist>

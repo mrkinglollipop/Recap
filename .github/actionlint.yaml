@@ -1,0 +1,4 @@
+# The standard hosted xcode-27 label is newer than actionlint's built-in list.
+self-hosted-runner:
+  labels:
+    - xcode-27

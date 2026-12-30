@@ -1,0 +1,75 @@
+[
+  {
+    "provider": "anthropic",
+    "endpoint": "https://api.anthropic.com/v1/messages",
+    "account": "fixture-anthropic",
+    "headers": {
+      "Content-Type": "application/json",
+      "x-api-key": "fixture-provider-key",
+      "anthropic-version": "2026-10-21",
+      "anthropic-beta": "server-side-fallback-2026-07-01"
+    },
+    "body": "ewogICJtb2RlbCI6ICJwaG90by1tZXNzYWdlcyIsICJwaG90byI6ICJkYXRhOmltYWdlL2pwZWc7YmFzZTY0LC85ai8yUT09Igp9Cg==",
+    "envelope": "AAABDnsicHJvdmlkZXIiOiJhbnRocm9waWMiLCJlbmRwb2ludCI6Imh0dHBzOi8vYXBpLmFudGhyb3BpYy5jb20vdjEvbWVzc2FnZXMiLCJhY2NvdW50IjoiZml4dHVyZS1hbnRocm9waWMiLCJoZWFkZXJzIjp7IkNvbnRlbnQtVHlwZSI6ImFwcGxpY2F0aW9uL2pzb24iLCJ4LWFwaS1rZXkiOiJmaXh0dXJlLXByb3ZpZGVyLWtleSIsImFudGhyb3BpYy12ZXJzaW9uIjoiMjAyNi0xMC0yMSIsImFudGhyb3BpYy1iZXRhIjoic2VydmVyLXNpZGUtZmFsbGJhY2stMjAyNi0wNy0wMSJ9fXsKICAibW9kZWwiOiAicGhvdG8tbWVzc2FnZXMiLCAicGhvdG8iOiAiZGF0YTppbWFnZS9qcGVnO2Jhc2U2NCwvOWovMlE9PSIKfQo="
+  },
+  {
+    "provider": "google",
+    "endpoint": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+    "account": "fixture-google",
+    "headers": {
+      "Content-Type": "application/json",
+      "Authorization": "Bearer fixture-provider-key"
+    },
+    "body": "ewogICJtb2RlbCI6ICJwaG90by1jaGF0IiwgInBob3RvIjogImRhdGE6aW1hZ2UvanBlZztiYXNlNjQsLzlqLzJRPT0iCn0K",
+    "envelope": "AAAA4nsicHJvdmlkZXIiOiJnb29nbGUiLCJlbmRwb2ludCI6Imh0dHBzOi8vZ2VuZXJhdGl2ZWxhbmd1YWdlLmdvb2dsZWFwaXMuY29tL3YxYmV0YS9vcGVuYWkvY2hhdC9jb21wbGV0aW9ucyIsImFjY291bnQiOiJmaXh0dXJlLWdvb2dsZSIsImhlYWRlcnMiOnsiQ29udGVudC1UeXBlIjoiYXBwbGljYXRpb24vanNvbiIsIkF1dGhvcml6YXRpb24iOiJCZWFyZXIgZml4dHVyZS1wcm92aWRlci1rZXkifX17CiAgIm1vZGVsIjogInBob3RvLWNoYXQiLCAicGhvdG8iOiAiZGF0YTppbWFnZS9qcGVnO2Jhc2U2NCwvOWovMlE9PSIKfQo="
+  },
+  {
+    "provider": "openai",
+    "endpoint": "https://api.openai.com/v1/responses",
+    "account": "fixture-openai",
+    "headers": {
+      "Content-Type": "application/json",
+      "Authorization": "Bearer fixture-provider-key"
+    },
+    "body": "ewogICJtb2RlbCI6ICJwaG90by1yZXNwb25zZXMiLCAicGhvdG8iOiAiZGF0YTppbWFnZS9qcGVnO2Jhc2U2NCwvOWovMlE9PSIKfQo=",
+    "envelope": "AAAAvXsicHJvdmlkZXIiOiJvcGVuYWkiLCJlbmRwb2ludCI6Imh0dHBzOi8vYXBpLm9wZW5haS5jb20vdjEvcmVzcG9uc2VzIiwiYWNjb3VudCI6ImZpeHR1cmUtb3BlbmFpIiwiaGVhZGVycyI6eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi9qc29uIiwiQXV0aG9yaXphdGlvbiI6IkJlYXJlciBmaXh0dXJlLXByb3ZpZGVyLWtleSJ9fXsKICAibW9kZWwiOiAicGhvdG8tcmVzcG9uc2VzIiwgInBob3RvIjogImRhdGE6aW1hZ2UvanBlZztiYXNlNjQsLzlqLzJRPT0iCn0K"
+  },
+  {
+    "provider": "openrouter",
+    "endpoint": "https://openrouter.ai/api/v1/chat/completions",
+    "account": null,
+    "headers": {
+      "Content-Type": "application/json",
+      "Authorization": "Bearer fixture-provider-key"
+    },
+    "body": "ewogICJtb2RlbCI6ICJwaG90by1jaGF0IiwgInBob3RvIjogImRhdGE6aW1hZ2UvanBlZztiYXNlNjQsLzlqLzJRPT0iCn0K",
+    "envelope": "AAAAv3sicHJvdmlkZXIiOiJvcGVucm91dGVyIiwiZW5kcG9pbnQiOiJodHRwczovL29wZW5yb3V0ZXIuYWkvYXBpL3YxL2NoYXQvY29tcGxldGlvbnMiLCJhY2NvdW50IjpudWxsLCJoZWFkZXJzIjp7IkNvbnRlbnQtVHlwZSI6ImFwcGxpY2F0aW9uL2pzb24iLCJBdXRob3JpemF0aW9uIjoiQmVhcmVyIGZpeHR1cmUtcHJvdmlkZXIta2V5In19ewogICJtb2RlbCI6ICJwaG90by1jaGF0IiwgInBob3RvIjogImRhdGE6aW1hZ2UvanBlZztiYXNlNjQsLzlqLzJRPT0iCn0K"
+  },
+  {
+    "provider": "xai",
+    "endpoint": "https://api.x.ai/v1/responses",
+    "account": null,
+    "headers": {
+      "Content-Type": "application/json",
+      "Authorization": "Bearer fixture-provider-key"
+    },
+    "body": "ewogICJtb2RlbCI6ICJwaG90by1yZXNwb25zZXMiLCAicGhvdG8iOiAiZGF0YTppbWFnZS9qcGVnO2Jhc2U2NCwvOWovMlE9PSIKfQo=",
+    "envelope": "AAAAqHsicHJvdmlkZXIiOiJ4YWkiLCJlbmRwb2ludCI6Imh0dHBzOi8vYXBpLnguYWkvdjEvcmVzcG9uc2VzIiwiYWNjb3VudCI6bnVsbCwiaGVhZGVycyI6eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi9qc29uIiwiQXV0aG9yaXphdGlvbiI6IkJlYXJlciBmaXh0dXJlLXByb3ZpZGVyLWtleSJ9fXsKICAibW9kZWwiOiAicGhvdG8tcmVzcG9uc2VzIiwgInBob3RvIjogImRhdGE6aW1hZ2UvanBlZztiYXNlNjQsLzlqLzJRPT0iCn0K"
+  },
+  {
+    "provider": "anthropic",
+    "endpoint": "https://api.anthropic.com/v1/messages/batches",
+    "account": "fixture-batch-account",
+    "headers": {
+      "Content-Type": "application/json",
+      "x-api-key": "fixture-provider-key",
+      "anthropic-version": "2026-10-21"
+    },
+    "body": "eyJyZXF1ZXN0cyI6W3siY3VzdG9tX2lkIjoiZmlyc3QiLCJwYXJhbXMiOnsibWVzc2FnZXMiOlt7ImNvbnRlbnQiOiJCZWZvcmUgbHVuY2giLCJyb2xlIjoidXNlciJ9XX19LHsiY3VzdG9tX2lkIjoic2Vjb25kIiwicGFyYW1zIjp7Im1lc3NhZ2VzIjpbeyJjb250ZW50IjoiQWZ0ZXIgbHVuY2giLCJyb2xlIjoidXNlciJ9XX19XX0=",
+    "envelope": "AAAA53siYWNjb3VudCI6ImZpeHR1cmUtYmF0Y2gtYWNjb3VudCIsImVuZHBvaW50IjoiaHR0cHM6Ly9hcGkuYW50aHJvcGljLmNvbS92MS9tZXNzYWdlcy9iYXRjaGVzIiwiaGVhZGVycyI6eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi9qc29uIiwiYW50aHJvcGljLXZlcnNpb24iOiIyMDI2LTEwLTIxIiwieC1hcGkta2V5IjoiZml4dHVyZS1wcm92aWRlci1rZXkifSwicHJvdmlkZXIiOiJhbnRocm9waWMifXsicmVxdWVzdHMiOlt7ImN1c3RvbV9pZCI6ImZpcnN0IiwicGFyYW1zIjp7Im1lc3NhZ2VzIjpbeyJjb250ZW50IjoiQmVmb3JlIGx1bmNoIiwicm9sZSI6InVzZXIifV19fSx7ImN1c3RvbV9pZCI6InNlY29uZCIsInBhcmFtcyI6eyJtZXNzYWdlcyI6W3siY29udGVudCI6IkFmdGVyIGx1bmNoIiwicm9sZSI6InVzZXIifV19fV19",
+    "batchLines": [
+      "eyJib2R5Ijp7Im1lc3NhZ2VzIjpbeyJjb250ZW50IjoiQmVmb3JlIGx1bmNoIiwicm9sZSI6InVzZXIifV19LCJjdXN0b21faWQiOiJmaXJzdCJ9",
+      "eyJib2R5Ijp7ImZhbGxiYWNrcyI6W10sIm1lc3NhZ2VzIjpbeyJjb250ZW50IjoiQWZ0ZXIgbHVuY2giLCJyb2xlIjoidXNlciJ9XX0sImN1c3RvbV9pZCI6InNlY29uZCJ9"
+    ]
+  }
+]

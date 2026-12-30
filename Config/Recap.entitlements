@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- TP1: Parakeet uses CPU/Neural Engine while transcription continues in the background. -->
+	<key>com.apple.developer.background-tasks.continued-processing.inference</key>
+	<true/>
+	<!-- Diarization runs on all compute units, so background work may use the GPU. It must be enabled on the App ID. -->
+	<key>com.apple.developer.background-tasks.continued-processing.gpu</key>
+	<true/>
+	<!-- On-device Qwen3-ASR needs about 4.5 GB (docs/research/qwen3-asr-on-iphone.md). It must be enabled on the App ID. -->
+	<key>com.apple.developer.kernel.increased-memory-limit</key>
+	<true/>
+	<key>com.apple.developer.kernel.extended-virtual-addressing</key>
+	<true/>
+	<!-- CTXI3: read sleep from Health for the day page. Needs HealthKit enabled on the App ID. -->
+	<key>com.apple.developer.healthkit</key>
+	<true/>
+	<!-- Lock Screen control: shared status between the app and the RecapWidgets extension (no database, no keys). -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>$(RECAP_APP_GROUP)</string>
+	</array>
+</dict>
+</plist>

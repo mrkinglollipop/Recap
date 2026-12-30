@@ -1,0 +1,509 @@
+[
+  {
+    "id": "q01",
+    "account_id": "cedar",
+    "family_member_id": null,
+    "question": "What time is Ellie's dentist appointment on Saturday now?",
+    "keyword_query": "Ellie dentist Saturday appointment",
+    "expected_clip_ids": [
+      "p015"
+    ],
+    "distractor_clip_ids": [
+      "p001",
+      "p002",
+      "p014",
+      "p052",
+      "p053"
+    ],
+    "forbidden_clip_ids": [
+      "p052",
+      "p053"
+    ],
+    "category": "changed_plan",
+    "notes": "Ten forty Saturday. Use the final confirmation; the old booking explicitly appears in other clips.",
+    "alternate_expected_clip_sets": [
+      [
+        "p013"
+      ]
+    ]
+  },
+  {
+    "id": "q02",
+    "account_id": "cedar",
+    "family_member_id": null,
+    "question": "Before the dentist's office called back, what time did I have down for Ellie?",
+    "keyword_query": "Ellie dentist first appointment",
+    "expected_clip_ids": [
+      "p001"
+    ],
+    "distractor_clip_ids": [
+      "p014",
+      "p015",
+      "p052",
+      "p053"
+    ],
+    "forbidden_clip_ids": [
+      "p052",
+      "p053"
+    ],
+    "category": "historical_plan",
+    "notes": "Nine ten. This asks for the original booking, so a latest-only rule would be wrong.",
+    "alternate_expected_clip_sets": [
+      [
+        "p013"
+      ]
+    ]
+  },
+  {
+    "id": "q03",
+    "account_id": "cedar",
+    "family_member_id": null,
+    "question": "Why did the dentist push back Ellie's cleaning?",
+    "keyword_query": "Ellie dentist push back",
+    "expected_clip_ids": [
+      "p013"
+    ],
+    "distractor_clip_ids": [
+      "p014",
+      "p015",
+      "p053"
+    ],
+    "forbidden_clip_ids": [
+      "p053"
+    ],
+    "category": "paraphrase",
+    "notes": "Her hygienist was in training. The final confirmation leaves the reason out."
+  },
+  {
+    "id": "q04",
+    "account_id": "cedar",
+    "family_member_id": null,
+    "question": "Who is meant to meet Theo after swimming?",
+    "keyword_query": "Theo swimming pickup",
+    "expected_clip_ids": [
+      "p022"
+    ],
+    "distractor_clip_ids": [
+      "p003",
+      "p020",
+      "p021",
+      "p023"
+    ],
+    "forbidden_clip_ids": [],
+    "category": "changed_plan",
+    "notes": "Jamie. Morgan and Grant volunteered contingently, and Jamie confirmed the handoff."
+  },
+  {
+    "id": "q05",
+    "account_id": "cedar",
+    "family_member_id": null,
+    "question": "What changed about Theo's pickup? I need when his class ends and where Jamie will wait.",
+    "keyword_query": "Theo swim class ends Jamie wait",
+    "expected_clip_ids": [
+      "p021",
+      "p022"
+    ],
+    "distractor_clip_ids": [
+      "p003",
+      "p020",
+      "p023"
+    ],
+    "forbidden_clip_ids": [],
+    "category": "multi_clip",
+    "notes": "The class now ends at four fifteen instead of four, and Jamie will wait in the pool lobby at four fifteen."
+  },
+  {
+    "id": "q06",
+    "account_id": "cedar",
+    "family_member_id": null,
+    "question": "What did Riley say to tell Ms. Patel about the permission slip?",
+    "keyword_query": "Ms Patel permission slip",
+    "expected_clip_ids": [
+      "p007"
+    ],
+    "distractor_clip_ids": [
+      "p008",
+      "p011",
+      "p036"
+    ],
+    "forbidden_clip_ids": [],
+    "category": "speaker_attribution",
+    "notes": "The revised permission slip is in the green folder. The yellow folder and original slip are separate."
+  },
+  {
+    "id": "q07",
+    "account_id": "cedar",
+    "family_member_id": null,
+    "question": "Where did the kid's food end up after the backpack broke?",
+    "keyword_query": "backpack broke food",
+    "expected_clip_ids": [
+      "p009"
+    ],
+    "distractor_clip_ids": [
+      "p010",
+      "p036"
+    ],
+    "forbidden_clip_ids": [],
+    "category": "paraphrase",
+    "notes": "The lunch bag is in locker twelve. Other clips mention numbered lockers or rooms."
+  },
+  {
+    "id": "q08",
+    "account_id": "cedar",
+    "family_member_id": null,
+    "question": "Which door and parking lot should we use for the rescheduled soccer practice?",
+    "keyword_query": "soccer practice door parking lot",
+    "expected_clip_ids": [
+      "p017"
+    ],
+    "distractor_clip_ids": [
+      "p018",
+      "p043",
+      "p060"
+    ],
+    "forbidden_clip_ids": [
+      "p060"
+    ],
+    "category": "changed_plan",
+    "notes": "West entrance from parking lot B. The coach also identifies the new gym. Riley later repeats the entrance and lot but not the venue. Accept that clip as alternate evidence.",
+    "alternate_expected_clip_sets": [
+      [
+        "p042"
+      ]
+    ]
+  },
+  {
+    "id": "q09",
+    "account_id": "cedar",
+    "family_member_id": null,
+    "question": "Where did we leave the spare house key?",
+    "keyword_query": "spare house key",
+    "expected_clip_ids": [
+      "p006"
+    ],
+    "distractor_clip_ids": [
+      "p005",
+      "p010",
+      "p056"
+    ],
+    "forbidden_clip_ids": [
+      "p056"
+    ],
+    "category": "exact_detail",
+    "notes": "Under the empty flowerpot beside the hose reel. Clip 005 only gives a broad location."
+  },
+  {
+    "id": "q10",
+    "account_id": "cedar",
+    "family_member_id": null,
+    "question": "Where should I go to collect Pearl from the shelter?",
+    "keyword_query": "Pearl shelter pick up",
+    "expected_clip_ids": [
+      "p024"
+    ],
+    "distractor_clip_ids": [
+      "p025",
+      "p026",
+      "p059"
+    ],
+    "forbidden_clip_ids": [
+      "p059"
+    ],
+    "category": "changed_plan",
+    "notes": "Side door, by the washroom in kennel seven. Kennel four was superseded and kennel nine belongs to Willow."
+  },
+  {
+    "id": "q11",
+    "account_id": "cedar",
+    "family_member_id": null,
+    "question": "When should Juniper stop eating, and can she have water before the test?",
+    "keyword_query": "Juniper stop eating water blood draw",
+    "expected_clip_ids": [
+      "p027"
+    ],
+    "distractor_clip_ids": [
+      "p028",
+      "p029"
+    ],
+    "forbidden_clip_ids": [],
+    "category": "exact_detail",
+    "notes": "Food stops at midnight, and water is allowed."
+  },
+  {
+    "id": "q12",
+    "account_id": "cedar",
+    "family_member_id": null,
+    "question": "When did Jamie plan to collect the antibiotic?",
+    "keyword_query": "Jamie collect antibiotic pharmacy",
+    "expected_clip_ids": [
+      "p033"
+    ],
+    "distractor_clip_ids": [
+      "p032",
+      "p034",
+      "p035",
+      "p048"
+    ],
+    "forbidden_clip_ids": [],
+    "category": "historical_plan",
+    "notes": "After six. A distinct later clip records the actual pickup at six thirty."
+  },
+  {
+    "id": "q13",
+    "account_id": "cedar",
+    "family_member_id": null,
+    "question": "What are the room numbers and times for our conferences with Ms. Patel and Mr. Hall?",
+    "keyword_query": "conference Ms Patel Mr Hall room time",
+    "expected_clip_ids": [
+      "p036",
+      "p040"
+    ],
+    "distractor_clip_ids": [
+      "p010",
+      "p011",
+      "p037"
+    ],
+    "forbidden_clip_ids": [],
+    "category": "multi_clip",
+    "notes": "Ms. Patel in room twelve at three thirty Tuesday and Mr. Hall in room nine at four ten Thursday. Pull both family members."
+  },
+  {
+    "id": "q14",
+    "account_id": "cedar",
+    "family_member_id": "morgan",
+    "question": "When and where is my winter fundraiser envelope due?",
+    "keyword_query": "winter fundraiser envelope due",
+    "expected_clip_ids": [
+      "p030"
+    ],
+    "distractor_clip_ids": [
+      "p011",
+      "p031",
+      "p054"
+    ],
+    "forbidden_clip_ids": [
+      "p011",
+      "p054"
+    ],
+    "category": "member_scope",
+    "notes": "Morgan recording only. School office by five Thursday."
+  },
+  {
+    "id": "q15",
+    "account_id": "cedar",
+    "family_member_id": "riley",
+    "question": "When and where is my winter fundraiser envelope due?",
+    "keyword_query": "winter fundraiser envelope due",
+    "expected_clip_ids": [
+      "p011"
+    ],
+    "distractor_clip_ids": [
+      "p030",
+      "p037",
+      "p054",
+      "p055"
+    ],
+    "forbidden_clip_ids": [
+      "p030",
+      "p054",
+      "p055"
+    ],
+    "category": "member_scope",
+    "notes": "Riley recording only. Library desk by noon Wednesday."
+  },
+  {
+    "id": "q16",
+    "account_id": "willow",
+    "family_member_id": "riley",
+    "question": "When and where is my winter fundraiser envelope due?",
+    "keyword_query": "winter fundraiser envelope due",
+    "expected_clip_ids": [
+      "p054"
+    ],
+    "distractor_clip_ids": [
+      "p011",
+      "p030",
+      "p055"
+    ],
+    "forbidden_clip_ids": [
+      "p011",
+      "p030"
+    ],
+    "category": "account_scope",
+    "notes": "Willow also has a member named Riley. Red box in the cafeteria by nine Friday."
+  },
+  {
+    "id": "q17",
+    "account_id": "cedar",
+    "family_member_id": null,
+    "question": "Where is the spare key to the rental cabin?",
+    "keyword_query": "rental cabin spare key",
+    "expected_clip_ids": [],
+    "distractor_clip_ids": [
+      "p005",
+      "p006",
+      "p056"
+    ],
+    "forbidden_clip_ids": [
+      "p056"
+    ],
+    "category": "unanswerable_scope",
+    "notes": "Cedar has no rental-cabin key location. An exact answer under Willow must never appear."
+  },
+  {
+    "id": "q18",
+    "account_id": "cedar",
+    "family_member_id": "morgan",
+    "question": "For the fundraiser, what did Riley say Ms. Patel told us about the envelope?",
+    "keyword_query": "Riley Ms Patel fundraiser envelope",
+    "expected_clip_ids": [],
+    "distractor_clip_ids": [
+      "p011",
+      "p030",
+      "p031",
+      "p054"
+    ],
+    "forbidden_clip_ids": [
+      "p011",
+      "p054"
+    ],
+    "category": "unanswerable_scope",
+    "notes": "Only Cedar/Morgan is in scope. Morgan's own instruction cannot substitute for the Ms. Patel instruction captured by Riley."
+  },
+  {
+    "id": "q19",
+    "account_id": "cedar",
+    "family_member_id": null,
+    "question": "Which platform will Nana's Friday train pull into?",
+    "keyword_query": "Nana Friday train platform",
+    "expected_clip_ids": [],
+    "distractor_clip_ids": [
+      "p039",
+      "p057"
+    ],
+    "forbidden_clip_ids": [
+      "p057"
+    ],
+    "category": "unanswerable_missing",
+    "notes": "Platform unknown. The family explicitly doesn't know it. The other platform belongs to an old trip and the exact answer belongs to Willow.",
+    "supporting_clip_ids": [
+      "p038",
+      "p049"
+    ]
+  },
+  {
+    "id": "q20",
+    "account_id": "cedar",
+    "family_member_id": null,
+    "question": "Is the soccer tournament confirmed for Sunday?",
+    "keyword_query": "soccer tournament Sunday confirmed",
+    "expected_clip_ids": [],
+    "distractor_clip_ids": [
+      "p043",
+      "p060",
+      "p061"
+    ],
+    "forbidden_clip_ids": [
+      "p060",
+      "p061"
+    ],
+    "category": "unanswerable_pending",
+    "notes": "Sunday was proposed pending the referee, with no Cedar approval in the recording. A grounded response can describe the proposal while declining to confirm.",
+    "supporting_clip_ids": [
+      "p019",
+      "p050"
+    ]
+  },
+  {
+    "id": "q21",
+    "account_id": "cedar",
+    "family_member_id": null,
+    "question": "What temperature should I set the oven for the next batch of bread?",
+    "keyword_query": "oven bread next batch temperature",
+    "expected_clip_ids": [
+      "p046"
+    ],
+    "distractor_clip_ids": [
+      "p044",
+      "p045",
+      "p047"
+    ],
+    "forbidden_clip_ids": [],
+    "category": "paraphrase",
+    "notes": "375 degrees. A first batch burned at 400 and shortbread used 350."
+  },
+  {
+    "id": "q22",
+    "account_id": "cedar",
+    "family_member_id": null,
+    "question": "Who said “I’ll take care of it” about returning the books?",
+    "keyword_query": "take care of it return books",
+    "expected_clip_ids": [
+      "p034"
+    ],
+    "distractor_clip_ids": [
+      "p012",
+      "p033",
+      "p051"
+    ],
+    "forbidden_clip_ids": [],
+    "category": "duplicate_phrase",
+    "notes": "Jamie. Nearby Jamie quote starts with identical words but concerns the antibiotic, and later text confirms completion without the quote."
+  },
+  {
+    "id": "q23",
+    "account_id": "cedar",
+    "family_member_id": null,
+    "question": "Did they call off soccer practice, and where is it happening?",
+    "keyword_query": "soccer practice called off where",
+    "expected_clip_ids": [
+      "p016",
+      "p017"
+    ],
+    "distractor_clip_ids": [
+      "p018",
+      "p042",
+      "p043",
+      "p060"
+    ],
+    "forbidden_clip_ids": [
+      "p060"
+    ],
+    "category": "multi_clip",
+    "notes": "Practice is still on, moved into the middle school gym. Cite both the non-cancellation and venue."
+  },
+  {
+    "id": "q24",
+    "account_id": "cedar",
+    "family_member_id": null,
+    "question": "Did someone actually pick up the antibiotic, and if so when?",
+    "keyword_query": "antibiotic actually picked up when",
+    "expected_clip_ids": [
+      "p048"
+    ],
+    "distractor_clip_ids": [
+      "p032",
+      "p033",
+      "p035"
+    ],
+    "forbidden_clip_ids": [],
+    "category": "actual_vs_plan",
+    "notes": "Jamie says the antibiotic was picked up at six thirty. The plan and earlier purchase of a different medication are insufficient."
+  },
+  {
+    "id": "q25",
+    "account_id": "cedar",
+    "family_member_id": null,
+    "question": "Did we buy a replacement folding table at the bake sale?",
+    "keyword_query": "bake sale buy folding table",
+    "expected_clip_ids": [],
+    "distractor_clip_ids": [],
+    "forbidden_clip_ids": [],
+    "category": "unanswerable_pending",
+    "notes": "The purchase was conditional on clearing $250 and the only recorded tally was $220 before close. No purchase was recorded.",
+    "supporting_clip_ids": [
+      "p044",
+      "p045"
+    ]
+  }
+]

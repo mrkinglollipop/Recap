@@ -1,0 +1,125 @@
+# Keep the default rules. Only these exact existing non-secrets are exempt,
+# and only from the generic-api-key rule in their original files.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Vendored Mermaid browser bundle constant."
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ["^App/Resources/mermaid/mermaid\\.min\\.js$"]
+regexes = [
+  "^v=m\\.atlasCount$",
+]
+
+[[allowlists]]
+description = "UserDefaults setting names."
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ["^Core/Transcribe/MixedVoiceTurns\\.swift$"]
+regexes = [
+  "^mx1\\.clearTurnsInMixedVoicesRepaired$",
+]
+
+[[allowlists]]
+description = "UserDefaults setting names."
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ["^Core/Transcribe/VoiceBacklog\\.swift$"]
+regexes = [
+  "^voice3\\.keptAsPerson$",
+]
+
+[[allowlists]]
+description = "UserDefaults setting names."
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ["^Core/Transcribe/VoiceGroups\\.swift$"]
+regexes = [
+  "^vm1\\.knownVoiceMixedRepaired$",
+]
+
+[[allowlists]]
+description = "Synthetic keys, test vectors and fixture IDs."
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ["^Tests/Archive/ArchiveCryptoTests\\.swift$"]
+regexes = [
+  "^2A7AA14C4A1F168EBE326B0F483443DB$",
+  "^2a7aa14c4a1f168ebe326b0f483443$",
+  "^2a7aa14c4a1f168ebe326b0f483443db$",
+]
+
+[[allowlists]]
+description = "Synthetic keys, test vectors and fixture IDs."
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ["^Tests/Archive/ArchiveSchemaTests\\.swift$"]
+regexes = [
+  "^dz1\\-speaker\\-diarization$",
+]
+
+[[allowlists]]
+description = "Synthetic keys, test vectors and fixture IDs."
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ["^Tests/Import/ImportTests\\.swift$"]
+regexes = [
+  "^dz1\\-speaker\\-diarization$",
+]
+
+[[allowlists]]
+description = "Synthetic keys, test vectors and fixture IDs."
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ["^Tests/Recaps/TDY1Tests\\.swift$"]
+regexes = [
+  "^conversation\\-10$",
+]
+
+[[allowlists]]
+description = "Synthetic keys, test vectors and fixture IDs."
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ["^Tests/Storage/S2SchemaTests\\.swift$"]
+regexes = [
+  "^dz1\\-speaker\\-diarization$",
+]
+
+[[allowlists]]
+description = "Synthetic keys, test vectors and fixture IDs."
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ["^Tests/StorageTests\\.swift$"]
+regexes = [
+  "^dz1\\-speaker\\-diarization$",
+]
+
+[[allowlists]]
+description = "Pinned model SHA-256 value."
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ["^server/recap_server/processing/voices\\.py$"]
+regexes = [
+  "^centroid_f32$",
+]
+
+[[allowlists]]
+description = "Pinned model SHA-256 values."
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ["^worker/fetch_bakeoff_models\\.py$"]
+regexes = [
+  "^297b13372ac43916285644fb9687add3cc62ee2a1adb60da3dc25cc94c1871fd$",
+  "^b3c8202bbf06d8ee4232c5984baa563784ac4737e2e7fdc42fa180200d3cfcdb$",
+]
+
+[[allowlists]]
+description = "Pinned model SHA-256 values."
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ["^worker/recap_worker/models\\.py$"]
+regexes = [
+  "^d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d$",
+  "^ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d$",
+]

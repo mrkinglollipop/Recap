@@ -1,0 +1,30 @@
+WEBVTT - invented test file shaped like the W3C WebVTT examples (cue settings, voices, classes, timestamps)
+
+NOTE This is a comment block.
+It can run over two lines.
+
+STYLE
+::cue { color: lime }
+
+REGION
+id:fred
+width:40%
+
+1
+00:00:00.000 --> 00:00:04.000 align:start
+<v Rosa>The kettle is already on!
+
+2
+00:00:04.000 --> 00:00:06.000
+<v Theo>Not yet!
+
+00:00:06.000 --> 00:00:08.500
+<v Rosa>Ha!</v> <i>laughter</i>
+
+00:01:00.000 --> 00:01:03.000
+<v.loud Theo><c.loud>Take your time.</c>
+<00:01:02.000>Really.</v>
+
+01:00:00.500 --> 01:00:02.000
+- Hello world.
+- Yeah, hello. &amp; welcome.

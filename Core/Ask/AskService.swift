@@ -1,0 +1,184 @@
+import Foundation
+import FoundationModels
+import GRDB
+
+protocol AskDeviceEngine {
+    func respond(request: AskWireRequest, tools: [ProviderToolDefinition], call: @escaping @Sendable (ProviderToolCall) async throws -> String) async throws -> String
+}
+struct AppleAskDeviceEngine: AskDeviceEngine {
+    func respond(request: AskWireRequest, tools: [ProviderToolDefinition], call: @escaping @Sendable (ProviderToolCall) async throws -> String) async throws -> String {
+        let model = SystemLanguageModel.default
+        guard model.availability == .available else { throw ProviderError.modelUnavailable }
+        let bridge = try tools.map { definition -> AppleAskTool in
+            let properties = definition.parameters["properties"]!
+            let names = definition.parameters["required"]!.array!.compactMap(\.string)
+            let schema = DynamicGenerationSchema(name: definition.name, properties: names.map { name in
+                let value = properties[name]?["type"]?.string == "array" ? DynamicGenerationSchema(arrayOf: .init(type: String.self)) : .init(type: String.self)
+                return .init(name: name, schema: value)
+            })
+            return AppleAskTool(name: definition.name, description: definition.description, parameters: try GenerationSchema(root: schema, dependencies: []), handler: call)
+        }
+        let session = LanguageModelSession(model: model, tools: bridge, instructions: request.instructions)
+        return try await session.respond(to: request.input).content
+    }
+}
+private struct AppleAskTool: Tool {
+    typealias Arguments = GeneratedContent
+    let name: String
+    let description: String
+    let parameters: GenerationSchema
+    let handler: @Sendable (ProviderToolCall) async throws -> String
+    func call(arguments: GeneratedContent) async throws -> String {
+        try await handler(.init(callID: UUID().uuidString, name: name, arguments: arguments.jsonString))
+    }
+}
+private actor AskDeviceTools {
+    let tools: AskTools
+    let exchangeID: Int64
+    let uid: String
+    var state = AskTools.State()
+    var steps: [AskActivity.Step] = []
+    private var toolIsRunning = false
+    private var toolWaiters: [CheckedContinuation<Void, Never>] = []
+    init(tools: AskTools, exchangeID: Int64, uid: String) { self.tools = tools; self.exchangeID = exchangeID; self.uid = uid }
+    func run(_ call: ProviderToolCall) async throws -> String {
+        await acquireTool()
+        defer { releaseTool() }
+        try Task.checkCancellation()
+        var nextState = state
+        let output = try await tools.runAsync(call: call, exchangeID: exchangeID, exchangeUID: uid, state: &nextState)
+        state = nextState
+        if let step = AskActivity.step(call: call, output: output) { steps.append(step) }
+        return output
+    }
+    func refs() -> [String: AskStore.Anchor] { state.refs }
+    func activity() -> [AskActivity.Step] { steps }
+    private func acquireTool() async {
+        if !toolIsRunning {
+            toolIsRunning = true
+            return
+        }
+        await withCheckedContinuation { toolWaiters.append($0) }
+    }
+    private func releaseTool() {
+        if toolWaiters.isEmpty {
+            toolIsRunning = false
+        } else {
+            toolWaiters.removeFirst().resume()
+        }
+    }
+}
+
+struct AskService {
+    struct ExchangeID { let threadID: Int64; let id: Int64; let uid: String }
+    let database: RecapDatabase
+    let asks: AskStore
+    let http: any AskHTTP
+    let keys: any ProviderKeyStoring
+    var defaults: AccountSettings = .standard
+    /// Claude in the app. Tests of the OpenRouter Responses wire (still used by the backup) inject `.openrouter`.
+    var provider: ProcessingProvider = .anthropic
+    var device: any AskDeviceEngine = AppleAskDeviceEngine()
+    var phoneActions: (any PhoneActionStore)? = nil
+    var isOnDeviceOnly: @Sendable () -> Bool = { false }
+    var isOffline: @Sendable () -> Bool = { false }
+    var semanticSearch: AskSemanticSearch? = nil
+    private func read<T>(_ body: (Database) throws -> T) throws -> T { try database.queue.read(body) }
+    private func write<T>(_ body: (Database) throws -> T) throws -> T { try database.queue.write(body) }
+    func start(question: String, scope: AskStore.Scope, label: String, threadID: Int64? = nil, attachments: [AskAttachment] = []) throws -> ExchangeID {
+        try database.queue.write { db in
+            let ids = try asks.beginExchange(db, threadID: threadID, question: question, scope: scope, scopeLabel: label, engine: isOnDeviceOnly() ? "device" : "cloud", attachments: attachments)
+            return .init(threadID: ids.threadID, id: ids.exchangeID, uid: ids.exchangeUID)
+        }
+    }
+    func run(_ exchange: ExchangeID, question: String, scope: AskStore.Scope, model: String = "x-ai/grok-4.7", snapshot: ProviderModel? = nil,
+             screenHint: String? = nil,
+             progress: @escaping @Sendable (AskToolLoop.Progress) async -> Void = { _ in }) async -> AskToolLoop.State {
+        do {
+            let label = try read { try String.fetchOne($0, sql: "SELECT scope_label FROM ask_exchange WHERE id=? AND uid=?", arguments: [exchange.id, exchange.uid]) ?? "" }
+            var request = try AskPrompt(database: database).request(question: question, scope: scope, threadID: exchange.threadID, excluding: exchange.id, model: model, screenHint: screenHint ?? label)
+            request.snapshot = snapshot
+            // R175 + GPT1 + GEM2: questions use Claude, OpenAI or Gemini, with their own model ("Same as Recaps" by
+            // default) and effort.
+            if provider == .anthropic {
+                request.model = AIPreferences.askModel(defaults, keys: keys)
+                request.provider = AIModels.vendor(of: request.model, defaults: defaults) ?? .anthropic
+                request.effort = AIModels.effort(ClaudePreferences.effort(defaults, ask: true), for: request.model)
+                if request.provider != .anthropic { request.snapshot = nil }
+            }
+            let recapActions = AskRecapActions(database: database, defaults: defaults, keys: keys, onDeviceOnly: { isOnDeviceOnly() })
+            var tools = AskTools(database: database, asks: asks, recapActions: recapActions, phoneActions: phoneActions, defaults: defaults)
+            let result: AskToolLoop.Outcome
+            let onDevice = isOnDeviceOnly()
+            if !onDevice, let semanticSearch {
+                tools.semanticSearch = .init(client: semanticSearch, question: question, scope: scope,
+                    permitsNetwork: { [isOnDeviceOnly, isOffline] in !isOnDeviceOnly() && !isOffline() })
+            }
+            if onDevice {
+                let context = AskDeviceTools(tools: tools, exchangeID: exchange.id, uid: exchange.uid)
+                do {
+                    var deviceRequest = request
+                    deviceRequest.input = request.inlinedInput; deviceRequest.attachments = []
+                    let text = try await device.respond(request: deviceRequest, tools: AskTools.definitions) { call in
+                        let output = try await context.run(call)
+                        await progress(.init(phrase: AskToolLoop.phrase(call.name), costMicroUSD: 0, hasUnknownCost: false, steps: await context.activity()))
+                        return output
+                    }
+                    result = .init(state: Task.isCancelled ? .cancelled : .answered, text: Self.deviceDisclosure + (text.isEmpty ? "" : "\n\n" + text), refs: await context.refs(), finalAttempt: nil)
+                } catch {
+                    result = .init(state: Task.isCancelled || error is CancellationError ? .cancelled : .failed(.transport), text: "", refs: await context.refs(), finalAttempt: nil)
+                }
+            } else {
+                result = await AskToolLoop(database: database, asks: asks, tools: tools, http: http, keys: keys, defaults: defaults, isOnDeviceOnly: isOnDeviceOnly, progress: progress)
+                    .run(exchangeID: exchange.id, exchangeUID: exchange.uid, request: request)
+            }
+            try apply(result, exchange: exchange, engine: onDevice ? "device" : "cloud")
+            return result.state
+        } catch {
+            _ = try? write { try asks.failExchange($0, exchangeID: exchange.id, exchangeUID: exchange.uid) }
+            return .failed(.transport)
+        }
+    }
+    static let deviceDisclosure = "Answered on this iPhone with its smaller on-device model. Complex diagrams, documents and sheets may be less detailed."
+
+    /// The final write: identity re-read, citations, file links, paid receipt and state share one commit.
+    func apply(_ result: AskToolLoop.Outcome, exchange: ExchangeID, engine: String) throws {
+        try database.queue.write { db in
+            guard try Bool.fetchOne(db, sql: "SELECT 1 FROM ask_exchange WHERE id=? AND uid=? AND state='asking'", arguments: [exchange.id, exchange.uid]) == true else {
+                if let receipt = result.finalAttempt { try asks.closeAttempt(db, attemptID: receipt.id, outcome: .ok, usage: receipt.usage, cost: receipt.cost, responseID: receipt.responseID) }
+                return
+            }
+            let rewritten = AskCitations.rewrite(result.text, refs: result.refs)
+            try db.execute(sql: "DELETE FROM ask_exchange_source WHERE exchange_id=?", arguments: [exchange.id])
+            try asks.finishExchange(db, exchangeID: exchange.id, exchangeUID: exchange.uid, answer: rewritten.text, sources: rewritten.sources, engine: engine)
+            let state: String, outcome: AskStore.AttemptOutcome
+            switch result.state {
+            case .answered: state = "answered"; outcome = .ok
+            case .incomplete: state = "incomplete"; outcome = .incomplete
+            case .cancelled: state = "cancelled"; outcome = .cancelled
+            case .failed, .exchangeGone: state = "failed"; outcome = .error
+            }
+            try db.execute(sql: "UPDATE ask_exchange SET state=? WHERE id=? AND uid=?", arguments: [state, exchange.id, exchange.uid])
+            // save_file and generated files already point at this exchange, including those kept on Cancel.
+            if let receipt = result.finalAttempt {
+                try asks.closeAttempt(db, attemptID: receipt.id, outcome: outcome, usage: receipt.usage, cost: receipt.cost, responseID: receipt.responseID)
+            }
+        }
+    }
+    static func keep(_ db: Database, asks: AskStore, exchangeID: Int64, uid: String, text: String, refs: [String: AskStore.Anchor]) throws {
+        let rewritten = AskCitations.rewrite(text, refs: refs)
+        try db.execute(sql: "UPDATE ask_exchange SET answer=? WHERE id=? AND uid=? AND state='asking'", arguments: [rewritten.text, exchangeID, uid])
+        try db.execute(sql: "DELETE FROM ask_exchange_source WHERE exchange_id=?", arguments: [exchangeID])
+        for (index, anchor) in rewritten.sources.enumerated() {
+            try db.execute(sql: "INSERT INTO ask_exchange_source(exchange_id,ref,segment_id,start_time,end_time,quote) VALUES(?,?,?,?,?,?)",
+                           arguments: [exchangeID, "a\(index + 1)", anchor.segmentID, anchor.startTime, anchor.endTime, anchor.quote])
+        }
+    }
+    func recoverAtLaunch() throws { try Self.recoverAtLaunch(database: database) }
+    static func recoverAtLaunch(database: RecapDatabase) throws {
+        try database.queue.write { db in
+            try db.execute(sql: "UPDATE ask_attempt SET outcome='unknown',ended_at=? WHERE ended_at IS NULL", arguments: [Int64(Date().timeIntervalSince1970 * 1000)])
+            try db.execute(sql: "UPDATE ask_exchange SET state='failed' WHERE state='asking'")
+        }
+    }
+}

@@ -1,0 +1,126 @@
+# SwiftLint rules shared by local and continuous integration checks.
+#
+# Rules are tuned for real problems, not style churn. Sizes are generous so the
+# existing code doesn't drown the report; tighten them once the baseline is clean.
+
+included:
+  - App
+  - Core
+  - Tests
+  - UITests
+  - Widgets
+  - Shared
+
+excluded:
+  - build
+  - DerivedData
+  - "**/.build"
+  - tools
+  - server
+  - fastlane
+
+disabled_rules:
+  # Pure formatting: thousands of hits in the existing code, no bugs found.
+  # A formatter (swift-format) is the right tool for these, not review.
+  - comma
+  - colon
+  - statement_position
+  - switch_case_alignment
+  - vertical_parameter_alignment
+  - vertical_whitespace
+  - opening_brace
+  - return_arrow_whitespace
+  - trailing_newline
+  - trailing_whitespace
+  - trailing_comma
+  - control_statement
+  - implicit_optional_initialization
+  - unneeded_synthesized_initializer
+  - comment_spacing
+  # Other noise for this codebase
+  - todo                  # TODOs are tracked in briefs, not lint
+  - nesting               # SwiftUI view builders nest by design
+  - multiple_closures_with_trailing_closure  # common SwiftUI pattern
+  - inclusive_language    # "master key" is the crypto term
+  - optional_data_string_conversion  # style preference
+
+opt_in_rules:
+  # Likely bugs or crashes
+  - unhandled_throwing_task
+  - unowned_variable_capture
+  - discarded_notification_center_observer
+  - overridden_super_call
+  - fatal_error_message
+  - weak_delegate
+  - yoda_condition
+  # Cheaper, clearer code
+  - empty_count
+  - empty_string
+  - first_where
+  - last_where
+  - contains_over_first_not_nil
+  - contains_over_filter_count
+  - contains_over_filter_is_empty
+  - sorted_first_last
+  - redundant_nil_coalescing
+  - toggle_bool
+  - legacy_multiple
+
+line_length:
+  warning: 250
+  error: 1000
+  ignores_urls: true
+  ignores_comments: true
+  ignores_interpolated_strings: true
+
+file_length:
+  warning: 1500
+  error: 4000
+  ignore_comment_only_lines: true
+
+type_body_length:
+  warning: 800
+  error: 2500
+
+function_body_length:
+  warning: 150
+  error: 500
+
+cyclomatic_complexity:
+  warning: 25
+  error: 60
+  ignores_case_statements: true
+
+large_tuple:
+  warning: 4
+  error: 6
+
+identifier_name:
+  min_length: 1
+  max_length: 80
+  allowed_symbols: ["_"]
+  validates_start_with_lowercase: off
+
+type_name:
+  min_length: 2
+  max_length: 80
+  allowed_symbols: ["_"]
+
+function_parameter_count:
+  warning: 8
+  error: 12
+
+force_cast: warning
+force_try: warning
+empty_count: warning
+
+custom_rules:
+  # Apple rejects the upload (ITMS-90626 "Invalid Siri Support") when App Intent
+  # metadata names an Apple trademark. Builds 20261185-87 failed on this.
+  # Say "Recap", "this device" or "by voice" instead.
+  intent_metadata_trademark:
+    name: "Apple trademark in App Intent metadata"
+    included: "App/Siri/.*\\.swift"
+    regex: '(IntentDescription\(|LocalizedStringResource = |shortTitle: |description: |title: |\.\w+: )"[^"\n]*\b(Siri|iPhone|iPad|iPod|iCloud|iOS|iPadOS|macOS|Mac|Apple|AirPods|CarPlay|FaceTime|iMessage|HomePod)e?s?\b'
+    message: "App Intent titles, descriptions and display names can't name Apple products (Apple rejects the build). Use Recap, this device or by voice."
+    severity: error
