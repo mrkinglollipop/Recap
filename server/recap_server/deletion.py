@@ -56,7 +56,11 @@ def _delete_processing(conn, account_id, now):
     processing_keys.forget_account_key(conn, account_id)
 
 
-def _delete(conn, account_id, now):
+def _delete(conn, account_id, now, *, record=True):
+    # If this ordinary account used hosted storage, erase that isolated scope as well. The scope has no Apple identity.
+    row = conn.execute('SELECT storage_account_id FROM hosted_enrollment WHERE account_id=?', (account_id,)).fetchone()
+    if row is not None and row[0] is not None:
+        _delete(conn, row[0], now, record=record)
     _delete_processing(conn, account_id, now)
     for (file,) in conn.execute('SELECT file FROM object WHERE account_id = ?', (account_id,)).fetchall():
         storage.queue_purge(conn, account_id, file, now)
@@ -73,8 +77,10 @@ def _delete(conn, account_id, now):
         conn.execute('DELETE FROM oauth_client WHERE id = ? '
                      'AND NOT EXISTS (SELECT 1 FROM oauth_connection WHERE client_id = oauth_client.id) '
                      'AND NOT EXISTS (SELECT 1 FROM oauth_request WHERE client_id = oauth_client.id)', (client_id,))
-    conn.execute('INSERT INTO deletion_log(account_id, deleted_at) VALUES (?, ?) '
-                 'ON CONFLICT(account_id) DO UPDATE SET deleted_at = max(deleted_at, excluded.deleted_at)', (account_id, now))
+    if record:
+        conn.execute('INSERT INTO deletion_log(account_id, deleted_at) VALUES (?, ?) '
+                     'ON CONFLICT(account_id) DO UPDATE SET deleted_at = max(deleted_at, excluded.deleted_at)',
+                     (account_id, now))
 
 
 class _At:
@@ -85,6 +91,18 @@ class _At:
 
     def now_ms(self):
         return self._now
+
+
+def _purge_account_dirs(conn, config, store, account_id):
+    # Refuse to remove any live account's directory, even for an imported stale deletion record.
+    if conn.execute('SELECT 1 FROM account WHERE id = ?', (account_id,)).fetchone():
+        return
+    # Include processing files that were in flight when the account's deletion committed.
+    for root in (store.root, store.quarantine, config.processing_dir):
+        directory = root / account_id
+        if directory.exists():
+            shutil.rmtree(directory)
+            store.fsync_dir(root)
 
 
 def cleanup(config, store, *, object_store=True, now_ms=None, capacity=None):
@@ -131,15 +149,9 @@ def cleanup(config, store, *, object_store=True, now_ms=None, capacity=None):
     with db.transaction(config.database_path) as conn:
         ids = [i for (i,) in conn.execute('SELECT account_id FROM deletion_log')]
         for aid in ids:
-            # Refuse to remove any live account's directory, even for an imported stale deletion record.
-            if conn.execute('SELECT 1 FROM account WHERE id = ?', (aid,)).fetchone():
-                continue
-            # processing/<aid>/ too: also catches a file an upload wrote while the deletion committed (contract 6.3).
-            for root in (store.root, store.quarantine, config.processing_dir):
-                directory = root / aid
-                if directory.exists():
-                    shutil.rmtree(directory)
-                    store.fsync_dir(root)
+            _purge_account_dirs(conn, config, store, aid)
+        from . import hosted_delete
+        hosted_delete.finish_purged(conn, config, store, now)
 
 
 def run_due(config, store, *, now_ms, object_store=True, capacity=None):

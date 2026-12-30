@@ -10,8 +10,8 @@ only accounts starts sessions; accounts and me.py assign writers.
 import uuid
 from dataclasses import dataclass, field
 
-from . import events, hosted_invites, nonces, sessions, writers
-from .errors import already_linked, apple_in_use, apple_refused, apple_signups_closed
+from . import events, hosted_delete, hosted_invites, nonces, sessions, writers
+from .errors import Failure, already_linked, apple_in_use, apple_refused, apple_signups_closed
 
 
 @dataclass(frozen=True)
@@ -21,6 +21,13 @@ class SignedIn:
     session_id: str = field(repr=False)
     token: str = field(repr=False)
     created: bool
+
+
+def new_account_row(conn, *, now_ms):
+    """Allocate a storage namespace; only verified sign-in attaches an identity and session."""
+    account_id = str(uuid.uuid4())
+    conn.execute('INSERT INTO account(id, created_at) VALUES (?, ?)', (account_id, now_ms))
+    return account_id
 
 
 def sign_in_with_apple(conn, identity, raw_nonce, device_label, *, now_ms, config, invite_code=None):
@@ -44,6 +51,8 @@ def sign_in_with_apple(conn, identity, raw_nonce, device_label, *, now_ms, confi
     enroll = has_invite and (row is None or hosted_invites.enrolled_at(conn, row[0]) is None)
     # Context.run commits deliberate refusals. Validate and take the invite before any account or session writes.
     if enroll:
+        if row is not None and hosted_delete.in_progress(conn, row[0]):
+            raise Failure(409, 'deletion-in-progress')
         hosted_invites.consume(conn, invite_code, now_ms=now_ms)
     if row is not None:
         account_id, revoked_at = row
@@ -54,8 +63,7 @@ def sign_in_with_apple(conn, identity, raw_nonce, device_label, *, now_ms, confi
         started = sessions.start(conn, account_id, 'apple', device_label, now_ms=now_ms)
         _sign_in_event(conn, account_id, started.session_id, device_label, now_ms)
         return SignedIn(account_id, started.session_id, started.token, False)
-    account_id = str(uuid.uuid4())
-    conn.execute('INSERT INTO account(id, created_at) VALUES (?, ?)', (account_id, now_ms))
+    account_id = new_account_row(conn, now_ms=now_ms)
     if enroll:
         hosted_invites.enroll(conn, account_id, now_ms=now_ms)
     conn.execute('INSERT INTO apple_identity(sub, account_id, linked_at) VALUES (?, ?, ?)',

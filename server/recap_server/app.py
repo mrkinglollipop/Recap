@@ -405,8 +405,9 @@ def create_app(config: Config, *, clock=None, free_bytes=None, free_inodes=None,
 
     objects.register(app, ctx)
     auth.register(app, ctx)
-    from . import hosted_usage
+    from . import hosted_delete, hosted_usage
     hosted_usage.register(app, ctx)
+    hosted_delete.register(app, ctx)
     me.register(app, ctx)
     mirror.register(app, ctx)
     semantic_routes.register(app, ctx)

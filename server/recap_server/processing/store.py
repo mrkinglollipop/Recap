@@ -666,8 +666,8 @@ def purge_one(conn, store, remote, purge_id, now_ms):
             if _named_remote(conn, account_id, relative):
                 LOG.warning('processing purge %s: a row still names the object; kept', purge_id)
             else:
-                if remote is None:
-                    return False  # Tiering is off here; the object waits for a configured client. Never dropped.
+                if remote is None or remote is False:
+                    return False  # No remote client in this pass; keep the purge queued.
                 remote.delete(path)
     except Exception as error:  # noqa: BLE001 - the row stays queued and is retried; only the class is logged.
         LOG.warning('processing purge %s failed: %s', purge_id, type(error).__name__)
