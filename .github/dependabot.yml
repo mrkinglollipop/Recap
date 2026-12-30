@@ -24,4 +24,11 @@ updates:
     groups:
       server:
         patterns: ["*"]
+    ignore:
+      # sherpa-onnx and sherpa-onnx-core are a matched pair pinned to the same
+      # version in server/pyproject.toml; bump them together, not one at a time.
+      - dependency-name: "sherpa-onnx"
+      - dependency-name: "sherpa-onnx-core"
+      # Pinned to keep voice fingerprints identical to the phone; update only with the parity tests.
+      - dependency-name: "onnxruntime"
     open-pull-requests-limit: 3
