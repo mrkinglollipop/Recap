@@ -1,7 +1,9 @@
 import Foundation
 
-/// Cancel stops conversion; completed frames can still be committed (R150).
+/// Local Cancel keeps completed frames (R150); feed delivery requires the whole source.
 final class ImportControl: @unchecked Sendable {
+    let keepsCancelledProgress: Bool
+    init(keepsCancelledProgress: Bool = true) { self.keepsCancelledProgress = keepsCancelledProgress }
     private let lock = NSLock()
     private var cancelled = false
     private var placed = false
@@ -58,7 +60,7 @@ final class OutsideAudioConverter {
             guard count > 0 || !tail.isEmpty else { throw OutsideImportError.empty }
             if !tail.isEmpty { tail += Array(repeating: 0, count: 320 - tail.count); try write(tail) }
             try write(Array(repeating: 0, count: 320)) // encoder lookahead flush, walls deliberately unshifted
-        } catch OutsideImportError.cancelled where count > 0 {
+        } catch OutsideImportError.cancelled where count > 0 && control.keepsCancelledProgress {
             // The writer closes below. Keep every complete frame, without continuing the source decode.
         }
         control.keepProgress()
