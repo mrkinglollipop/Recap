@@ -9,8 +9,8 @@ dependencies = [
     "cryptography>=43",
     "httpx[http2]>=0.27",
     "mcp>=2.3.0",
-    "numpy==2.5.4",  # API vector scoring; model inference has its own isolated environment.
-    "webauthn==3.0.1",
+    "numpy==2.5.5",  # API vector scoring; model inference has its own isolated environment.
+    "webauthn==3.1.0",
 ]
 
 [project.optional-dependencies]
@@ -23,7 +23,7 @@ worker = [
 ]
 # Host-only benchmark/sample tooling. PyAV and its FFmpeg libraries do not belong in the worker image.
 benchmark = [
-    "av==19.0.2",
+    "av==19.1.0",
 ]
 
 [dependency-groups]
