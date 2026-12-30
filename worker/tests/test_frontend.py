@@ -176,6 +176,35 @@ def test_window_starts_move_to_a_pause_within_4_s():
     assert fe.windows(len(x), SR, tone(amplitude=0.1, seconds=30))[1][0] == fe.STRIDE_SAMPLES
 
 
+def test_windows_cover_speech_after_the_last_shifted_window():
+    x = tone(amplitude=0.1, seconds=25.60)
+    x[int(9.52 * SR):int(9.84 * SR)] = 0
+    spans = fe.windows(len(x), SR, x)
+    # The second start moves to 9.60 s, ending at 24.56 s. The next grid point
+    # (25.92 s) is past EOF, but there is still speech through 25.60 s.
+    assert spans[:2] == [(0, 239_360), (153_600, 392_960)]
+    assert spans[-1][1] == len(x)
+    assert all(b - a <= fe.WINDOW_SAMPLES for a, b in spans)
+    assert all(b0 >= a1 for (_, b0), (a1, _) in zip(spans, spans[1:]))
+
+
+def test_shifted_windows_do_not_add_a_silence_only_tail():
+    x = tone(amplitude=0.1, seconds=25.60)
+    x[int(9.52 * SR):int(9.84 * SR)] = 0
+    x[int(24.56 * SR):] = 0
+    assert fe.windows(len(x), SR, x) == [(0, 239_360), (153_600, 392_960)]
+
+
+@pytest.mark.parametrize('seconds, expected', [
+    (20, [(0, 239_360), (80_640, 320_000)]),
+    (25.60, [(0, 239_360), (170_240, 409_600)]),
+    (30, [(0, 239_360), (207_360, 446_720), (240_640, 480_000)]),
+])
+def test_already_covered_passages_keep_their_windows(seconds, expected):
+    x = tone(amplitude=0.1, seconds=seconds)
+    assert fe.windows(len(x), SR, x) == expected
+
+
 @pytest.mark.parametrize('seconds', [15.5, 30, 61.3, 600])
 def test_windows_cover_every_sample_and_stay_under_the_encoder_limit(seconds):
     n = int(seconds * SR)

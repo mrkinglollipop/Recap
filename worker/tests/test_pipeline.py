@@ -22,6 +22,26 @@ SCRIPT = [('A', 2, 20), ('B', 21, 50), ('A', 51, 75), ('B', 76, 130), ('A', 170,
 DURATION = 180
 
 
+def test_transcribe_batch_keeps_the_shifted_tail_and_overlap_words_once():
+    x = np.full(409_600, 0.1, dtype=np.float32)  # 25.60 s
+    x[152_320:157_440] = 0  # 9.52–9.84 s: second window starts at 9.60 s
+    markers = [(13.0, 0.2, ' first'), (23.0, 0.3, ' shared'), (25.0, 0.4, ' tail')]
+    for start, amplitude, _ in markers:
+        x[round(start * SR)] = amplitude
+
+    class Speech:
+        def transcribe(self, samples):
+            tokens = []
+            for _, amplitude, text in markers:
+                positions = np.flatnonzero(samples == np.float32(amplitude))
+                tokens.extend(Token(text, int(pos) / SR, 0.2) for pos in positions)
+            return tokens
+
+    words = pipeline.transcribe_batch(x, Speech(), offset=7.0)
+    assert [w.text for w in words] == [' first', ' shared', ' tail']
+    assert [w.start for w in words] == pytest.approx([20.0, 30.0, 32.0])
+
+
 def dominant(x):
     spectrum = np.abs(np.fft.rfft(x))
     return np.fft.rfftfreq(len(x), 1 / SR)[int(np.argmax(spectrum))]
