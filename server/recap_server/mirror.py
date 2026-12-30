@@ -901,8 +901,19 @@ class Mirror:
             raise ValueError('SQL query refused, invalid, or exceeded its limits') from None
         finally:
             planner.close()
-        need = {table: {column for column in columns if column in cls._columns(table)[1]}
-                for table, columns in reads.items()}
+        return cls._need_for(reads)
+
+    @classmethod
+    def _need_for(cls, reads):
+        """A snapshot plan ({table: value columns}), adding the rows profile withdrawal needs.
+
+        `None` asks for every snapshot value column of that table; an empty set loads only its keys. Every table
+        named is created and filled; unread tables stay empty.
+        """
+        need = {}
+        for table, columns in reads.items():
+            fields = cls._columns(table)[1]
+            need[table] = set(fields) if columns is None else {column for column in columns if column in fields}
         if 'profiles' in need or 'profile_facts' in need:
             # mirror_profiles.withdraw prunes profile rows by which conversations and people are mirrored now.
             need.setdefault('profiles', set())
@@ -911,12 +922,41 @@ class Mirror:
             need.setdefault('people', set())
         return need
 
+    @staticmethod
+    def _filter(table, filters):
+        """The extra equality condition a caller puts on one snapshot table, or nothing."""
+        if not filters or table not in filters:
+            return '', ()
+        column, value = filters[table]
+        return f' AND {column} = ?', (value,)
+
+    def _snapshot_usage(self, conn, need, filters=None):
+        """Rows and logical bytes this snapshot will decrypt, not the whole account.
+
+        Counts only tables in `need` and the keys plus wanted value columns selected from each. The full-text copy
+        (`mirror_fts`) is searched directly, never loaded into the snapshot.
+        """
+        rows = size = 0
+        for table, columns in need.items():
+            keys, fields = self._columns(table)
+            selected = keys + tuple(field for field in fields if field in columns)
+            used = ' + '.join(f'coalesce(length({column}), 0)' for column in selected) or '0'
+            clause, args = self._filter(table, filters)
+            count, total = conn.execute(
+                f'SELECT count(*), coalesce(sum({used}), 0) FROM mirror_{table} WHERE account_id = ?{clause}',
+                (self.account_id, *args)).fetchone()
+            rows += count
+            size += total
+        return rows, size
+
     @contextmanager
-    def _snapshot(self, deadline=None, need=None):
+    def _snapshot(self, deadline=None, need=None, filters=None):
         """Decrypt only this account into RAM; a separate connection executes caller SQL.
 
         With `need` ({table: value columns}), every table is created but only those tables are filled, and only the
         named value columns are decrypted; the rest stay NULL, which the caller's statement never reads (QRY1).
+        Without `need` every table is loaded. `filters` may name one (column, value) equality per table to load only
+        matching rows, and the size check measures exactly the rows and columns this snapshot will load.
         """
         uri = 'file:mirror-' + uuid.uuid4().hex + '?mode=memory&cache=shared'
         builder = sqlite3.connect(uri, uri=True, isolation_level=None)
@@ -925,7 +965,9 @@ class Mirror:
             builder.execute('PRAGMA temp_store=MEMORY')
             with self._source() as source:
                 cipher = account_cipher(source, self.config, self.account_id)
-                rows, size = _usage(source, self.account_id)
+                need = (self._need_for(need) if need is not None
+                        else self._need_for({table: None for table in TABLES}))
+                rows, size = self._snapshot_usage(source, need, filters)
                 if rows > self.config.mirror_quota_rows or size > self.config.mirror_snapshot_bytes:
                     raise ValueError('Mirror is too large to query safely')
                 for table in TABLES:
@@ -934,17 +976,19 @@ class Mirror:
                     keys, fields = self._columns(table)
                     columns = ('account_id',) + keys + fields
                     builder.execute(f'CREATE TABLE {table} ({", ".join(columns)})')
-                    if need is not None and table not in need:
+                    if table not in need:
                         continue
-                    wanted = fields if need is None else tuple(field for field in fields if field in need[table])
+                    wanted = tuple(field for field in fields if field in need[table])
                     # Unwanted value columns are neither selected nor decrypted; they are inserted as NULL.
                     selected = ('account_id',) + keys + wanted
                     insert = (f'INSERT INTO {table} ({", ".join(selected)}) '
                               f'VALUES ({", ".join("?" for _ in selected)})')
                     prefix = len(keys) + 1
+                    clause, args = self._filter(table, filters)
                     batch = []
-                    for row in source.execute(f'SELECT {", ".join(selected)} FROM mirror_{table} WHERE account_id = ?',
-                                              (self.account_id,)):
+                    for row in source.execute(
+                            f'SELECT {", ".join(selected)} FROM mirror_{table} WHERE account_id = ?{clause}',
+                            (self.account_id, *args)):
                         if deadline is not None and time.monotonic() >= deadline:
                             raise ValueError('SQL query time limit exceeded')
                         decoded = [value if table == 'conversation_places' and field == 'place_id'
@@ -996,11 +1040,18 @@ class Mirror:
 
     def list_conversations(self, from_=None, to=None):
         where, args = self._range('started_at', from_, to)
-        with self._snapshot() as conn:
+        with self._snapshot(need=self._need_for({'conversations': None})) as conn:
             return self._rows(conn, f'SELECT * FROM conversations WHERE {where} ORDER BY started_at, id', args)
 
     def get_conversation(self, id, include_transcript=False):
-        with self._snapshot() as conn:
+        reads = {'conversations': None, 'follow_ups': None,
+                 'conversation_people': set(), 'people': None,
+                 'conversation_topics': set(), 'topics': None}
+        filters = {'follow_ups': ('conversation_id', id)}
+        if include_transcript:
+            reads['transcript_lines'] = None
+            filters['transcript_lines'] = ('conversation_id', id)
+        with self._snapshot(need=self._need_for(reads), filters=filters) as conn:
             rows = self._rows(conn, 'SELECT * FROM conversations WHERE id = ?', (id,))
             if not rows:
                 return None
@@ -1037,7 +1088,14 @@ class Mirror:
                 clauses.append(f'EXISTS (SELECT 1 FROM {link} l JOIN {table} t ON t.id = l.{key} '
                                f'WHERE l.conversation_id = c.id AND (t.id = ? OR t.name = ? COLLATE NOCASE{name_clause}))')
                 args.extend([value, value] + ([value] if table == 'people' else []))
-        with self._snapshot() as conn:
+        reads = {'conversations': None}
+        if person is not None:
+            reads['people'] = {'name', 'aliases'}
+            reads['conversation_people'] = set()
+        if topic is not None:
+            reads['topics'] = {'name'}
+            reads['conversation_topics'] = set()
+        with self._snapshot(need=self._need_for(reads)) as conn:
             candidates = self._rows(conn, 'SELECT c.* FROM conversations c WHERE ' + ' AND '.join(clauses), args)
         by_id = {row['id']: row for row in candidates}
         return [by_id[id] for id in ids if id in by_id]
@@ -1069,7 +1127,7 @@ class Mirror:
         if status is not None:
             where += ' AND status = ?'
             args.append(status)
-        with self._snapshot() as conn:
+        with self._snapshot(need=self._need_for({'follow_ups': None})) as conn:
             rows = self._rows(conn, f'SELECT * FROM follow_ups WHERE {where} ORDER BY due, id', args)
         self._mark(rows, 'follow_up', self._handled())
         return rows if handled is None else [row for row in rows if (row['handled'] is not None) == handled]
@@ -1100,7 +1158,8 @@ class Mirror:
         if conversation_id is not None:
             where += ' AND id = ?'
             args.append(conversation_id)
-        with self._snapshot() as conn:
+        need = self._need_for({'conversations': {'started_at', 'title', 'summary_sections'}})
+        with self._snapshot(need=need) as conn:
             rows = self._rows(conn, 'SELECT id, title, started_at, summary_sections FROM conversations '
                                     f'WHERE {where} ORDER BY started_at, id', args)
         wanted = person.strip().casefold() if person is not None else None
@@ -1138,7 +1197,7 @@ class Mirror:
                            'SELECT conversation_id, changed_at, owner_deleted FROM mirror_changes WHERE account_id = ? '
                            'AND deleted = 1 AND changed_at >= ? AND changed_at >= ? ORDER BY changed_at, conversation_id',
                            (self.account_id, since_ms, now_ms - TOMBSTONE_MS))]
-        with self._snapshot() as conn:
+        with self._snapshot(need=self._need_for({'conversations': None, 'follow_ups': None})) as conn:
             changed = []
             for row in self._rows(conn, 'SELECT * FROM conversations'):
                 first, at = seen.get(row['id'], (None, row['updated_at']))
@@ -1208,15 +1267,18 @@ class Mirror:
               'SELECT f.account_id, f.id, f.name, f.aliases, f.kind FROM profiles f WHERE f.id NOT IN (SELECT id FROM people)')
 
     def list_people(self):
-        with self._snapshot() as conn:
+        need = self._need_for({'people': {'name', 'aliases'}, 'profiles': {'name', 'aliases', 'kind'}})
+        with self._snapshot(need=need) as conn:
             return self._rows(conn, f'SELECT * FROM ({self.PEOPLE}) ORDER BY name, id')
 
     def list_topics(self):
-        with self._snapshot() as conn:
+        with self._snapshot(need=self._need_for({'topics': None})) as conn:
             return self._rows(conn, 'SELECT * FROM topics ORDER BY name, id')
 
     def _entity(self, table, link, key, id):
-        with self._snapshot() as conn:
+        link_columns = {key} if key in self._columns(link)[1] else set()
+        need = self._need_for({table: None, link: link_columns, 'conversations': None})
+        with self._snapshot(need=need) as conn:
             rows = self._rows(conn, f'SELECT * FROM {table} WHERE id = ?', (id,))
             if not rows:
                 return None
@@ -1227,7 +1289,9 @@ class Mirror:
     def get_person(self, id):
         """The person, its kind, linked conversations and current profile details (each with eligible sources)."""
         from . import mirror_profiles
-        with self._snapshot() as conn:
+        need = self._need_for({'people': {'name', 'aliases'}, 'profiles': {'name', 'aliases', 'kind'},
+                               'conversation_people': set(), 'conversations': None, 'profile_facts': None})
+        with self._snapshot(need=need) as conn:
             rows = self._rows(conn, f'SELECT * FROM ({self.PEOPLE}) WHERE id = ?', (id,))
             if not rows:
                 return None
@@ -1245,18 +1309,21 @@ class Mirror:
         return self._entity('topics', 'conversation_topics', 'topic_id', id)
 
     def list_folders(self):
-        with self._snapshot() as conn:
+        need = self._need_for({'collections': {'name'}, 'collection_items': set()})
+        with self._snapshot(need=need) as conn:
             return self._rows(conn, 'SELECT f.id,f.name,count(i.conversation_id) AS count FROM collections f LEFT JOIN collection_items i ON i.collection_id=f.id GROUP BY f.id,f.name ORDER BY f.name,f.id')
 
     def get_folder(self, id):
-        with self._snapshot() as conn:
+        need = self._need_for({'collections': {'name'}, 'collection_items': set(), 'conversations': None})
+        with self._snapshot(need=need) as conn:
             rows = self._rows(conn, 'SELECT id,name FROM collections WHERE id=?', (id,))
             if not rows: return None
             conversations = self._rows(conn, 'SELECT c.*,\'filed\' AS via FROM conversations c JOIN collection_items i ON i.conversation_id=c.id WHERE i.collection_id=? ORDER BY c.started_at DESC,c.id', (id,))
             return {**rows[0], 'conversations': conversations}
 
     def list_places(self):
-        with self._snapshot() as conn: return self._rows(conn, 'SELECT id,name FROM places ORDER BY name,id')
+        with self._snapshot(need=self._need_for({'places': {'name'}})) as conn:
+            return self._rows(conn, 'SELECT id,name FROM places ORDER BY name,id')
 
     def get_place(self, id):
         result = self._entity('places', 'conversation_places', 'place_id', id)
@@ -1266,14 +1333,18 @@ class Mirror:
 
     def list_ask_files(self, from_=None, to=None):
         where,args=self._range('created_at',from_,to)
-        with self._snapshot() as conn: return self._rows(conn, f'SELECT uid,name,mime_type,created_at,size,exchange_title FROM ask_files WHERE {where} ORDER BY created_at DESC,uid',args)
+        need = self._need_for({'ask_files': {'name', 'mime_type', 'created_at', 'size', 'exchange_title'}})
+        with self._snapshot(need=need) as conn:
+            return self._rows(conn, f'SELECT uid,name,mime_type,created_at,size,exchange_title FROM ask_files WHERE {where} ORDER BY created_at DESC,uid',args)
 
     def read_ask_file(self, uid):
-        with self._snapshot() as conn:
+        with self._snapshot(need=self._need_for({'ask_files': None})) as conn:
             rows=self._rows(conn,'SELECT * FROM ask_files WHERE uid=?',(uid,)); return rows[0] if rows else None
 
     def list_rules(self):
-        with self._snapshot() as conn:
+        need = self._need_for({'rules': {'name', 'summary', 'active', 'private_level', 'transcriber'},
+                               'rule_intervals': {'private_level', 'transcriber'}})
+        with self._snapshot(need=need) as conn:
             return self._rows(conn, """SELECT id,name,summary,active,private_level,transcriber FROM rules
                 UNION ALL SELECT DISTINCT i.rule_id AS id,i.rule_id AS name,
                     NULL AS summary,1 AS active,i.private_level,i.transcriber
@@ -1282,17 +1353,21 @@ class Mirror:
 
     def explain_time(self, at):
         instant=timestamp(at)
-        with self._snapshot() as conn: return self._rows(conn,'SELECT COALESCE(r.name,i.rule_id) AS name,i.private_level,i.transcriber FROM rule_intervals i LEFT JOIN rules r ON r.id=i.rule_id WHERE i.start_time<=? AND (i.end_time IS NULL OR i.end_time>?) ORDER BY name',(instant,instant))
+        need = self._need_for({'rule_intervals': {'end_time', 'private_level', 'transcriber'}, 'rules': {'name'}})
+        with self._snapshot(need=need) as conn:
+            return self._rows(conn,'SELECT COALESCE(r.name,i.rule_id) AS name,i.private_level,i.transcriber FROM rule_intervals i LEFT JOIN rules r ON r.id=i.rule_id WHERE i.start_time<=? AND (i.end_time IS NULL OR i.end_time>?) ORDER BY name',(instant,instant))
 
     def explain_recording(self, conversation_id):
-        with self._snapshot() as conn:
+        need = self._need_for({'conversations': {'started_at', 'ended_at'},
+                               'rule_intervals': {'end_time', 'private_level', 'transcriber'}, 'rules': {'name'}})
+        with self._snapshot(need=need) as conn:
             row=conn.execute('SELECT started_at,ended_at FROM conversations WHERE id=?',(conversation_id,)).fetchone()
             if row is None: return []
             return self._rows(conn, 'SELECT COALESCE(r.name,i.rule_id) AS name,i.private_level,i.transcriber FROM rule_intervals i LEFT JOIN rules r ON r.id=i.rule_id WHERE i.start_time<? AND (i.end_time IS NULL OR i.end_time>?) ORDER BY name',
                               (row['ended_at'] if row['ended_at'] is not None else row['started_at'], row['started_at']))
 
     def get_recap_health(self):
-        with self._snapshot() as conn:
+        with self._snapshot(need=self._need_for({'health': {'value', 'updated_at'}})) as conn:
             row=conn.execute('SELECT value,updated_at FROM health LIMIT 1').fetchone()
             if row is None: return {'status':'empty','last_sync':None}
             value=json.loads(row['value']) if isinstance(row['value'],str) else row['value']
