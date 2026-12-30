@@ -37,10 +37,12 @@ The objects in `requests` are text-only Chat Completions requests. Both queued r
 | Allowance | Phone workloads |
 | --- | --- |
 | `recap` | Conversation extraction and recap writing, including first versions, explicit redos and automatic rewrites after inputs change. Transport batching does not add quota units. |
-| `summary` | Day and week rollups and rewrites, topic summaries, people and pet profile extraction and paragraphs, template suggestions and text rendering, and related-link or grouping suggestions based on Recap data. These jobs never draw from `recap`. |
-| `ask` | Text Ask exchanges and their phone-side tool rounds, including questions scoped to a recap, day or topic. |
-| `audio` | Hosted transcription of captured conversation audio. On-device transcription remains unchanged. |
-| Not offered by hosted v1 | Live cloud dictation; image or file inputs or outputs; provider-hosted web search, code execution, file access or other hosted tools; provider-specific model advice, catalogs, credential checks, account balances and batch APIs. The existing phone/local and own-key paths stay available. |
+| `summary` | Day and week rollups and rewrites; topic summaries and Organize grouping proposals; people and pet profile learning and paragraphs; template suggestions, drafts and text rendering. These jobs never draw from `recap`. |
+| `ask` | Text Ask exchanges and their phone-side tool rounds, including questions scoped to a recap, day or topic. Condense older tool results locally rather than using a separate paid compaction request. |
+| `audio` | Hosted transcription and requested retranscription of captured conversation audio. On-device transcription and local transcript edits are unchanged. |
+| Not offered by hosted v1 | Automatic Related Links (requires provider web search); whole-library Topic Tidy (larger than the summary cap); Ask web search, paid compaction and generated media/files; photo-assisted recap enrichment and other non-text AI; live cloud dictation; external routine webhooks; provider model advice, catalogs, key checks, balances and batch APIs. The existing local and own-key paths stay available. |
+
+Inventory sources: [queued processing](../Core/Processing/ProcessingQueue.swift), [usage ledger](../Core/Processing/ClaudeLedger.swift), [Related Links](../Core/Processing/RelatedLinks.swift), [Topic Tidy](../Core/Processing/TopicTidy.swift), [Ask](../Core/Ask/AskToolLoop.swift) and [cloud dictation](../Core/Transcribe/CloudDictation.swift).
 
 ## Ask streaming
 
