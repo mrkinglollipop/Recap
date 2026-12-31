@@ -343,15 +343,46 @@ class ProviderStream:
             if all(type(count) is int and 0 <= count <= MAX_REPLY for count in (prompt, completion)):
                 self.cost = self.upstream.cost(prompt, completion)
 
+    def _lines(self):
+        """Bounded byte chunks split into lines, so an unterminated line cannot grow past the stream bound."""
+        pending = bytearray()
+        seen = 0
+        for chunk in self.response.iter_bytes():
+            if time.monotonic() > self.deadline:
+                raise StreamError('send-unconfirmed', cost=self.cost)
+            seen += len(chunk)
+            if seen > MAX_STREAM_BYTES:
+                raise StreamError('provider-invalid-reply', cost=self.cost)
+            pending.extend(chunk)
+            while True:
+                cut = pending.find(b'\n')
+                if cut < 0:
+                    break
+                raw = bytes(pending[:cut])
+                del pending[:cut + 1]
+                if raw.endswith(b'\r'):
+                    raw = raw[:-1]
+                try:
+                    yield raw.decode('utf-8')
+                except UnicodeDecodeError:
+                    raise StreamError('provider-invalid-reply', cost=self.cost) from None
+        if time.monotonic() > self.deadline:
+            raise StreamError('send-unconfirmed', cost=self.cost)
+        if pending:
+            raw = bytes(pending)
+            if raw.endswith(b'\r'):
+                raw = raw[:-1]
+            try:
+                yield raw.decode('utf-8')
+            except UnicodeDecodeError:
+                raise StreamError('provider-invalid-reply', cost=self.cost) from None
+
     def events(self):
-        seen, saw_done = 0, False
+        saw_done = False
         try:
-            for line in self.response.iter_lines():
+            for line in self._lines():
                 if time.monotonic() > self.deadline:
                     raise StreamError('send-unconfirmed', cost=self.cost)
-                seen += len(line.encode('utf-8')) + 1
-                if seen > MAX_STREAM_BYTES:
-                    raise StreamError('provider-invalid-reply', cost=self.cost)
                 if not line or line.startswith(':') or not line.startswith('data:'):
                     continue
                 payload = line[5:].strip()

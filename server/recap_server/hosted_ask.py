@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from fastapi import Request
@@ -18,10 +19,12 @@ from .objects import sessions_header
 
 PATH = '/v1/hosted/ask'
 ROUNDS = 12
+STREAMS = 8
 EXCHANGE_MS = 7 * DAY_MS
 SEND_MS = (hosted_provider.SEND_SECONDS + 5 * 60) * 1000
 NO_STORE = {'Cache-Control': 'no-store'}
 TRANSPORT = None
+_END = object()
 LOG = logging.getLogger(__name__)
 
 
@@ -343,6 +346,8 @@ def _body(ctx, dispatch, stream):
 
 def register(app, ctx, *, read_envelope):
     uploads = asyncio.Semaphore(2)
+    streams = asyncio.Semaphore(STREAMS)
+    stream_executor = ThreadPoolExecutor(max_workers=STREAMS, thread_name_prefix='hosted-ask-stream')
 
     async def run(request, work=None, *, same_epoch=None):
         def tx(conn):
@@ -362,10 +367,61 @@ def register(app, ctx, *, read_envelope):
         async with uploads:
             body_limit = min(ctx.config.hosted_job_body_bytes, hosted_provider.MAX_BODY)
             raw = await read_envelope(request, 90, limit=body_limit, idle_seconds=15)
+        if streams.locked():
+            raise busy()
+        await streams.acquire()
+        try:
             dispatch = await run(request, lambda conn, account, exchange: _admit(
                 conn, ctx, account, exchange, round_number, raw), same_epoch=epoch)
-        stream = await run_in_threadpool(_start, ctx, dispatch)
-        return StreamingResponse(_body(ctx, dispatch, stream), media_type='text/event-stream', headers=NO_STORE)
+        except BaseException:
+            streams.release()
+            raise
+        loop = asyncio.get_running_loop()
+        try:
+            stream = await loop.run_in_executor(stream_executor, _start, ctx, dispatch)
+        except BaseException:
+            streams.release()
+            raise
+        queue = asyncio.Queue()
+
+        def put(item):
+            try:
+                loop.call_soon_threadsafe(queue.put_nowait, item)
+            except RuntimeError:
+                pass
+
+        def pump():
+            try:
+                for chunk in _body(ctx, dispatch, stream):
+                    put(chunk)
+            except BaseException as error:  # noqa: BLE001 - the producer thread must release its slot
+                LOG.error('hosted ask stream pump failed: %s', type(error).__name__)
+                put(b'data: ' + hosted_provider.encode({'error': 'send-unconfirmed'}) + b'\n\n')
+            finally:
+                put(_END)
+                try:
+                    loop.call_soon_threadsafe(streams.release)
+                except RuntimeError:
+                    pass
+
+        future = loop.run_in_executor(stream_executor, pump)
+
+        def pumped(done):
+            try:
+                done.result()
+            except BaseException as error:  # noqa: BLE001 - already logged in the worker
+                LOG.error('hosted ask stream worker failed: %s', type(error).__name__)
+
+        future.add_done_callback(pumped)
+
+        async def deliver():
+            while True:
+                item = await queue.get()
+                if item is _END:
+                    return
+                yield item
+
+        return StreamingResponse(deliver(), media_type='text/event-stream', headers=NO_STORE)
 
     @app.get(PATH + '/{exchange_id}/rounds/{round}')
     async def receipt(request: Request):

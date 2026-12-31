@@ -350,3 +350,22 @@ def test_deletion_during_ask_stream_erases_exchange_and_settles_cost_anonymously
     assert h.rows('SELECT count(*) FROM hosted_job_charge') == [(0,)]
     assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(20, 0)]
     assert h.rows('SELECT count(*) FROM account WHERE id=?', (owner.account_id,)) == [(1,)]
+
+def test_stream_bounds_unterminated_line_before_reading_more(hosted, monkeypatch):
+    from recap_server import hosted_ask, hosted_provider
+
+    h = hosted()
+    owner = _enroll(h)
+    exchange = _exchange()
+    after_called = []
+    response = _stream_response([b'x' * 80, b'\n'], after=lambda: after_called.append(True))
+    monkeypatch.setattr(hosted_provider, 'MAX_STREAM_BYTES', 64)
+    monkeypatch.setattr(hosted_ask, 'TRANSPORT', _transport([response]))
+    with h.client() as client:
+        answer = _put(client, owner, exchange, 0)
+        assert answer.status_code == 200
+        frames, done = _frames(answer)
+        assert not done and frames[-1] == {'error': 'provider-invalid-reply'}
+        assert not after_called
+        assert _receipt(client, owner, exchange, 0).json() == {
+            'state': 'failed', 'finish_reason': None, 'error': 'provider-invalid-reply'}
