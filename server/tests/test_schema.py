@@ -61,7 +61,8 @@ def test_the_tables_are_2_1s_plus_server_file_purge_and_apple_nonce_and_all_stri
                                      'footnote_voice', 'footnote_voice_operation', 'footnote_claim_check',
                                      'hosted_invite', 'hosted_enrollment', 'hosted_spend_total',
                                      'hosted_usage_reservation', 'hosted_spend_reservation', 'hosted_deletion_receipt',
-                                     'hosted_deletion_active', 'hosted_job', 'hosted_job_part', 'hosted_job_charge'} | BOOKKEEPING | MIRROR_TABLES | PROCESSING_TABLES
+                                     'hosted_deletion_active', 'hosted_job', 'hosted_job_part', 'hosted_job_charge',
+                                     'hosted_ask_exchange', 'hosted_ask_round'} | BOOKKEEPING | MIRROR_TABLES | PROCESSING_TABLES
     strict = {row[1] for row in conn.execute('PRAGMA table_list') if row[5]}
     assert names <= strict
     conn.close()
@@ -97,6 +98,9 @@ def _fill(conn, account_id, session_id):
     conn.execute('INSERT INTO hosted_enrollment(account_id, enrolled_at) VALUES (?, 1)', (account_id,))
     conn.execute("INSERT INTO hosted_job(account_id,id,state,created_at) VALUES (?,'job','cancelled',1)", (account_id,))
     conn.execute("INSERT INTO hosted_job_part(account_id,job_id,part) VALUES (?,'job',1)", (account_id,))
+    conn.execute("INSERT INTO hosted_ask_exchange(account_id,id,admitted_at,expires_at) VALUES (?,'ask',1,2)", (account_id,))
+    conn.execute("INSERT INTO hosted_ask_round(account_id,exchange_id,round,digest,state,created_at) VALUES (?,'ask',0,?,'completed',1)",
+                 (account_id, 'a' * 64))
     conn.execute('INSERT INTO hosted_usage_reservation(account_id,feature,operation_id,units,reserved_at) '
                  "VALUES (?,'recap','fixture',1,1)", (account_id,))
     conn.execute('INSERT INTO hosted_spend_reservation(account_id,feature,operation_id,part,ceiling_microusd) '

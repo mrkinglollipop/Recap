@@ -5,7 +5,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
-from queue import Empty, Queue
+from queue import Empty, Full, Queue
 from urllib.parse import urlsplit
 
 import httpx
@@ -20,14 +20,24 @@ LIMITS = {
     'summary': dict(max_body_bytes=1024**2, max_part_bytes=64 * 1024,
                     max_input_tokens=16384, max_output_tokens=16384, max_parts=1),
 }
+ASK_LIMITS = {
+    'ask': dict(max_body_bytes=16 * 1024**2, max_part_bytes=512 * 1024,
+                max_input_tokens=131072, max_output_tokens=32768, max_parts=1),
+}
 MAX_BODY = max(limit['max_body_bytes'] for limit in LIMITS.values())
 MAX_REPLY = 1024**2
+MAX_STREAM_BYTES = 8 * MAX_REPLY
 SEND_SECONDS = 40 * 60
 
 
 def limits_for(config):
     return {kind: {**limit, 'max_body_bytes': min(limit['max_body_bytes'], config.hosted_job_body_bytes)}
             for kind, limit in LIMITS.items()}
+
+
+def ask_limits_for(config):
+    return {kind: {**limit, 'max_body_bytes': min(limit['max_body_bytes'], config.hosted_job_body_bytes)}
+            for kind, limit in ASK_LIMITS.items()}
 
 
 def encode(value):
@@ -92,6 +102,19 @@ def configured(config):
                     config.hosted_summary_reasoning_effort, config.hosted_ask_reasoning_effort)
 
 
+def _inline_schema(node, field):
+    if isinstance(node, dict):
+        ref = node.get('$ref')
+        if any(keyword in node for keyword in ('$dynamicRef', '$recursiveRef')) or (
+                '$ref' in node and (not isinstance(ref, str) or not ref.startswith('#'))):
+            raise invalid(field)
+        for child in node.values():
+            _inline_schema(child, field)
+    elif isinstance(node, list):
+        for child in node:
+            _inline_schema(child, field)
+
+
 def _response_format(value):
     if value == {'type': 'json_object'}:
         return
@@ -105,18 +128,7 @@ def _response_format(value):
             ('strict' in inner and type(inner['strict']) is not bool) or
             ('description' in inner and not isinstance(inner['description'], str))):
         raise invalid('response_format')
-    # These are local, inline schemas. Do not ask a provider to load any other document.
-    items = [inner['schema']]
-    while items:
-        node = items.pop()
-        if isinstance(node, dict):
-            ref = node.get('$ref')
-            if any(keyword in node for keyword in ('$dynamicRef', '$recursiveRef')) or (
-                    '$ref' in node and (not isinstance(ref, str) or not ref.startswith('#'))):
-                raise invalid('response_format')
-            items.extend(node.values())
-        elif isinstance(node, list):
-            items.extend(node)
+    _inline_schema(inner['schema'], 'response_format')
 
 
 def prepare(value, limits):
@@ -148,6 +160,84 @@ def prepare(value, limits):
         canonical = encode({**value, 'max_tokens': cap})
     except (UnicodeError, TypeError, ValueError, RecursionError):
         raise invalid('requests') from None
+    if len(canonical) > limits['max_part_bytes'] or input_bound > limits['max_input_tokens']:
+        raise Failure(413, 'too-large')
+    return canonical, cap, reserve_tokens
+
+
+def _ask_messages(messages):
+    if not isinstance(messages, list) or not messages:
+        raise invalid('messages')
+    for message in messages:
+        if not isinstance(message, dict) or not isinstance(message.get('role'), str):
+            raise invalid('messages')
+        role = message['role']
+        if role in ('system', 'user'):
+            if set(message) != {'role', 'content'} or not isinstance(message['content'], str):
+                raise invalid('messages')
+        elif role == 'assistant':
+            if message.keys() - {'role', 'content', 'tool_calls', 'reasoning_content'}:
+                raise invalid('messages')
+            if 'content' in message and message['content'] is not None and not isinstance(message['content'], str):
+                raise invalid('messages')
+            if 'reasoning_content' in message and message['reasoning_content'] is not None and not isinstance(message['reasoning_content'], str):
+                raise invalid('messages')
+            calls = message.get('tool_calls')
+            if calls is None:
+                if not isinstance(message.get('content'), str):
+                    raise invalid('messages')
+            else:
+                if not isinstance(calls, list) or not calls:
+                    raise invalid('messages')
+                for call in calls:
+                    if (not isinstance(call, dict) or set(call) != {'id', 'type', 'function'}
+                            or not isinstance(call['id'], str) or not call['id'] or call['type'] != 'function'
+                            or not isinstance(call['function'], dict) or set(call['function']) != {'name', 'arguments'}
+                            or not isinstance(call['function']['name'], str) or not call['function']['name']
+                            or not isinstance(call['function']['arguments'], str)):
+                        raise invalid('messages')
+        elif role == 'tool':
+            if (set(message) != {'role', 'content', 'tool_call_id'} or not isinstance(message['content'], str)
+                    or not isinstance(message['tool_call_id'], str) or not message['tool_call_id']):
+                raise invalid('messages')
+        else:
+            raise invalid('messages')
+
+
+def _ask_tools(tools):
+    if not isinstance(tools, list):
+        raise invalid('tools')
+    for tool in tools:
+        if not isinstance(tool, dict) or set(tool) != {'type', 'function'} or tool['type'] != 'function':
+            raise invalid('tools')
+        function = tool['function']
+        if (not isinstance(function, dict) or set(function) != {'name', 'description', 'parameters'}
+                or not isinstance(function['name'], str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', function['name'])
+                or not isinstance(function['description'], str) or not isinstance(function['parameters'], dict)):
+            raise invalid('tools')
+        _inline_schema(function['parameters'], 'tools')
+
+
+def prepare_ask(value, limits):
+    if not isinstance(value, dict) or 'messages' not in value or value.keys() - {'messages', 'max_tokens', 'tools'}:
+        raise invalid('body')
+    messages = value['messages']
+    _ask_messages(messages)
+    if 'tools' in value:
+        _ask_tools(value['tools'])
+    cap = value.get('max_tokens', limits['max_output_tokens'])
+    if type(cap) is not int or not 1 <= cap <= limits['max_output_tokens']:
+        raise invalid('max_tokens')
+    try:
+        cap = limits['max_output_tokens']
+        prepared = {**value, 'max_tokens': cap}
+        canonical = encode(prepared)
+        messages_encoded = encode(messages)
+        tools_encoded = encode(prepared['tools']) if 'tools' in prepared else b''
+        input_bound = 256 + 16 * len(messages) + (len(messages_encoded) + len(tools_encoded) + 2) // 3
+        reserve_tokens = 256 + 32 * len(messages) + len(messages_encoded) + len(tools_encoded)
+    except (UnicodeError, TypeError, ValueError, RecursionError):
+        raise invalid('body') from None
     if len(canonical) > limits['max_part_bytes'] or input_bound > limits['max_input_tokens']:
         raise Failure(413, 'too-large')
     return canonical, cap, reserve_tokens
@@ -218,6 +308,298 @@ def _send_once(upstream, data, headers, *, transport):
         return Reply(error='provider-refused', cost=0)
     except httpx.HTTPError:
         return Reply(error='send-unconfirmed')
+
+
+class StreamError(Exception):
+    def __init__(self, code, *, cost=None):
+        super().__init__(code)
+        self.code = code
+        self.cost = cost
+
+
+def _read_chunks(response, deadline, *, max_bytes=None):
+    """Bounded-chunk reads with an overall deadline even when the transport blocks between chunks."""
+    pieces = Queue(maxsize=8)
+    stop = threading.Event()
+
+    def read():
+        total = 0
+        try:
+            for piece in response.iter_bytes():
+                total += len(piece)
+                if max_bytes is not None and total > max_bytes:
+                    kind, value = 'error', StreamError('provider-invalid-reply')
+                else:
+                    kind, value = 'data', piece
+                while not stop.is_set():
+                    try:
+                        pieces.put((kind, value), timeout=0.05)
+                        break
+                    except Full:
+                        continue
+                if kind == 'error' or stop.is_set():
+                    return
+            while not stop.is_set():
+                try:
+                    pieces.put(('end', None), timeout=0.05)
+                    return
+                except Full:
+                    continue
+        except BaseException as error:  # noqa: BLE001 - handed to the consuming thread
+            while not stop.is_set():
+                try:
+                    pieces.put(('error', error), timeout=0.05)
+                    return
+                except Full:
+                    continue
+
+    threading.Thread(target=read, name='hosted-stream-read', daemon=True).start()
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise StreamError('send-unconfirmed')
+            try:
+                kind, value = pieces.get(timeout=remaining)
+            except Empty:
+                raise StreamError('send-unconfirmed') from None
+            if kind == 'data':
+                yield value
+            elif kind == 'error':
+                if isinstance(value, StreamError):
+                    raise value
+                if isinstance(value, httpx.HTTPError):
+                    raise StreamError('send-unconfirmed') from None
+                raise StreamError('provider-invalid-reply') from None
+            else:
+                return
+    finally:
+        stop.set()
+
+
+class ProviderStream:
+    """One bounded upstream SSE response, normalized to assistant frames and usage cost."""
+
+    def __init__(self, upstream, client, response, deadline):
+        self.upstream = upstream
+        self.client = client
+        self.response = response
+        self.deadline = deadline
+        self.cost = None
+        self.finish_reason = None
+        self._leak_tail = ''
+
+    def _visible(self, text):
+        probe = self._leak_tail + text
+        if self.upstream.key in probe:
+            raise StreamError('provider-invalid-reply', cost=self.cost)
+        self._leak_tail = probe[-max(0, len(self.upstream.key) - 1):]
+        return text
+
+    def _record_usage(self, body):
+        usage = body.get('usage') if isinstance(body, dict) else None
+        if isinstance(usage, dict):
+            prompt, completion = usage.get('prompt_tokens'), usage.get('completion_tokens')
+            if all(type(count) is int and 0 <= count <= MAX_REPLY for count in (prompt, completion)):
+                self.cost = self.upstream.cost(prompt, completion)
+
+    def _lines(self):
+        """Bounded byte chunks split into lines, so an unterminated line cannot grow past the stream bound."""
+        pending = bytearray()
+        seen = 0
+        chunks = _read_chunks(self.response, self.deadline, max_bytes=MAX_STREAM_BYTES)
+        try:
+            for chunk in chunks:
+                if time.monotonic() > self.deadline:
+                    raise StreamError('send-unconfirmed', cost=self.cost)
+                seen += len(chunk)
+                if seen > MAX_STREAM_BYTES:
+                    raise StreamError('provider-invalid-reply', cost=self.cost)
+                pending.extend(chunk)
+                while True:
+                    cut = pending.find(b'\n')
+                    if cut < 0:
+                        break
+                    raw = bytes(pending[:cut])
+                    del pending[:cut + 1]
+                    if raw.endswith(b'\r'):
+                        raw = raw[:-1]
+                    try:
+                        yield raw.decode('utf-8')
+                    except UnicodeDecodeError:
+                        raise StreamError('provider-invalid-reply', cost=self.cost) from None
+            if time.monotonic() > self.deadline:
+                raise StreamError('send-unconfirmed', cost=self.cost)
+            if pending:
+                raw = bytes(pending)
+                if raw.endswith(b'\r'):
+                    raw = raw[:-1]
+                try:
+                    yield raw.decode('utf-8')
+                except UnicodeDecodeError:
+                    raise StreamError('provider-invalid-reply', cost=self.cost) from None
+        finally:
+            chunks.close()
+
+    def events(self):
+        saw_done = False
+        lines = self._lines()
+        try:
+            for line in lines:
+                if time.monotonic() > self.deadline:
+                    raise StreamError('send-unconfirmed', cost=self.cost)
+                if not line or line.startswith(':') or not line.startswith('data:'):
+                    continue
+                payload = line[5:].strip()
+                if not payload:
+                    continue
+                if payload == '[DONE]':
+                    saw_done = True
+                    break
+                try:
+                    body = apple.strict_json(payload)
+                except (UnicodeError, ValueError, RecursionError):
+                    raise StreamError('provider-invalid-reply', cost=self.cost) from None
+                if not isinstance(body, dict):
+                    raise StreamError('provider-invalid-reply', cost=self.cost)
+                self._record_usage(body)
+                if 'error' in body:
+                    raise StreamError('provider-refused', cost=self.cost)
+                choices = body.get('choices')
+                if not isinstance(choices, list):
+                    raise StreamError('provider-invalid-reply', cost=self.cost)
+                if not choices:
+                    continue
+                if len(choices) != 1 or not isinstance(choices[0], dict):
+                    raise StreamError('provider-invalid-reply', cost=self.cost)
+                choice = choices[0]
+                fr = choice.get('finish_reason')
+                if fr is not None:
+                    if fr == 'content_filter':
+                        raise StreamError('provider-refused', cost=self.cost)
+                    if fr not in ('stop', 'tool_calls', 'length'):
+                        raise StreamError('provider-invalid-reply', cost=self.cost)
+                    if self.finish_reason is not None and self.finish_reason != fr:
+                        raise StreamError('provider-invalid-reply', cost=self.cost)
+                    self.finish_reason = fr
+                delta = choice.get('delta')
+                out = {}
+                if delta is not None:
+                    if not isinstance(delta, dict):
+                        raise StreamError('provider-invalid-reply', cost=self.cost)
+                    if delta.get('refusal'):
+                        raise StreamError('provider-refused', cost=self.cost)
+                    for key in ('content', 'reasoning_content'):
+                        value = delta.get(key)
+                        if value is not None:
+                            if not isinstance(value, str):
+                                raise StreamError('provider-invalid-reply', cost=self.cost)
+                            if value:
+                                out[key] = self._visible(value)
+                    calls = delta.get('tool_calls')
+                    if calls is not None:
+                        if not isinstance(calls, list):
+                            raise StreamError('provider-invalid-reply', cost=self.cost)
+                        forwarded = []
+                        for call in calls:
+                            if not isinstance(call, dict) or type(call.get('index')) is not int or call['index'] < 0:
+                                raise StreamError('provider-invalid-reply', cost=self.cost)
+                            item = {'index': call['index']}
+                            if call.get('id') is not None:
+                                if not isinstance(call['id'], str):
+                                    raise StreamError('provider-invalid-reply', cost=self.cost)
+                                if call['id']:
+                                    item['id'] = self._visible(call['id'])
+                            if call.get('type') is not None:
+                                if call['type'] != 'function':
+                                    raise StreamError('provider-invalid-reply', cost=self.cost)
+                                item['type'] = 'function'
+                            function = call.get('function')
+                            if function is not None:
+                                if not isinstance(function, dict):
+                                    raise StreamError('provider-invalid-reply', cost=self.cost)
+                                fn = {}
+                                for name in ('name', 'arguments'):
+                                    if function.get(name) is not None:
+                                        if not isinstance(function[name], str):
+                                            raise StreamError('provider-invalid-reply', cost=self.cost)
+                                        fn[name] = self._visible(function[name])
+                                if fn:
+                                    item['function'] = fn
+                            forwarded.append(item)
+                        if forwarded:
+                            out['tool_calls'] = forwarded
+                if out or fr is not None:
+                    yield {'delta': out, 'finish_reason': fr}
+            if not saw_done or self.finish_reason is None:
+                raise StreamError('send-unconfirmed', cost=self.cost)
+        except StreamError as error:
+            if error.cost is None:
+                error.cost = self.cost
+            raise
+        except httpx.HTTPError:
+            raise StreamError('send-unconfirmed', cost=self.cost) from None
+        finally:
+            lines.close()
+
+    def close(self):
+        try:
+            self.response.close()
+        except Exception:
+            pass
+        try:
+            self.client.close()
+        except Exception:
+            pass
+
+
+def open_stream(upstream, body, *, transport=None):
+    data = encode({'model': upstream.model, 'reasoning_effort': upstream.effort('ask'), 'stream': True,
+                   'stream_options': {'include_usage': True}, **json.loads(body)})
+    headers = {'Authorization': f'Bearer {upstream.key}', 'Content-Type': 'application/json',
+               'Accept': 'text/event-stream', 'Accept-Encoding': 'identity'}
+    deadline = time.monotonic() + SEND_SECONDS
+    client = httpx.Client(transport=transport, trust_env=False, follow_redirects=False, timeout=http_timeout())
+    response = None
+    try:
+        request = client.build_request('POST', upstream.endpoint, headers=headers, content=data)
+        response = client.send(request, stream=True)
+        if not 200 <= response.status_code < 300:
+            raw = bytearray()
+            chunks = _read_chunks(response, deadline)
+            try:
+                for chunk in chunks:
+                    if len(raw) + len(chunk) > MAX_REPLY:
+                        break
+                    raw.extend(chunk)
+            finally:
+                chunks.close()
+            reply = _reply(upstream, response.status_code, bytes(raw))
+            raise StreamError(reply.error or 'provider-refused', cost=reply.cost)
+        if response.headers.get('Content-Encoding', 'identity').lower() != 'identity':
+            raise StreamError('provider-invalid-reply')
+        if not response.headers.get('Content-Type', '').lower().startswith('text/event-stream'):
+            raise StreamError('provider-invalid-reply')
+        return ProviderStream(upstream, client, response, deadline)
+    except StreamError:
+        try:
+            if response is not None:
+                response.close()
+        except Exception:
+            pass
+        client.close()
+        raise
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+        client.close()
+        raise StreamError('provider-refused', cost=0) from None
+    except httpx.HTTPError:
+        if response is not None:
+            try:
+                response.close()
+            except Exception:
+                pass
+        client.close()
+        raise StreamError('send-unconfirmed') from None
 
 
 def send(upstream, body, *, kind='recap', transport=None):
