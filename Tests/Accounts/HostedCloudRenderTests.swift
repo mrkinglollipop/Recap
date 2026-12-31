@@ -27,7 +27,7 @@ final class HostedCloudRenderTests: XCTestCase {
     @MainActor func testInvitationAndReviewReflowAtLargestText() async throws {
         let configuration = try XCTUnwrap(HostedCloudConfiguration(info: [
             "RecapHostedURL": "https://cloud.example.com",
-            "RecapHostedProcessingDisclosure": "This is test copy, not a statement about a live service.",
+            "RecapHostedProcessingDisclosure": "Your recordings are sent to Recap's test server and transcribed on the developer's own computer or on that server. Only text, never audio, goes to an AI provider in the United States, which writes your recaps and answers your questions. Recordings stay on the test server until you delete them.",
             "RecapSignInWithApple": true
         ]))
         LiveAccessibility.enable()

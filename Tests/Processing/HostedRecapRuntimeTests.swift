@@ -347,7 +347,7 @@ import Security
         XCTAssertTrue(mappings.isEmpty)
     }
 
-    func testDefiniteAdmissionRefusalRequeuesWithDelayAndTooLargeFailsVisibly() async throws {
+    func testBusyRetriesTheSameHostedIDAndTooLargeFailsVisibly() async throws {
         let fixture = try QueueFixture()
         let server = FakeHostedServer()
         let sandbox = try Sandbox(fixture: fixture, server: server)
@@ -356,23 +356,18 @@ import Security
         let job = try XCTUnwrap(try fixture.jobs(conversation).first)
         server.putRefusal = (503, "busy")
         _ = await sandbox.runtime.submit(job, settings: { fixture.settings })
-        var rows = try fixture.jobs(conversation)
-        XCTAssertEqual(rows.map(\.state), ["queued"])
-        XCTAssertEqual(rows.map(\.requestBody), [nil])
-        let retryAt = try XCTUnwrap(rows.first?.nextAttemptAt)
-        XCTAssertGreaterThan(retryAt, fixture.now)
-        let membership = try XCTUnwrap(try sandbox.membership.read())
-        let scope = HostedJobScope(origin: sandbox.configuration.origin, accountID: membership.session.accountID)
-        let pending = try await sandbox.jobs.pendingIDs(scope: scope)
-        XCTAssertTrue(pending.isEmpty, "A refused admission closes the failed hosted ID.")
+        let id = try XCTUnwrap(server.putIDs.first)
+        let rows = try fixture.jobs(conversation)
+        XCTAssertEqual(rows.map(\.state), ["sending"])
+        XCTAssertGreaterThan(try XCTUnwrap(rows.first?.nextAttemptAt), fixture.now)
 
-        fixture.now = retryAt + 1
-        let retryJob = try XCTUnwrap(rows.first)
+        fixture.now += 61_000
         server.putRefusal = (413, "too-large")
-        _ = await sandbox.runtime.submit(retryJob, settings: { fixture.settings })
-        rows = try fixture.jobs(conversation)
-        XCTAssertEqual(rows.map(\.state), ["failed"])
-        XCTAssertEqual(rows.map(\.error), ["too-large"])
+        await sandbox.runtime.reconcile()
+        XCTAssertEqual(server.putIDs, [id, id], "The server's busy response must not mint a fresh ID.")
+        let failed = try fixture.jobs(conversation)
+        XCTAssertEqual(failed.map(\.state), ["failed"])
+        XCTAssertEqual(failed.map(\.error), ["too-large"])
     }
 
     func testHostedRecapRunsWhenPersonalProviderIsPausedForAMissingKey() async throws {
@@ -647,7 +642,7 @@ import Security
     }
 
     func testAmbiguousPutFailureKeepsHostedIDForLookupAndSameIDReplay() async throws {
-        for status in [502, 504] {
+        for status in [502, 503, 504] {
             let fixture = try QueueFixture()
             let server = FakeHostedServer()
             let sandbox = try Sandbox(fixture: fixture, server: server)

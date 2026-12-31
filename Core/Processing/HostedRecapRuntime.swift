@@ -237,31 +237,27 @@ actor HostedRecapRuntime {
         })
     }
 
-    /// A definite admission refusal did not create a server job. Too-large/invalid fails visibly;
-    /// limits, busy and sign-in refusals put the queue rows back with a delay for a fresh attempt.
+    /// Only an explicit rejection from the hosted API can release a reservation. Other outcomes
+    /// need lookup under the same ID, including busy and proxy errors after a possibly committed PUT.
     private func settleRefusal(generation: String, hostedID: UUID, storedID: UUID, scope: HostedJobScope,
                                status: Int, code: String?) async {
-        if status == 413 || status == 422 || code == "too-large" || code == "invalid" {
+        let delay: Int64
+        switch (status, code) {
+        case (413, "too-large"), (422, "invalid"):
             try? queue.failHosted(generation: generation, reason: code ?? "hosted_refused")
             try? queue.clearHosted(hostedID: hostedID)
             try? await jobStore.close(storedID, scope: scope)
             return
-        }
-        // A proxy 5xx may have arrived after admission committed. Keep the ID and recover by lookup;
-        // only explicit admission rejections below may release the reservation.
-        if [408, 425, 500, 502, 504].contains(status) { // ambiguous PUT outcome
+        case (429, "quota-exceeded"), (503, "spending-paused"), (503, "hosted-disabled"):
+            delay = 15 * 60_000
+        case (409, "not-writer"), (401, "signed-out"):
+            delay = 3_600_000
+        default:
             try? queue.scheduleHostedPoll(hostedID: hostedID, until: now() + retryDelay)
             return
         }
         try? queue.releaseUnsentHosted(generation: generation)
         try? await jobStore.close(storedID, scope: scope)
-        let delay: Int64
-        switch (status, code) {
-        case (_, "busy"): delay = 60_000
-        case (_, "quota-exceeded"), (_, "spending-paused"), (_, "hosted-disabled"): delay = 15 * 60_000
-        case (409, "not-writer"), (401, _): delay = 3_600_000
-        default: delay = retryDelay
-        }
         try? queue.deferHosted(generation: generation, until: now() + delay)
     }
 
