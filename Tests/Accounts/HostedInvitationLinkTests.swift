@@ -147,4 +147,50 @@ final class HostedInvitationLinkTests: XCTestCase {
             XCTAssertTrue(LiveAccessibility.elements(in: sheet).contains { $0.label == "Join the Free Test" && $0.isButton })
         }
     }
+
+    @MainActor func testASecondLinkOpensAfterTheFirstInvitationIsDismissed() async throws {
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
+        let fixture = try AccountTests.Fixture()
+        fixture.model.recordNow()
+        let cloud = HostedCloudModel(configuration: configuration, store: HostedCloudMembershipStore(items: fixture.items),
+                                     account: fixture.model)
+        let screen = Text("Home").frame(width: 440, height: 900)
+            .modifier(HostedAccountGate(account: fixture.model, context: cloud.context))
+        try await LiveAccessibility.host(screen, size: CGSize(width: 440, height: 900), sizeClass: .compact) { view in
+            let first = try XCTUnwrap(HostedInvitationLink.link(for: "First-Code"))
+            let second = try XCTUnwrap(HostedInvitationLink.link(for: "Second-Code"))
+            XCTAssertTrue(HostedInvitationLink.open(first, cloud: cloud))
+            let presenter = try XCTUnwrap(view.window?.rootViewController)
+            var firstSheet: UIViewController?
+            for _ in 0..<60 {
+                if let presented = presenter.presentedViewController,
+                   LiveAccessibility.elements(in: presented.view).contains(where: { $0.label == "Try Recap Cloud" }) {
+                    firstSheet = presented; break
+                }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            let sheet = try XCTUnwrap(firstSheet)
+            XCTAssertTrue(HostedInvitationLink.open(second, cloud: cloud))
+            XCTAssertEqual(cloud.linkRequest?.code, "Second-Code")
+            sheet.dismiss(animated: false)
+            var secondView: UIView?
+            for _ in 0..<60 {
+                if let presented = presenter.presentedViewController, presented !== sheet,
+                   LiveAccessibility.elements(in: presented.view).contains(where: { $0.label == "Try Recap Cloud" }) {
+                    secondView = presented.view; break
+                }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            let shown = try XCTUnwrap(secondView, "The pending invitation link must open after the first sheet closes.")
+            let nodes = LiveAccessibility.elements(in: shown)
+            XCTAssertTrue(nodes.contains { $0.label == "Join the Free Test" && $0.isButton })
+            let back = try XCTUnwrap(nodes.first { $0.label == "Back" && $0.isButton })
+            XCTAssertTrue(LiveAccessibility.activate(back))
+            try await Task.sleep(for: .milliseconds(350))
+            let field = try XCTUnwrap(LiveAccessibility.elements(in: shown).first {
+                $0.identifier == "hosted.invitation.code" || $0.label == "Invitation code"
+            })
+            XCTAssertEqual(field.object.accessibilityValue, "Second-Code")
+        }
+    }
 }
