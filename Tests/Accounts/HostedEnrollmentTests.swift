@@ -226,6 +226,24 @@ import XCTest
         XCTAssertTrue(f.remote.ended.isEmpty)
     }
 
+    func testLegacyHostedSessionSignsOutAtMembershipOrigin() async throws {
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
+        let items = FakeArchiveSecItems()
+        let session = AccountSession(token: "legacy-hosted-token", accountID: "fixture-account", appleUser: "fixture-user", created: false)
+        try AccountSessionStore(items: items).save(session)
+        try HostedCloudMembershipStore(items: items).save(HostedCloudMembership(origin: configuration.origin, session: session,
+                                                                                 joinedAt: 1, active: true))
+        let personal = FakeAccountTransport()
+        let hosted = FakeAccountTransport()
+        let model = AccountCoordinator(database: try RecapDatabase(path: ":memory:"), sessions: AccountSessionStore(items: items),
+                                       profileKeys: KeychainStore(secItems: items), transport: personal, apple: FakeAccountApple(),
+                                       defaults: UserDefaults(suiteName: "hosted-" + UUID().uuidString)!,
+                                       hostedMembership: HostedCloudMembershipStore(items: items), hostedTransport: { _ in hosted })
+        await model.signOut()
+        XCTAssertEqual(hosted.ended, ["legacy-hosted-token"])
+        XCTAssertTrue(personal.ended.isEmpty)
+    }
+
     @MainActor private struct Fixture {
         let db: RecapDatabase
         let items = FakeArchiveSecItems()
