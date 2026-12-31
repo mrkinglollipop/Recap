@@ -336,3 +336,37 @@ def test_marked_duplicate_begin_and_complete_summaries_carry_error_and_pause(env
     job = duplicate.json()['segment']['jobs'][0]
     assert job['state'] == 'failed' and job['error'] == 'audio-too-long'
     assert 'hosted_pause' not in job
+
+
+def test_marked_hosted_audio_round_trip_without_provider(tmp_path):
+    from test_processing_end_to_end import FRAMES, World, capture, run_job
+
+    world = World(tmp_path, None, hosted_enabled=True, hosted_budget_microusd=1)
+    h = world.h
+    with h.client() as client:
+        world.client = client
+        a = h.account()
+        enrolled(h, a)
+        start = h.clock.now_ms() + 1
+        end = start + FRAMES * 20
+        seg, data = uid(), capture(start=start)
+        upload = marked_upload(client, a, seg, data, end_ms=end)
+        job = upload['job']['job_id']
+        scope = scope_of(h, a)
+        run_job(world, hosted_speech_loader=world.models.speech())
+        feed = client.get('/v1/processing/jobs', headers=mheaders(a))
+        assert [(j['job_id'], j['state']) for j in feed.json()['jobs']] == [(job, 'done')]
+        result = client.get(f'/v1/processing/jobs/{job}/result', headers=mheaders(a))
+        assert result.status_code == 200, result.text
+        assert result.json()['segment_uid'] == seg
+        assert 'Hello' in ' '.join(piece['text'] for piece in result.json()['pieces'])
+        ack = client.post(f'/v1/processing/jobs/{job}/ack', json={'outcome': 'applied'}, headers=mheaders(a))
+        assert ack.status_code == 200, ack.text
+        assert world.audio(scope, seg) == data
+        assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(0, 0)]
+
+        forget = {'forgets': [{'forget_id': 'round-trip', 'segment_uid': seg, 'start_ms': start, 'end_ms': end}]}
+        erased = client.post('/v1/processing/forgets', json=forget, headers=mheaders(a))
+        assert erased.status_code == 200, erased.text
+        assert erased.json()['forgets'][0]['state'] == 'done'
+        assert world.audio(scope, seg) is None
