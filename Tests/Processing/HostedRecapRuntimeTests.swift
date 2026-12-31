@@ -571,7 +571,7 @@ import Security
         let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
         try sandbox.join(joinedAt: t0 - 1_000)
         let job = try XCTUnwrap(try fixture.jobs(conversation).first)
-        try fixture.database.queue.write { db in
+        try await fixture.database.queue.write { db in
             try db.execute(sql: "UPDATE job SET route='batch' WHERE id=?", arguments: [job.id])
         }
         fixture.queue.batchRouteLive = { _ in false }
@@ -592,7 +592,7 @@ import Security
         let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
         try sandbox.join(joinedAt: t0 - 1_000)
         let job = try XCTUnwrap(try fixture.jobs(conversation).first)
-        try fixture.database.queue.write { db in
+        try await fixture.database.queue.write { db in
             try db.execute(sql: "UPDATE job SET route='batch' WHERE id=?", arguments: [job.id])
         }
         let ownership = HostedOwnership(queue: fixture.queue, configuration: sandbox.configuration,
@@ -627,7 +627,7 @@ import Security
         messages[last]["content"] = (messages[last]["content"] as? String ?? "") + "\nCALENDAR: \"Fixture\" 9:00-10:00"
         object["messages"] = messages
         let calendarBody = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
-        try fixture.database.queue.write { db in
+        try await fixture.database.queue.write { db in
             try db.execute(sql: "UPDATE job SET request_body=? WHERE id=?", arguments: [calendarBody, jobID])
         }
         let scope = HostedJobScope(origin: sandbox.configuration.origin, accountID: "fixture-account")
