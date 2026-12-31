@@ -304,6 +304,48 @@ import GRDB
         XCTAssertNotNil(try fixture.queue.hostedNeed(forHostedID: successor.id))
     }
 
+    func testClosedTerminalOutboxRecordFinishesQueueTransitionOnReconcile() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+        try sandbox.join(joinedAt: t0 - 1_000)
+        let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+        let hostedID = UUID()
+        let limit = HostedCloudUsage.RequestLimit(maxBodyBytes: 1_000_000, maxPartBytes: 524_288,
+                                                  maxInputTokens: 131_072, maxOutputTokens: 65_536, maxParts: 64)
+        _ = try XCTUnwrap(try fixture.queue.prepareHosted(job, limits: limit, hostedID: hostedID, gate: { _ in true }))
+        let scope = HostedJobScope(origin: sandbox.configuration.origin, accountID: "fixture-account")
+        let stored = try await sandbox.jobs.prepare(scope: scope, target: HostedJobTarget(key: "extract:\(job.target)", version: job.generation),
+                                                    kind: .recap, body: Data("{}".utf8), id: hostedID)
+        try await sandbox.jobs.close(stored.id, scope: scope, terminalFailure: "fixture-terminal")
+        await sandbox.runtime.reconcile()
+        let row = try XCTUnwrap(try fixture.jobs(conversation).first)
+        XCTAssertEqual(row.state, "failed")
+        XCTAssertEqual(row.error, "fixture-terminal")
+        let mappings = try fixture.rows("SELECT key FROM setting WHERE key LIKE 'hosted.%'", [])
+        XCTAssertTrue(mappings.isEmpty)
+    }
+
+    func testInvalidHostedResultAcknowledgesDiscardedAndFailsRows() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        server.invalidResult = true
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+        try sandbox.join(joinedAt: t0 - 1_000)
+        let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+        _ = await sandbox.runtime.submit(job, settings: { fixture.settings })
+        fixture.now += 31_000
+        await sandbox.runtime.reconcile()
+        let row = try XCTUnwrap(try fixture.jobs(conversation).first)
+        XCTAssertEqual(row.state, "failed")
+        XCTAssertEqual(row.error, "hosted_invalid_result")
+        XCTAssertEqual(server.ackOutcomes, ["discarded"])
+        let mappings = try fixture.rows("SELECT key FROM setting WHERE key LIKE 'hosted.%'", [])
+        XCTAssertTrue(mappings.isEmpty)
+    }
+
     @MainActor private final class Sandbox {
         let configuration: HostedCloudConfiguration
         let membership: HostedCloudMembershipStore
@@ -336,6 +378,7 @@ final class FakeHostedServer: AccountHTTPTransport, @unchecked Sendable {
     var putBehavior: PutBehavior = .normal
     var lookupBehavior: LookupBehavior = .normal
     var terminalFailure: String?
+    var invalidResult = false
     var transientFailure: String?
     var putIDs: [String] = []
     var putRequests: [URLRequest] = []
@@ -403,6 +446,9 @@ final class FakeHostedServer: AccountHTTPTransport, @unchecked Sendable {
             }
             if method == "GET", pieces.count == 6, pieces[4] == "result", pieces[5] == "1" {
                 guard let job = jobs[id], job.state == "ready" else { return capped(request, status: 409, body: #"{"error":"result-not-ready"}"#) }
+                if invalidResult {
+                    return capped(request, status: 200, body: #"{"choices":[{"message":{"content":""},"finish_reason":"stop"}]}"#)
+                }
                 let escaped = String(decoding: try JSONEncoder().encode(job.result), as: UTF8.self)
                 return capped(request, status: 200, body: #"{"choices":[{"message":{"content":\#(escaped)},"finish_reason":"stop"}]}"#)
             }
