@@ -88,6 +88,8 @@ final class OwnerJournal {
         let segmentUID: String, start: Int64, end: Int64, chosenStart: Int64, chosenEnd: Int64
         /// Owner cut points inside a line the forget kept a side of; empty in older rows.
         var cuts: [Int64] = []
+        var custodyLegacyUID: String?
+        var custodyStart: Int64?
     }
 
     static func ranges(_ payload: String) -> [JournalRange] {
@@ -99,13 +101,19 @@ final class OwnerJournal {
             let chosenStart = (range["chosen_start"] as? NSNumber)?.int64Value ?? start
             let chosenEnd = (range["chosen_end"] as? NSNumber)?.int64Value ?? end
             let cuts = (range["cuts"] as? [NSNumber])?.map(\.int64Value) ?? []
-            return JournalRange(segmentUID: uid, start: start, end: end, chosenStart: chosenStart, chosenEnd: chosenEnd, cuts: cuts)
+            return JournalRange(segmentUID: uid, start: start, end: end, chosenStart: chosenStart, chosenEnd: chosenEnd, cuts: cuts,
+                                custodyLegacyUID: range["custody_legacy_uid"] as? String,
+                                custodyStart: (range["custody_start_ms"] as? NSNumber)?.int64Value)
         }
     }
 
     static func journalAnchors(_ db: Database) throws -> [ForgetSteps.JournalAnchor] {
         try String.fetchAll(db, sql: "SELECT payload FROM owner_action WHERE kind='forget' ORDER BY id").flatMap { payload in
-            ranges(payload).map { ForgetSteps.JournalAnchor(segmentUID: $0.segmentUID, start: min($0.start, $0.chosenStart), end: max($0.end, $0.chosenEnd)) }
+            ranges(payload).flatMap { range in
+                ([range.segmentUID] + [range.custodyLegacyUID].compactMap { $0 }).map {
+                    ForgetSteps.JournalAnchor(segmentUID: $0, start: min(range.start, range.chosenStart), end: max(range.end, range.chosenEnd))
+                }
+            }
         }
     }
 
@@ -116,7 +124,8 @@ final class OwnerJournal {
         guard !ranges.isEmpty else { return true }  // nothing to apply; the row carries no range
         var resolved = true
         for range in ranges {
-            guard let segmentID = try Int64.fetchOne(db, sql: "SELECT id FROM segment WHERE uid=?", arguments: [range.segmentUID]) else {
+            guard let segmentID = try CustodyRecordingIdentity.segmentID(db, uid: range.segmentUID)
+                    ?? CustodyRecordingIdentity.repairPathless(db, uid: range.segmentUID, legacyUID: range.custodyLegacyUID, start: range.custodyStart) else {
                 resolved = false; continue
             }
             let chosenStart = range.chosenStart, chosenEnd = max(range.chosenEnd, range.chosenStart + 1)
@@ -288,7 +297,7 @@ final class OwnerJournal {
             let sources = Self.sources(payload)
             // A source inside a forgotten range: the item is gone for good (flow 13 step 4).
             for source in sources {
-                guard let segment = try Int64.fetchOne(db, sql: "SELECT id FROM segment WHERE uid=?", arguments: [source.segmentUID]) else { continue }
+                guard let segment = try CustodyRecordingIdentity.segmentID(db, uid: source.segmentUID) else { continue }
                 if try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM forgotten_range WHERE segment_id=? AND start_time<? AND ?<end_time)",
                                      arguments: [segment, max(source.end, source.start + 1), source.start])! { return try settleHandoff(db, kind, payload, row, itemID: nil, uid: uid, text: "") }
             }
@@ -337,7 +346,7 @@ final class OwnerJournal {
         guard db.changesCount > 0 else { return true }
         let handoff = db.lastInsertedRowID
         for source in Self.sources(payload) {
-            guard let segment = try Int64.fetchOne(db, sql: "SELECT id FROM segment WHERE uid=?", arguments: [source.segmentUID]) else { continue }
+            guard let segment = try CustodyRecordingIdentity.segmentID(db, uid: source.segmentUID) else { continue }
             try db.execute(sql: "INSERT OR IGNORE INTO handoff_source(handoff_id,segment_id,start_time,end_time) VALUES(?,?,?,?)",
                            arguments: [handoff, segment, source.start, source.end])
         }
@@ -381,7 +390,7 @@ final class OwnerJournal {
     private func resolve(_ db: Database, _ sources: [Source]) throws -> [Int64]? {
         var ids: [Int64] = []
         for source in sources {
-            guard let id = try Int64.fetchOne(db, sql: "SELECT id FROM segment WHERE uid=?", arguments: [source.segmentUID]) else { return nil }
+            guard let id = try CustodyRecordingIdentity.segmentID(db, uid: source.segmentUID) else { return nil }
             ids.append(id)
         }
         return ids.isEmpty ? nil : ids

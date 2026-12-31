@@ -266,6 +266,7 @@ enum TranscriptCorrections {
     }
 
     private static func replayRow(_ db: Database, change: [String: Any], segmentUID: String, start: Double) throws -> Row? {
+        guard let segment = try CustodyRecordingIdentity.segmentID(db, uid: segmentUID) else { return nil }
         if let conversationStart = (change["conversation_start"] as? NSNumber)?.int64Value {
             // After a Separate inside a chunk the left side's span can still reach past the cut, so
             // the side starting latest at the journaled start is the one the correction was made in.
@@ -275,9 +276,9 @@ enum TranscriptCorrections {
                 JOIN conversation c ON (s.import_id IS NOT NULL AND c.import_id=s.import_id)
                   OR (s.import_id IS NULL AND c.import_id IS NULL
                       AND c.start_time<=? AND c.end_time>?)
-                WHERE c.state<>'merged' AND s.uid=? AND tc.start_time=?
+                WHERE c.state<>'merged' AND s.id=? AND tc.start_time=?
                 ORDER BY c.start_time DESC, c.id LIMIT 1
-                """, arguments: [conversationStart, conversationStart, segmentUID, start])
+                """, arguments: [conversationStart, conversationStart, segment, start])
         }
         return try Row.fetchOne(db, sql: """
                     SELECT tc.id,tc.text,c.id AS conversation_id FROM transcript_chunk tc
@@ -286,8 +287,8 @@ enum TranscriptCorrections {
                       OR (c.import_id IS NULL AND s.import_id IS NULL
                           AND CAST(round(tc.start_time*1000) AS INTEGER)>=c.start_time
                           AND CAST(round(tc.start_time*1000) AS INTEGER)<=c.end_time)
-                    WHERE c.state<>'merged' AND s.uid=? AND tc.start_time=? ORDER BY c.id LIMIT 1
-                    """, arguments: [segmentUID, start])
+                    WHERE c.state<>'merged' AND s.id=? AND tc.start_time=? ORDER BY c.id LIMIT 1
+                    """, arguments: [segment, start])
     }
 
     private struct Chunk {

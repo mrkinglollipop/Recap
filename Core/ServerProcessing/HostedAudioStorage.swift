@@ -102,7 +102,9 @@ enum HostedAudioStorage {
     }
 
     static func owesForget(_ db: Database, target: Destination) throws -> Bool {
-        try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM hosted_audio_forget WHERE origin=? AND account=?)",
+        try Bool.fetchOne(db, sql: """
+            SELECT EXISTS(SELECT 1 FROM hosted_audio_forget WHERE origin=? AND account=? AND recap_accepts_forget_uid(segment_uid))
+            """,
                           arguments: [target.origin, target.account]) == true
     }
 
@@ -110,7 +112,7 @@ enum HostedAudioStorage {
         let batch = try await database.queue.read { db in
             try Row.fetchAll(db, sql: """
                 SELECT forget_id,segment_uid,start_ms,end_ms FROM hosted_audio_forget
-                WHERE origin=? AND account=? ORDER BY pending,rowid LIMIT ?
+                WHERE origin=? AND account=? AND recap_accepts_forget_uid(segment_uid) ORDER BY pending,rowid LIMIT ?
                 """, arguments: [target.origin, target.account, ServerForgetOutbox.batch]).map {
                 ServerProcessingWire.Forget(forgetId: $0["forget_id"], segmentUid: $0["segment_uid"],
                                             startMs: $0["start_ms"], endMs: $0["end_ms"])

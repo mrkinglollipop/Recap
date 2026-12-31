@@ -26,6 +26,7 @@ final class RecapDatabase {
         configuration.prepareDatabase { db in
             try db.execute(sql: "PRAGMA secure_delete = ON")
             db.add(function: ServerFirstRecapPilot.function(firstRecapAdmission))
+            db.add(function: ServerForgetOutbox.wireUIDFunction)
             try Self.protectDatabaseFiles(path: path)
             if let onStatement { db.trace { onStatement($0.description) } }
         }
@@ -1338,6 +1339,7 @@ final class RecapDatabase {
         migrator.registerMigration("pendant-rest-tail") { db in
             try db.execute(sql: "ALTER TABLE pendant_backlog ADD COLUMN rest_until INTEGER")
         }
+        migrator.registerMigration(CustodyRecordingIdentity.migration) { try CustodyRecordingIdentity.migrate($0) }
         if let migration { try migrator.migrate(opened, upTo: migration) } else { try migrator.migrate(opened) }
         // R38 (P10): before anything else touches the database. Never fails the open.
         openReport = Self.overwriteDeletedText(opened)

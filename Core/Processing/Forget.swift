@@ -1029,11 +1029,20 @@ final class ForgetSteps {
     /// The forget journal row: `{"ranges":[{"chosen_end","chosen_start","end_time","segment_uid","start_time"}]}`,
     /// sorted keys, no text; `start_time`/`end_time` is the hull (R106). `item_uid` NULL, `replayed_at = at`.
     static func journalForget(_ db: Database, hulls: [ForgottenHull], cuts: [Int64: [Int64]] = [:], uid: String, at: Int64) throws {
-        let ranges: [[String: Any]] = hulls.map { hull in
+        let ranges: [[String: Any]] = try hulls.map { hull in
             var range: [String: Any] = ["segment_uid": hull.segmentUID, "start_time": hull.start, "end_time": hull.end,
                                         "chosen_start": hull.chosenStart, "chosen_end": hull.chosenEnd]
             // The owner cuts inside a line this forget kept a side of (step 1).
             if let points = cuts[hull.id], !points.isEmpty { range["cuts"] = points }
+            // A snapshot that had already cleared audio_path before the UID repair only
+            // knows the old suffix. Give it a checked way to apply a newer Forget too.
+            if let row = try Row.fetchOne(db, sql: """
+                SELECT custody_legacy_uid,CAST(round(start_time*1000) AS INTEGER) AS start_ms
+                FROM segment WHERE id=? AND custody_legacy_uid IS NOT NULL
+                """, arguments: [hull.segmentID]) {
+                range["custody_legacy_uid"] = row["custody_legacy_uid"] as String
+                range["custody_start_ms"] = row["start_ms"] as Int64
+            }
             return range
         }
         let payload = String(decoding: try JSONSerialization.data(withJSONObject: ["ranges": ranges], options: [.sortedKeys]), as: UTF8.self)
@@ -1050,7 +1059,15 @@ final class ForgetSteps {
         let names = Set(names.map { $0.lowercased() }.filter { !$0.isEmpty })
         let titles = Set(titles.map { $0.lowercased() }.filter { !$0.isEmpty })
         let made = Set(madeItems)
-        let anchors = anchors.filter { !$0.segmentUID.isEmpty }
+        let anchors = try anchors.filter { !$0.segmentUID.isEmpty }.flatMap { anchor -> [JournalAnchor] in
+            // A pre-repair journal may quote the old UID even if this Forget used the UUID.
+            guard let id = try CustodyRecordingIdentity.segmentID(db, uid: anchor.segmentUID),
+                  let row = try Row.fetchOne(db, sql: "SELECT uid,custody_legacy_uid FROM segment WHERE id=? AND custody_legacy_uid IS NOT NULL", arguments: [id])
+            else { return [anchor] }
+            let uid: String = row["uid"], legacy: String = row["custody_legacy_uid"]
+            let alias = anchor.segmentUID == uid ? legacy : uid
+            return [anchor, JournalAnchor(segmentUID: alias, start: anchor.start, end: anchor.end)]
+        }
         guard !anchors.isEmpty || !names.isEmpty || !titles.isEmpty || !made.isEmpty else { return }
         for row in try Row.fetchAll(db, sql: "SELECT id,kind,payload FROM owner_action ORDER BY id") {
             let text: String = row["payload"]

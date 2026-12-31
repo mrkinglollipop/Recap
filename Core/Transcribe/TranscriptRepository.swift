@@ -126,6 +126,7 @@ final class TranscriptRepository {
         let components = path.split(separator: "/")
         let external = components.first == "audio" && components.dropFirst().first == "external"
         let uid = external && components.count == 4 ? String(components[2]) : nil
+        let custody = CustodyRecordingIdentity(path: path)
         if external {
             guard let uid, try database.queue.read({ try Bool.fetchOne($0, sql: "SELECT EXISTS(SELECT 1 FROM outside_import WHERE uid=? AND state IN ('converting','ready'))", arguments: [uid])! }) else { return }
         }
@@ -144,7 +145,19 @@ final class TranscriptRepository {
             let inserted = try database.queue.write { db -> Bool in
                 if let uid {
                     try db.execute(sql: "INSERT OR IGNORE INTO segment(start_time,end_time,audio_path,import_id) SELECT ?,?,?,id FROM outside_import WHERE uid=? AND state IN ('converting','ready')", arguments: [Double(reader.startUnixMilliseconds)/1000,Double(end)/1000,path,uid])
-                } else { try db.execute(sql: "INSERT OR IGNORE INTO segment(start_time,audio_path) VALUES(?,?)", arguments: [Double(reader.startUnixMilliseconds)/1000,path]) }
+                } else if let custody {
+                    try db.execute(sql: "INSERT OR IGNORE INTO segment(start_time,audio_path,uid,custody_legacy_uid) VALUES(?,?,?,?)",
+                                   arguments: [Double(reader.startUnixMilliseconds)/1000,path,custody.uid,custody.legacyUID])
+                    if db.changesCount == 1 {
+                        let id = db.lastInsertedRowID
+                        if try custody.protectNewSegment(db, id: id), rewriteAfterCommit {
+                            db.afterNextTransaction(onCommit: { [rewriter] _ in rewriter.schedule(segmentID: id) })
+                        }
+                    }
+                } else {
+                    try db.execute(sql: "INSERT OR IGNORE INTO segment(start_time,audio_path) VALUES(?,?)",
+                                   arguments: [Double(reader.startUnixMilliseconds)/1000,path])
+                }
                 guard let id = try Int64.fetchOne(db, sql: "SELECT id FROM segment WHERE audio_path=?", arguments: [path]) else { return false }
                 try db.execute(sql: "INSERT OR IGNORE INTO transcription_progress(segment_id) VALUES(?)", arguments: [id])
                 if historical { historicalID = id }
