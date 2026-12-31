@@ -174,7 +174,7 @@ def replace_open(conn, account_id, segment_uid, upload_id, generation, now_ms, *
     return made
 
 
-def release(conn, account_id, job_id, reason, now_ms):
+def release(conn, account_id, job_id, reason, now_ms, *, hosted=False):
     """The phone takes the segment back (2.2). Returns `(outcome, job)`:
     - `not-found`: no such job in this account;
     - `done`: a result exists, the phone applies it instead (first finished wins);
@@ -192,6 +192,9 @@ def release(conn, account_id, job_id, reason, now_ms):
         return 'not-found', None
     if job['state'] == 'done':
         return 'done', job
+    if hosted and reason == 'lease-expired' and (
+            job['hosted_pause_error'] is not None or job['error'] == 'audio-too-long'):
+        return 'leased', job
     if job['state'] in TERMINAL:
         return 'released', job
     if job['hosted_pause_error'] is not None and reason == 'failed':

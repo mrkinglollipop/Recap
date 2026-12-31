@@ -338,6 +338,19 @@ def test_marked_duplicate_begin_and_complete_summaries_carry_error_and_pause(env
     assert 'hosted_pause' not in job
 
 
+@pytest.mark.parametrize('state,error', [('retry_wait', 'quota-exceeded'), ('failed', 'audio-too-long')])
+def test_marked_lease_expiry_cannot_release_a_hosted_limit(env, state, error):
+    h, client, a = env
+    enrolled(h, a)
+    job = marked_upload(client, a, uid(), opuslog(3000))['job']['job_id']
+    with db.transaction(h.config.database_path) as conn:
+        conn.execute('UPDATE processing_job SET state=?,error=?,hosted_pause_error=?,lease_expires_at=? WHERE job_id=?',
+                     (state, error, error if state == 'retry_wait' else None, h.clock.now_ms() - 100_000, job))
+    release = client.post(f'/v1/processing/jobs/{job}/release', json={'reason': 'lease-expired'}, headers=mheaders(a))
+    assert (release.status_code, release.json().get('error')) == (409, 'leased')
+    assert h.rows('SELECT state,error FROM processing_job WHERE job_id=?', (job,)) == [(state, error)]
+
+
 def test_marked_hosted_audio_round_trip_without_provider(tmp_path):
     from test_processing_end_to_end import FRAMES, World, capture, run_job
 

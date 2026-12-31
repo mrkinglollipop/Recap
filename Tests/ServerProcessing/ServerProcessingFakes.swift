@@ -11,6 +11,7 @@ final class FakeProcessingServer: ServerProcessingAPI {
     var down = false
     /// Only upload requests fail (a 507 `disk-low` while polls still answer).
     var uploadsDown = false
+    var beginRefusal: ServerProcessingError?
     var failJobsAfter: Int64?
     /// Only acknowledgements fail as "can't be reached".
     var ackDown = false
@@ -58,6 +59,7 @@ final class FakeProcessingServer: ServerProcessingAPI {
     func capabilities() async throws -> ServerProcessingWire.Capabilities { try gate("capabilities"); return capabilitiesAnswer }
     func beginUpload(segmentUID: String, manifest: ServerProcessingWire.Manifest, cellular: Bool) async throws -> ServerProcessingWire.UploadStatus {
         try gate("begin", upload: true)
+        if let beginRefusal { throw beginRefusal }
         if let uploadGate { await uploadGate() }
         if let known = manifests[manifest.uploadId], known != manifest { throw ServerProcessingError.answer(status: 409, code: "conflict") }
         manifests[manifest.uploadId] = manifest

@@ -143,7 +143,8 @@ final class ServerSegmentUploader {
                 $0.kind == "process" && (["queued", "running", "done", "retry_wait"].contains($0.state)
                     || hosted && $0.error == "audio-too-long")
             }
-            return open.map { .job(id: $0.jobId, state: $0.state, lease: nil, error: $0.error, pause: $0.hostedPause) } ?? .noJob
+            return open.map { .job(id: $0.jobId, state: $0.state, lease: hosted ? $0.leaseExpiresAt : nil,
+                                   error: $0.error, pause: $0.hostedPause) } ?? .noJob
         }
         var next = begun.upload.nextIndex ?? 0
         while next < manifest.chunkCount {

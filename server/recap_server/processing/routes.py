@@ -298,6 +298,7 @@ def _summary_job(job, hosted=False):
     out = {'job_id': job['job_id'], 'kind': job['kind'], 'state': job['state']}
     if hosted:
         out['error'] = job['error']
+        out['lease_expires_at'] = job['lease_expires_at']
         if job['hosted_pause_error'] is not None:
             out['hosted_pause'] = {'error': job['hosted_pause_error'],
                                    'reset_at_ms': job['hosted_pause_reset_at']}
@@ -908,8 +909,9 @@ def register(app, ctx):
             reason = _object(raw).get('reason')
             if reason not in queue.RELEASE_REASONS:
                 raise invalid('reason')
-            for account in _targets(conn, account, hosted=_hosted(request)):
-                outcome, job = queue.release(conn, account, job_id, reason, ctx.now())
+            hosted = _hosted(request)
+            for account in _targets(conn, account, hosted=hosted):
+                outcome, job = queue.release(conn, account, job_id, reason, ctx.now(), hosted=hosted)
                 if outcome != 'not-found':
                     return outcome, _answer(ctx, {'job': queue.view(job)})
             raise not_found()

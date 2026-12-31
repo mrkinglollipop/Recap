@@ -39,6 +39,7 @@ enum ServerProcessingWire {
         var jobId: String; var kind: String; var state: String
         var error: String? = nil
         var hostedPause: HostedPause? = nil
+        var leaseExpiresAt: Int64? = nil
     }
     struct SegmentForget: Decodable, Equatable { var forgetId: String?; var state: String }
     struct Segment: Decodable, Equatable {

@@ -101,6 +101,19 @@ final class HostedAudioEngineTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: f.url.path))
     }
 
+    func testAnExpiredLeaseDoesNotReleaseAKnownHostedLimit() async throws {
+        let f = try makeHosted()
+        _ = await f.engine.tick()
+        let job = try f.job()
+        f.server.event(job, "retry_wait", error: "quota-exceeded",
+                       hostedPause: .init(error: "quota-exceeded", resetAtMs: f.clock + 86_400_000))
+        f.advance(minutes: 45)
+        _ = await f.engine.tick()
+        XCTAssertNotNil(try f.engine.hostedAudioWait())
+        XCTAssertTrue(f.server.releases.isEmpty)
+        XCTAssertEqual(try f.chunkTexts(), [])
+    }
+
     func testFinishedHostedJobClearsPreviousLimitAndCanFallBackIfResultIsDown() async throws {
         let f = try makeHosted()
         _ = await f.engine.tick()
@@ -148,6 +161,33 @@ final class HostedAudioEngineTests: XCTestCase {
         _ = await f.engine.tick()
         XCTAssertEqual(try f.job(), job)
         XCTAssertEqual(f.server.uploadCalls, 3)
+    }
+
+    func testHostedLeaseExpiresWhenWorkerStopsButHTTPStillWorks() async throws {
+        let f = try makeHosted()
+        _ = await f.engine.tick()
+        let job = try f.job()
+        f.advance(minutes: 31)
+        _ = await f.engine.tick()
+        XCTAssertTrue(f.server.releases.isEmpty, "The lease grace period still applies.")
+        f.advance(minutes: 1)
+        _ = await f.engine.tick()
+        try await f.coordinator.catchUp()
+        XCTAssertEqual(f.server.releases.first?.job, job)
+        XCTAssertEqual(f.server.releases.first?.reason, "lease-expired")
+        XCTAssertEqual(try f.chunkEngines(), ["fake"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: f.url.path))
+    }
+
+    func testIncompatibleHostedUploadReturnsAudioToThePhone() async throws {
+        let f = try makeHosted()
+        f.server.beginRefusal = .answer(status: 426, code: "upgrade-required")
+        _ = await f.engine.tick()
+        try await f.coordinator.catchUp()
+        XCTAssertEqual(try f.chunkEngines(), ["fake"])
+        _ = await f.engine.tick()
+        XCTAssertEqual(f.server.uploadCalls, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: f.url.path))
     }
 
     func testHostedOutageLetsPhoneFinishAndLateResultDoesNotWriteTwice() async throws {

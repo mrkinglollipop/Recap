@@ -675,6 +675,8 @@ final class ServerProcessingEngine: @unchecked Sendable {
             canUseScope = try await featureReach.observe(.request, now: clock) {
                 try await api.capabilities().hostedAudioScope == true
             }
+        } catch let error as ServerProcessingError where error.meansUnavailable || error.status == 401 || error.status == 404 {
+            canUseScope = false
         } catch {
             try await hostedUsePhoneWhenUnreachable(scope: scope, feature: featureReach, upload: uploadReach,
                                                    jobs: jobsReach, result: resultReach)
@@ -747,7 +749,10 @@ final class ServerProcessingEngine: @unchecked Sendable {
                     try set(row.segment, "upload_failures=upload_failures+1,last_error='unreachable'")
                     break uploads
                 } catch let error as ServerProcessingError {
-                    if error.code == "segment-deleted" {
+                    if error.meansUnavailable || error.status == 401 {
+                        try takeBackLocally([row], reason: "hosted-unavailable")
+                        returnedToPhone = true
+                    } else if error.code == "segment-deleted" {
                         try set(row.segment, "state='phone',job_id=NULL,last_error='hosted-deleted'")
                         returnedToPhone = true
                     } else {
@@ -758,11 +763,24 @@ final class ServerProcessingEngine: @unchecked Sendable {
         }
         let open = try rows(Self.hostedWork + " AND sp.job_id IS NOT NULL", hosted: scope)
         if !open.isEmpty {
-            _ = await step {
+            do {
                 try await self.poller.poll(api: api, account: "hosted:" + scope.key, mode: .serverFallback,
                                            reachability: jobsReach, now: self.clock, hosted: scope,
                                            onReturned: { await self.hooksReturned() })
-                return false
+                if let offset = api.serverOffsetMilliseconds {
+                    let serverNow = clock() + offset
+                    let expired = try rows("sp.state IN ('queued','running')", hosted: scope).filter { row in
+                        !Self.isHostedLimit(row.error) && (row.lease.map { serverNow > $0 + Self.leaseGrace } ?? false)
+                    }
+                    returnedToPhone = try await takeBack(expired, api: api, reason: "lease-expired", reach: jobsReach)
+                        || returnedToPhone
+                }
+            } catch let error as ServerProcessingError where error.meansUnavailable || error.status == 401 {
+                let reclaim = open.filter { !Self.isHostedLimit($0.error) }
+                try takeBackLocally(reclaim, reason: "hosted-unavailable")
+                returnedToPhone = returnedToPhone || !reclaim.isEmpty
+            } catch {
+                // Reachability tracks genuine outages; transient feed errors keep the current owner.
             }
             if hostedMembership()?.active == true, try !onDeviceOnly() {
                 returnedToPhone = try await applyDone(api, mode: .serverFallback, reach: resultReach, hosted: scope) || returnedToPhone
