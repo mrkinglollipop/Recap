@@ -4,7 +4,7 @@ import Foundation
 /// Fixed messages: the address, credentials and the server's response never appear in errors.
 enum OwnModelError: Error, Equatable, LocalizedError {
     case invalidAddress, publicHTTP, unreachable, localNetworkDenied, authentication, wrongServer, noModels
-    case unavailable, contextLimit, invalidReply, doesNotUseTools, secureConnection, settingsUnavailable, outputLimit, textOnly, selectionChanged
+    case unavailable, contextLimit, invalidReply, doesNotUseTools, secureConnection, settingsUnavailable, outputLimit, textOnly, selectionChanged, privacyChanged
 
     var errorDescription: String? {
         switch self {
@@ -21,6 +21,7 @@ enum OwnModelError: Error, Equatable, LocalizedError {
         case .outputLimit: "This model stopped before its answer was complete."
         case .invalidReply: "This model didn’t return a usable answer. Choose another model or try again."
         case .doesNotUseTools: "This model doesn’t support the tools Ask needs. Choose another model."
+        case .privacyChanged: "Privacy settings changed before Ask could finish. Your question is saved; try again."
         case .selectionChanged: "Your model settings changed or aren’t available. Your question is saved; check AI settings and try again."
         case .settingsUnavailable: "Couldn’t save your model settings. Try again."
         case .secureConnection: "Recap couldn’t make a secure connection. Check the address and your computer’s certificate."

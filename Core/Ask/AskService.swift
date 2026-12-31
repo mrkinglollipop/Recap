@@ -250,12 +250,15 @@ struct AskService {
               let profile = try? selection.profile(), profile.id == id else {
             return try failOwnModel(exchange, error: .selectionChanged)
         }
+        let privacyIntervals = try read(Self.privacyIntervals)
         let request = try AskPrompt(database: database).request(question: question, scope: scope, threadID: exchange.threadID,
                                                                  excluding: exchange.id, screenHint: screenHint, ownModelSelection: id)
         let recapActions = AskRecapActions(database: database, defaults: defaults, keys: keys, onDeviceOnly: isOnDeviceOnly)
         let tools = AskTools(database: database, asks: asks, recapActions: recapActions, phoneActions: phoneActions, defaults: defaults)
-        let permitted: @Sendable () -> Bool = { [isOnDeviceOnly] in
-            !isOnDeviceOnly() && selection.id == id && (try? selection.profile()?.id) == id
+        let permitted: @Sendable () throws -> Bool = { [database, isOnDeviceOnly] in
+            guard !isOnDeviceOnly(), selection.id == id, (try? selection.profile()?.id) == id else { return false }
+            guard try database.queue.read(Self.privacyIntervals) == privacyIntervals else { throw OwnModelError.privacyChanged }
+            return true
         }
         let loop = OwnModelAskLoop(database: database, asks: asks, tools: tools, profile: profile,
                                    client: ownModelClient, permitsSend: permitted, progress: progress)
@@ -271,6 +274,15 @@ struct AskService {
         _ = try apply(.init(state: state, text: reply.text, refs: reply.refs, finalAttempt: reply.receipt),
                       exchange: exchange, engine: "cloud")
         return state
+    }
+
+    // A private interval can change while the model is preparing a tool call or an answer.
+    // Do not replay prompt history or tool output assembled under the older privacy state.
+    private static func privacyIntervals(_ db: Database) throws -> [String] {
+        try String.fetchAll(db, sql: """
+            SELECT start_time || ':' || COALESCE(end_time,'open') || ':' || private_level
+              FROM rule_processing_interval WHERE private_level IS NOT NULL ORDER BY start_time,end_time,private_level
+            """)
     }
 
     private func failOwnModel(_ exchange: ExchangeID, error: OwnModelError) throws -> AskToolLoop.State {
