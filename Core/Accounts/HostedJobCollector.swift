@@ -4,7 +4,7 @@ import Foundation
 /// applies validated results with a durable job-ID marker in its own transaction.
 actor HostedJobCollector {
     enum Need { case needed, obsolete, alreadyApplied }
-    enum Progress: Equatable { case pending, replacement(UUID), closed }
+    enum Progress: Equatable { case pending, replacement(UUID), closed, failed(String?) }
     private let store: HostedJobStore
     private let remote: any HostedJobRemote
     private var advancing: Set<UUID> = []
@@ -25,16 +25,25 @@ actor HostedJobCollector {
         let receipt: HostedJobReceipt
         if job.firstAttemptAt == nil {
             guard try await need(job) == .needed else { return try await close(job) }
-            guard let marked = try await store.beginSubmission(id, scope: scope, now: now) else { return .pending }
-            receipt = try await remote.submit(marked)
+            switch try await store.beginSubmission(id, scope: scope, now: now) {
+            case .started(let marked): receipt = try await remote.submit(marked)
+            case .backoff: return .pending
+            case .exhausted:
+                try await store.close(id, scope: scope)
+                return .failed("submission-exhausted")
+            }
         } else {
             do {
                 receipt = try await remote.lookup(job)
             } catch HostedJobClient.Failure.unknownHostedJob {
                 guard try await need(job) == .needed else { return try await discardPending(job) }
-                guard let marked = try await store.beginSubmission(id, scope: scope, now: now,
-                                                                    after: .unknownHostedJob) else { return .pending }
-                receipt = try await remote.submit(marked)
+                switch try await store.beginSubmission(id, scope: scope, now: now, after: .unknownHostedJob) {
+                case .started(let marked): receipt = try await remote.submit(marked)
+                case .backoff: return .pending
+                case .exhausted:
+                    try await store.close(id, scope: scope)
+                    return .failed("submission-exhausted")
+                }
             }
         }
         try await store.accepted(id, scope: scope)

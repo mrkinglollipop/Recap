@@ -11,8 +11,10 @@ final class HostedJobStoreTests: XCTestCase {
         let body = Data(#"{"kind":"recap", "requests":[{"messages":[{"role":"user","content":"Fixture"}]}]}"#.utf8)
         let store = HostedJobStore(root: root)
         let prepared = try await store.prepare(scope: scope, target: target, kind: .recap, body: body)
-        let sent = try await store.beginSubmission(prepared.id, scope: scope, now: 1000)
-        XCTAssertEqual(sent?.body, body)
+        guard case .started(let sent) = try await store.beginSubmission(prepared.id, scope: scope, now: 1000) else {
+            return XCTFail("The first submission must start.")
+        }
+        XCTAssertEqual(sent.body, body)
 
         let reopened = HostedJobStore(root: root)
         let pending = try await reopened.pendingIDs(scope: scope)
@@ -21,12 +23,14 @@ final class HostedJobStoreTests: XCTestCase {
         XCTAssertEqual(recovered.id, prepared.id)
         XCTAssertEqual(recovered.firstAttemptAt, 1000)
         let blind = try await reopened.beginSubmission(prepared.id, scope: scope, now: 100_000)
-        XCTAssertNil(blind, "After a kill, lookup comes before another submission.")
+        XCTAssertEqual(blind, .backoff, "After a kill, lookup comes before another submission.")
         let unrelated = try await reopened.beginSubmission(prepared.id, scope: scope, now: 100_000, after: .otherFailure)
-        XCTAssertNil(unrelated)
-        let retry = try await reopened.beginSubmission(prepared.id, scope: scope, now: 100_000, after: .unknownHostedJob)
-        XCTAssertEqual(retry?.id, prepared.id)
-        XCTAssertEqual(retry?.body, body)
+        XCTAssertEqual(unrelated, .backoff)
+        guard case .started(let retry) = try await reopened.beginSubmission(prepared.id, scope: scope, now: 100_000, after: .unknownHostedJob) else {
+            return XCTFail("A proper API absence allows the same-ID retry.")
+        }
+        XCTAssertEqual(retry.id, prepared.id)
+        XCTAssertEqual(retry.body, body)
     }
 
     func testAReplayIsBoundedInTimeAndCountAndDoesNotCrossAccounts() async throws {
@@ -38,22 +42,27 @@ final class HostedJobStoreTests: XCTestCase {
         let store = HostedJobStore(root: root)
         let job = try await store.prepare(scope: scope, target: .init(key: "day-1", version: "revision-1"), kind: .summary, body: Data("{}".utf8))
         let t: Int64 = 1000
-        let first = try await store.beginSubmission(job.id, scope: scope, now: t)
-        XCTAssertNotNil(first)
-        let wrong = try await store.beginSubmission(job.id, scope: other, now: t + 60_000, after: .unknownHostedJob)
-        XCTAssertNil(wrong)
+        guard case .started = try await store.beginSubmission(job.id, scope: scope, now: t) else {
+            return XCTFail("The first submission must start.")
+        }
+        if case .started = try await store.beginSubmission(job.id, scope: other, now: t + 60_000, after: .unknownHostedJob) {
+            XCTFail("Another account must not start or replay this job.")
+        }
         let tooEarly = try await store.beginSubmission(job.id, scope: scope, now: t + 100, after: .unknownHostedJob)
-        XCTAssertNil(tooEarly)
+        XCTAssertEqual(tooEarly, .backoff)
         for attempt in 1...3 {
-            let retry = try await store.beginSubmission(job.id, scope: scope, now: t + Int64(attempt) * 300_000, after: .unknownHostedJob)
-            XCTAssertNotNil(retry)
+            guard case .started = try await store.beginSubmission(job.id, scope: scope, now: t + Int64(attempt) * 300_000, after: .unknownHostedJob) else {
+                return XCTFail("Attempt \(attempt) must start.")
+            }
         }
         let capped = try await store.beginSubmission(job.id, scope: scope, now: t + 2_000_000, after: .unknownHostedJob)
-        XCTAssertNil(capped)
+        XCTAssertEqual(capped, .exhausted, "Four submissions without admission is terminal.")
         let expired = try await store.prepare(scope: scope, target: .init(key: "day-2", version: "revision-1"), kind: .summary, body: Data("{}".utf8))
-        _ = try await store.beginSubmission(expired.id, scope: scope, now: t)
+        guard case .started = try await store.beginSubmission(expired.id, scope: scope, now: t) else {
+            return XCTFail("The first submission must start.")
+        }
         let afterDeadline = try await store.beginSubmission(expired.id, scope: scope, now: t + 7 * 86_400_000, after: .unknownHostedJob)
-        XCTAssertNil(afterDeadline)
+        XCTAssertEqual(afterDeadline, .exhausted, "Seven days without admission is terminal.")
     }
 
     func testReplacementIsOncePerUnreadCurrentResultForEitherKind() async throws {

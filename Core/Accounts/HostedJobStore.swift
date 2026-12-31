@@ -15,7 +15,7 @@ enum HostedJobKind: String, Codable { case recap, summary }
 enum HostedJobState: String, Codable { case queued, sending, uncertain, ready, failed, acknowledged, expired, cancelled }
 enum HostedJobOutcome: String, Codable { case applied, discarded }
 
-struct HostedStoredJob: Codable {
+struct HostedStoredJob: Codable, Equatable {
     let id: UUID
     let scope: HostedJobScope
     let target: HostedJobTarget
@@ -36,6 +36,7 @@ struct HostedStoredJob: Codable {
 actor HostedJobStore {
     enum Failure: Error { case conflictingBody }
     enum Lookup { case unknownHostedJob, otherFailure }
+    enum Submission: Equatable { case started(HostedStoredJob), backoff, exhausted }
 
     private static let retryWindow: Int64 = 7 * 86_400_000
     private static let maximumSubmissions = 4
@@ -67,19 +68,22 @@ actor HostedJobStore {
 
     /// Writes the attempt marker before returning bytes, even if this process stops before URLSession starts.
     /// After that boundary caller must look the job up. Only the contract-specific absence permits a replay.
-    func beginSubmission(_ id: UUID, scope: HostedJobScope, now: Int64, after lookup: Lookup? = nil) throws -> HostedStoredJob? {
+    /// Backoff is temporary; four attempts or seven days without admission is permanently exhausted.
+    func beginSubmission(_ id: UUID, scope: HostedJobScope, now: Int64, after lookup: Lookup? = nil) throws -> Submission {
         guard now >= 0, var job = try read(id, scope: scope), job.body != nil, !job.closed, !job.serverAccepted,
-              job.outcome == nil, job.submissionCount < Self.maximumSubmissions else { return nil }
+              job.outcome == nil else { return .backoff }
+        guard job.submissionCount < Self.maximumSubmissions else { return .exhausted }
         if let first = job.firstAttemptAt {
             guard lookup == .unknownHostedJob, let latest = job.latestAttemptAt,
-                  now >= first, now >= latest, now - first < Self.retryWindow,
-                  now - latest >= 15_000 << max(0, job.submissionCount - 1) else { return nil }
-        } else if lookup != nil { return nil }
+                  now >= first, now >= latest else { return .backoff }
+            guard now - first < Self.retryWindow else { return .exhausted }
+            guard now - latest >= 15_000 << max(0, job.submissionCount - 1) else { return .backoff }
+        } else if lookup != nil { return .backoff }
         job.firstAttemptAt = job.firstAttemptAt ?? now
         job.latestAttemptAt = now
         job.submissionCount += 1
         try save(job)
-        return job
+        return .started(job)
     }
 
     func accepted(_ id: UUID, scope: HostedJobScope) throws {

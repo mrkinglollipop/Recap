@@ -84,6 +84,30 @@ final class HostedJobCollectionTests: XCTestCase {
         XCTAssertEqual(remote.acknowledgements, [.applied, .applied])
     }
 
+    func testExhaustedSubmissionFailsTheJobAndClosesIt() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("HostedJobCollection-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let scope = HostedJobScope(origin: URL(string: "https://cloud.example.com")!, accountID: "fixture")
+        let store = HostedJobStore(root: file)
+        let job = try await store.prepare(scope: scope, target: .init(key: "recap-exhausted", version: "transcript-1"),
+                                          kind: .recap, body: Data("body".utf8))
+        guard case .started = try await store.beginSubmission(job.id, scope: scope, now: 1_000) else {
+            return XCTFail("The first submission must start.")
+        }
+        for (index, time) in [16_000, 50_000, 120_000].enumerated() {
+            guard case .started = try await store.beginSubmission(job.id, scope: scope, now: Int64(time), after: .unknownHostedJob) else {
+                return XCTFail("Attempt \(index + 2) must start.")
+            }
+        }
+        let remote = ExhaustedHostedRemote()
+        let result = try await HostedJobCollector(store: store, remote: remote).advance(
+            id: job.id, scope: scope, now: 500_000, need: { _ in .needed },
+            applyIfCurrentOnce: { _, _ in XCTFail("An exhausted job has no result to apply."); return .discarded })
+        XCTAssertEqual(result, .failed("submission-exhausted"))
+        XCTAssertFalse(try await store.pendingIDs(scope: scope).contains(job.id))
+        XCTAssertTrue(remote.submissions.isEmpty)
+    }
+
     private func assertLostConnection(_ error: any Error) {
         let failure = error as NSError
         XCTAssertEqual(failure.domain, NSURLErrorDomain)
@@ -109,6 +133,32 @@ private final class HostedLookupHTTP: AccountHTTPTransport {
         let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
                                                    headerFields: ["Content-Type": type]))
         return (Data(body.utf8), response)
+    }
+}
+
+private final class ExhaustedHostedRemote: HostedJobRemote {
+    var submissions: [UUID] = []
+
+    func submit(_ job: HostedStoredJob) async throws -> HostedJobReceipt {
+        submissions.append(job.id)
+        throw HostedJobClient.Failure.invalidResponse
+    }
+
+    func lookup(_ job: HostedStoredJob) async throws -> HostedJobReceipt {
+        throw HostedJobClient.Failure.unknownHostedJob
+    }
+
+    func result(_ job: HostedStoredJob, part: Int) async throws -> String {
+        XCTFail("An exhausted job has no result.")
+        return ""
+    }
+
+    func acknowledge(_ job: HostedStoredJob, outcome: HostedJobOutcome) async throws {
+        XCTFail("An exhausted job is not acknowledged.")
+    }
+
+    func cancel(_ job: HostedStoredJob) async throws {
+        XCTFail("An exhausted job is closed, not cancelled.")
     }
 }
 
