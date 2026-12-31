@@ -521,8 +521,26 @@ import Security
         let sandbox = try Sandbox(fixture: fixture, server: server)
         let conversation = try fixture.conversation([("The fixture week has a very busy schedule", t0, t0 + 5_000)])
         let long = String(repeating: "fixture detail ", count: 12)
-        let items = (0..<600).map { XItem(kind: "fact", text: "item \($0) " + long, chunks: ["c1"]) }
+        let items = (0..<120).map { XItem(kind: "fact", text: "item \($0) " + long, chunks: ["c1"]) }
         try fixture.extract(conversation, extraction(title: "Fixture week talk", gist: "Fixture gist", items: items))
+        let material = try await fixture.database.queue.read { db in
+            try RollupInputBuilder.collect(db, key: "2026-W46", timeZone: fixture.queue.store.timeZone)
+        }
+        let savedItemCount = try XCTUnwrap(material).items.count
+        XCTAssertGreaterThan(savedItemCount, 1)
+        let schema = try JSONDecoder().decode(ProviderJSON.self, from: Data(RollupContract.schema("week").utf8))
+        let framing = try HostedChatWire.framingTokens(system: RollupContract.prompt("week"),
+                                                       schemaName: RollupContract.schemaName("week"), schema: schema)
+        // Set the cap from persisted items, not the candidate count before extraction accepts and deduplicates them.
+        // Sixty bytes per item is below even the 20-character lines with their required metadata.
+        let limit = framing + savedItemCount * 20
+        var usage = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(FakeHostedServer.defaultUsageJSON.utf8)) as? [String: Any])
+        var limits = try XCTUnwrap(usage["request_limits"] as? [String: Any])
+        var summaryLimit = try XCTUnwrap(limits["summary"] as? [String: Any])
+        summaryLimit["max_input_tokens"] = limit
+        limits["summary"] = summaryLimit
+        usage["request_limits"] = limits
+        server.usageJSON = String(decoding: try JSONSerialization.data(withJSONObject: usage), as: UTF8.self)
         let scheduler = RollupScheduler(queue: fixture.queue, settings: { fixture.settings }, now: { fixture.now })
         XCTAssertTrue(try scheduler.requestWeek("2026-W46"))
         let week = try XCTUnwrap(try fixture.rows("SELECT * FROM job WHERE kind='week' AND target=?", ["2026-W46"])
@@ -540,10 +558,10 @@ import Security
         let formatBytes = try HostedChatWire.encodedByteCount(format)
         let estimate = HostedChatWire.inputTokenEstimate(system: RollupContract.prompt("week"), input: content,
                                                           responseFormatBytes: formatBytes)
-        XCTAssertLessThanOrEqual(estimate, 16_384)
-        XCTAssertLessThan(content.components(separatedBy: "\n").filter { $0.contains("item ") }.count, items.count)
+        XCTAssertLessThanOrEqual(estimate, limit)
+        XCTAssertLessThan(content.components(separatedBy: "\n").filter { $0.contains("item ") }.count, savedItemCount)
         XCTAssertTrue(content.contains("item "), "Trimming should keep some summary items.")
-        XCTAssertFalse(content.contains(long), "Remaining items must retain their shortened fields after trimming.")
+        XCTAssertFalse(content.contains(String(long.prefix(30))), "Remaining items must retain their shortened fields after trimming.")
         fixture.now += 31 * 60_000
         XCTAssertFalse(try scheduler.requestWeek("2026-W46"), "An unchanged trimmed summary must not buy another generation.")
         let current = try XCTUnwrap(try fixture.rows("SELECT desired,state FROM job WHERE generation=?", [week.generation]).first)

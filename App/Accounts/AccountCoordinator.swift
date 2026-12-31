@@ -28,9 +28,9 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
     /// Nil on a server chosen on the sign-in page: passkeys work only on the build's own domain.
     var passkeys: PasskeysModel? { canUseBundledPasskeys ? passkeyModel : nil }
     private var canUseBundledPasskeys: Bool {
-        guard serverHost == nil, AccountConfiguration.usesBundledServer else { return false }
-        do { return try hostedMembership.read().map { $0.origin == AccountConfiguration.bundledServerURL } ?? true }
-        catch { return false }
+        guard serverHost == nil, RecapServerChoice.state == .build else { return false }
+        let origin = session?.issuingOrigin ?? (try? hostedMembership.read())?.origin
+        return origin == nil || origin == AccountConfiguration.bundledServerURL
     }
     private var passkeyModel: PasskeysModel?
     /// The server chosen on the sign-in page, or nil for the build's own (RecapServerChoice).
@@ -105,9 +105,11 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
          passkeyAuthorization: (any PasskeyAuthorizing)? = nil, defaults: UserDefaults = .standard, archiveRoot: URL? = nil,
          restoreKeys: any AccountKeyStoring = AccountKeyStore(), restoreKeyTransport: any AccountKeyTransport = RecapAccountTransport(),
          recoveryServer: any RecoveryServer = RecapRecoveryServer(), restoreBackend: LinodeArchiveBackend? = nil,
-         hostedMembership: HostedCloudMembershipStore = HostedCloudMembershipStore(),
+         hostedMembership: HostedCloudMembershipStore? = nil,
          hostedTransport: ((URL) -> any AccountTransport)? = nil, now: @escaping () -> Date = Date.init) {
         self.hostedMembership = hostedMembership
+            ?? (sessions as? AccountSessionStore).map { HostedCloudMembershipStore(items: $0.items) }
+            ?? HostedCloudMembershipStore()
         self.hostedTransport = hostedTransport
         self.archiveRoot = archiveRoot
         self.restoreKeys = restoreKeys; self.restoreKeyTransport = restoreKeyTransport
@@ -127,7 +129,7 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
                                     apple: apple, signedOut: { [weak self] used in self?.serverEndedSession(token: used) }, now: now)
         }
         do {
-            session = try sessions.read()
+            session = try AccountConfiguration.savedSession(sessions: sessions, membership: self.hostedMembership)
             let profile = try database.queue.read { try Row.fetchOne($0, sql: "SELECT account_id FROM profile WHERE id=1") }
             resumeNeeded = session != nil && profile == nil
             let transfer = archiveRoot?.appendingPathComponent("archive/transfer-a8a")
@@ -236,7 +238,8 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
         defer { busy = false }
         do {
             // Leaving pauses hosted processing; it does not change the account's issuing server.
-            let origin = RecapServerChoice.state == .build ? try hostedMembership.read()?.origin : nil
+            let membership = RecapServerChoice.state == .build ? try? hostedMembership.read() : nil
+            let origin = membership?.origin
             let signInTransport: any AccountTransport = origin.map { hostedTransport?($0) ?? RecapAccountTransport(baseURL: $0) } ?? transport
             let nonce: AppleNonce
             do { nonce = try await signInTransport.nonce() }
@@ -561,7 +564,7 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
         if let origin = ending.issuingOrigin {
             return hostedTransport?(origin) ?? RecapAccountTransport(baseURL: origin)
         }
-        guard let membership = try hostedMembership.read(), membership.session.token == ending.token else { return transport }
+        guard let membership = try? hostedMembership.read(), membership.session.token == ending.token else { return transport }
         return hostedTransport?(membership.origin) ?? RecapAccountTransport(baseURL: membership.origin)
     }
     func signOut() async {
