@@ -54,7 +54,7 @@ struct AskToolLoop {
         let cost: ProviderCost
         let responseID: String?
     }
-    enum State { case answered, incomplete, cancelled, failed(ProviderError), hostedFailed(HostedAskFailure), exchangeGone }
+    enum State { case answered, incomplete, cancelled, failed(ProviderError), hostedFailed(HostedAskFailure), ownModelFailed(OwnModelError), exchangeGone }
     struct Outcome {
         let state: State
         let text: String

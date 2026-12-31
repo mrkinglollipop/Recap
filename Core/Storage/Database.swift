@@ -1364,6 +1364,11 @@ final class RecapDatabase {
             try db.execute(sql: "INSERT INTO own_model_run SELECT * FROM run; DROP TABLE run; ALTER TABLE own_model_run RENAME TO run")
             for object in objects { try db.execute(sql: object) }
         }
+        // Like hosted, a personal destination is marked separately; engine remains 'cloud'.
+        // The UUID identifies a configuration, never an address, model name or credential.
+        migrator.registerMigration("own-model-ask-exchanges") { db in
+            try db.execute(sql: "ALTER TABLE ask_exchange ADD COLUMN own_model_selection TEXT")
+        }
         if let migration { try migrator.migrate(opened, upTo: migration) } else { try migrator.migrate(opened) }
         // R38 (P10): before anything else touches the database. Never fails the open.
         openReport = Self.overwriteDeletedText(opened)

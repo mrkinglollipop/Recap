@@ -335,6 +335,7 @@ import UniformTypeIdentifiers
                 self.running = false
                 switch result {
                 case .failed(let error): self.message = error.errorDescription
+                case .ownModelFailed(let error): self.message = error.errorDescription
                 case .hostedFailed(let failure): self.hostedNotice = failure.notice
                 default: break
                 }

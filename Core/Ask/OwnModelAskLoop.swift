@@ -18,21 +18,30 @@ struct OwnModelAskLoop {
     let tools: AskTools
     let profile: OwnModelProfile
     let client: OwnModelClient
-    var permitsSend: @Sendable () -> Bool = { true }
+    var permitsSend: @Sendable () throws -> Bool = { true }
     var progress: @Sendable (AskToolLoop.Progress) async -> Void = { _ in }
+
+    static func errorDetail(_ error: OwnModelError) -> String? {
+        guard let data = try? JSONSerialization.data(withJSONObject: ["type": "own_model", "message": error.errorDescription ?? "Try again."])
+        else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
 
     func run(exchangeID: Int64, exchangeUID: String, request: AskWireRequest) async -> Reply {
         var state = AskTools.State(), text = "", steps: [AskActivity.Step] = []
         var prior: [OwnModelAskWire.Turn] = []
         var receipt: AskToolLoop.Receipt?
-        let client = client.gated(by: permitsSend)
+        let client = client.gated {
+            guard try permitsSend() else { throw OwnModelError.selectionChanged }
+            return true
+        }
 
         func outcome(_ result: State, receipt finished: AskToolLoop.Receipt? = nil) -> Reply {
             .init(state: result, text: text, refs: state.refs, receipt: finished)
         }
         func checkGate() throws {
             try Task.checkCancellation()
-            guard permitsSend() else { throw CancellationError() }
+            guard try permitsSend() else { throw OwnModelError.selectionChanged }
             let exists = try database.queue.read { db in
                 try Bool.fetchOne(db, sql: "SELECT 1 FROM ask_exchange WHERE id=? AND uid=? AND state='asking'",
                                   arguments: [exchangeID, exchangeUID]) == true
@@ -50,14 +59,9 @@ struct OwnModelAskLoop {
             return .init(id: id, usage: ProviderUsage(), cost: .init(microUSD: 0, source: .provider), responseID: nil)
         }
         func close(_ attempt: AskToolLoop.Receipt, state: AskStore.AttemptOutcome, error: OwnModelError? = nil) {
-            let detail = error.flatMap { error -> String? in
-                guard let data = try? JSONSerialization.data(withJSONObject: ["type": "own_model", "message": error.errorDescription ?? "Try again."])
-                else { return nil }
-                return String(decoding: data, as: UTF8.self)
-            }
             _ = try? database.queue.write { db in
                 try asks.closeAttempt(db, attemptID: attempt.id, outcome: state, usage: attempt.usage, cost: attempt.cost,
-                                      responseID: nil, errorDetail: detail)
+                                      responseID: nil, errorDetail: error.flatMap(Self.errorDetail))
             }
         }
         do {

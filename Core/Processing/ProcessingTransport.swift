@@ -426,6 +426,7 @@ actor ProcessingTransport {
     /// P7: the network path became satisfied. The redo sweep (only with the switch off and
     /// `settings` set, decision 12), then a pass.
     func networkSatisfied() async {
+        if ownModel.id != nil, !isOnDeviceOnly(), !deleted { try? queue.wakeOwnModel() }
         await sweepThenRun()
     }
 

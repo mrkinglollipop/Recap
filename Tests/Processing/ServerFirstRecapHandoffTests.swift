@@ -1545,6 +1545,9 @@ final class ServerFirstRecapHandoffTests: XCTestCase {
         switch provider {
         case .anthropic: return ClaudeProviderTests.response(content: [["type": "text", "text": content]])
         case .xai, .openai: return xai(content)
+        case .ownModel:
+            XCTFail("Personal models never create a server recap handoff")
+            throw OwnModelError.invalidReply
         case .openrouter, .google:
             return try JSONSerialization.data(withJSONObject: [
                 "id": "fixture", "choices": [["finish_reason": "stop", "message": ["content": content]]],
