@@ -667,3 +667,29 @@ def test_provider_length_cutoff_refunds_the_unit_and_reports_truncated(relay):
         assert _usage(client, owner)['recap']['used'] == 0
         assert _usage(client, owner)['recap']['reserved'] == 0
     assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(14, 0)]
+
+def test_send_total_deadline_returns_unconfirmed_while_transport_read_stalls(relay, monkeypatch):
+    import threading
+    import httpx
+    from recap_server import hosted_provider
+
+    h = relay()
+    upstream = hosted_provider.configured(h.config)
+    wire, _, _ = hosted_provider.prepare(REQUEST, hosted_provider.LIMITS['recap'])
+    started, release = threading.Event(), threading.Event()
+
+    def stalled(_request):
+        started.set()
+        release.wait(5)
+        return httpx.Response(200, json={
+            'choices': [{'finish_reason': 'stop', 'message': {'content': 'thank you'}}],
+            'usage': {'prompt_tokens': 1, 'completion_tokens': 1},
+        })
+
+    monkeypatch.setattr(hosted_provider, 'SEND_SECONDS', 0.05)
+    try:
+        reply = hosted_provider.send(upstream, wire, transport=httpx.MockTransport(stalled))
+        assert reply.error == 'send-unconfirmed'
+        assert started.is_set()
+    finally:
+        release.set()

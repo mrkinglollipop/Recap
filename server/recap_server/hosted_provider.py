@@ -2,8 +2,10 @@
 import hashlib
 import json
 import re
+import threading
 import time
 from dataclasses import dataclass, field
+from queue import Empty, Queue
 from urllib.parse import urlsplit
 
 import httpx
@@ -197,11 +199,7 @@ def http_timeout():
     return httpx.Timeout(SEND_SECONDS, connect=10)
 
 
-def send(upstream, body, *, kind='recap', transport=None):
-    """One bounded POST; a timeout is not evidence the provider didn't receive it."""
-    data = encode({'model': upstream.model, 'reasoning_effort': upstream.effort(kind), **json.loads(body)})
-    headers = {'Authorization': f'Bearer {upstream.key}', 'Content-Type': 'application/json',
-               'Accept': 'application/json', 'Accept-Encoding': 'identity'}
+def _send_once(upstream, data, headers, *, transport):
     deadline = time.monotonic() + SEND_SECONDS
     try:
         with httpx.Client(transport=transport, trust_env=False, follow_redirects=False,
@@ -220,3 +218,26 @@ def send(upstream, body, *, kind='recap', transport=None):
         return Reply(error='provider-refused', cost=0)
     except httpx.HTTPError:
         return Reply(error='send-unconfirmed')
+
+
+def send(upstream, body, *, kind='recap', transport=None):
+    """One bounded POST; an overall deadline is enforced even while a blocking read is stalled."""
+    data = encode({'model': upstream.model, 'reasoning_effort': upstream.effort(kind), **json.loads(body)})
+    headers = {'Authorization': f'Bearer {upstream.key}', 'Content-Type': 'application/json',
+               'Accept': 'application/json', 'Accept-Encoding': 'identity'}
+    result = Queue(maxsize=1)
+
+    def run():
+        try:
+            result.put((True, _send_once(upstream, data, headers, transport=transport)))
+        except BaseException as error:  # noqa: BLE001 - handed back to the caller's thread
+            result.put((False, error))
+
+    threading.Thread(target=run, name='hosted-relay-send', daemon=True).start()
+    try:
+        ok, value = result.get(timeout=SEND_SECONDS)
+    except Empty:
+        return Reply(error='send-unconfirmed')
+    if ok:
+        return value
+    raise value
