@@ -8,32 +8,41 @@ import AVFoundation
     private let defaults: AccountSettings
     private let keys: any ProviderKeyStoring
     private let client: CloudDictationClient
+    private let hosted: HostedCloudDictationPolicy
+    private let groqKeys: DictationKeyStore
     private let recorder = DictationRecorder()
     private var continuation: AsyncThrowingStream<AskDictationResult, Error>.Continuation?
     private var work: Task<Void, Never>?
     /// Longest single recording, so a forgotten mic cannot run (and be paid for) for long.
     static let maxSeconds = 120
-    init(defaults: AccountSettings = .standard, keys: any ProviderKeyStoring = KeyStore(), client: CloudDictationClient = CloudDictationClient()) {
+    init(defaults: AccountSettings = .standard, keys: any ProviderKeyStoring = KeyStore(),
+         client: CloudDictationClient = CloudDictationClient(),
+         hosted: HostedCloudDictationPolicy = HostedCloudDictationPolicy(),
+         groqKeys: DictationKeyStore = DictationKeyStore()) {
         self.defaults = defaults; self.keys = keys; self.client = client
+        self.hosted = hosted; self.groqKeys = groqKeys
+    }
+    /// Rechecks the privacy switch, hosted membership and personal choice/key whenever called.
+    func currentPlan() throws -> DictationPlan {
+        guard !defaults.bool(forKey: "processing.onDeviceOnly") else { throw DictationError.onDeviceOnly }
+        return try DictationChoice(defaults: defaults).plan(keys: keys, groqKeys: groqKeys,
+                                                            hostedRestriction: hosted.restrictsDictation)
     }
     func start() async throws -> AsyncThrowingStream<AskDictationResult, Error> {
-        guard !defaults.bool(forKey: "processing.onDeviceOnly") else { throw DictationError.onDeviceOnly }
-        let choice = DictationChoice(defaults: defaults)
-        let service = choice.service
-        guard let key = choice.key(for: service, keys: keys) else { throw DictationError.noKey(service.title) }
+        _ = try currentPlan()
         guard await AVAudioApplication.requestRecordPermission() else { throw DictationError.microphoneDenied }
         try recorder.start(limit: Self.maxSeconds) { [weak self] in Task { @MainActor in await self?.stop() } }
-        let model = choice.model(for: service)
         return AsyncThrowingStream { continuation in
             self.continuation = continuation
             continuation.onTermination = { [weak self] _ in Task { @MainActor in self?.work?.cancel(); self?.recorder.cancel() } }
-            // The recorder finishes when `stop()` is called; this task then sends the audio.
+            // The recorder finishes when `stop()` is called; this task then rechecks privacy and sends the audio.
             self.work = Task { [weak self] in
                 guard let self else { return }
                 let samples = await self.recorder.finished()
                 do {
                     guard samples.count > 8_000 else { throw DictationError.nothingHeard }
-                    let text = try await self.client.transcribe(samples, service: service, model: model, key: key)
+                    let plan = try self.currentPlan()
+                    let text = try await self.client.transcribe(samples, service: plan.service, model: plan.model, key: plan.key)
                     continuation.yield(.init(text: text, isFinal: true))
                     continuation.finish()
                 } catch { continuation.finish(throwing: error) }

@@ -325,10 +325,13 @@ struct HostedCloudLimitNotice: View {
 
 struct HostedCloudHomeNotice: View {
     @ObservedObject var model: HostedCloudUsageModel
+    var audioWait: ServerProcessingEngine.HostedAudioWait? = nil
     let viewUsage: () -> Void
 
     var body: some View {
-        if case .ready(let usage) = model.state, let notice = HostedCloudUsageNotice.make(from: usage) {
+        if let audioWait, let notice = HostedCloudUsageNotice.make(from: audioWait) {
+            Section { HostedCloudLimitNotice(notice: notice, viewUsage: viewUsage) }
+        } else if case .ready(let usage) = model.state, let notice = HostedCloudUsageNotice.make(from: usage) {
             Section { HostedCloudLimitNotice(notice: notice, viewUsage: viewUsage) }
         } else if model.state == .signedOut {
             Section {
@@ -343,18 +346,48 @@ struct HostedCloudHomeNotice: View {
 struct HostedCloudHomeNoticeSlot: View {
     @ObservedObject var cloud: HostedCloudModel
     let viewUsage: () -> Void
+    @State private var audioWait: ServerProcessingEngine.HostedAudioWait?
 
     var body: some View {
         if cloud.isActive {
-            HostedCloudHomeNotice(model: cloud.usage, viewUsage: viewUsage)
-                .task(id: cloud.isActive) { await cloud.usage.refresh() }
+            HostedCloudHomeNotice(model: cloud.usage, audioWait: audioWait, viewUsage: viewUsage)
+                .task(id: cloud.isActive) {
+                    reloadAudioWait()
+                    await cloud.usage.refresh()
+                }
+                .onReceive(NotificationCenter.default.publisher(for: ServerProcessingEngine.hostedAudioChanged)) { _ in
+                    reloadAudioWait()
+                }
         }
+    }
+
+    private func reloadAudioWait() {
+        audioWait = try? ServerProcessingEngine.current?.hostedAudioWait()
     }
 }
 
 struct HostedCloudUsageNotice {
     let title: String
     let detail: String
+
+    static func make(from wait: ServerProcessingEngine.HostedAudioWait) -> Self? {
+        if wait.reason == "hosted-audio-too-long" {
+            return Self(title: "Recording too long for Cloud transcription", detail: detail(reset: nil, paused: true))
+        }
+        let reason: String
+        switch wait.reason {
+        case "hosted-pause:quota-exceeded": reason = "Monthly transcription allowance used."
+        case "hosted-pause:spending-paused": reason = "The test server’s processing budget is paused."
+        case "hosted-pause:hosted-disabled": reason = "The test server has turned off transcription."
+        default: return nil
+        }
+        let reset = wait.resetAt.map {
+            let date = Date(timeIntervalSince1970: Double($0) / 1000).formatted(date: .abbreviated, time: .shortened)
+            return "Resets \(date). "
+        } ?? ""
+        return Self(title: "Cloud transcription paused",
+                    detail: reset + reason + " Recording continues. Audio stays on this iPhone.")
+    }
 
     static func make(from usage: HostedCloudUsage) -> Self? {
         let features = HostedCloudFeature.monthly + [.summary]

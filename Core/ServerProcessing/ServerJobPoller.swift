@@ -11,16 +11,27 @@ final class ServerJobPoller {
     init(database: RecapDatabase, defaults: UserDefaults) { self.database = database; self.defaults = defaults }
 
     static func cursorKey(_ account: String) -> String { "serverProcessing.jobCursor." + account }
+    private static let hostedPrefix = "hosted:"
+    static func hostedCursorAccount(_ destination: HostedAudioStorage.Destination) -> String { hostedPrefix + destination.key }
     /// A Restore rolls `server_processing` back to the snapshot, but this cursor lives outside the database and stays
     /// ahead: the next poll would skip the events of jobs the restored rows still wait on. Reading from the start again
     /// is safe, since an event changes only a row the server still owns for that very job.
     static func forgetCursor(defaults: UserDefaults, account: String) { defaults.removeObject(forKey: cursorKey(account)) }
+    static func resetAfterRestore(defaults: UserDefaults, account: String) {
+        forgetCursor(defaults: defaults, account: account)
+        // The snapshot replaces the whole database, including any hosted processing
+        // rows kept after leaving. No device-local hosted cursor belongs to those rows.
+        let prefix = cursorKey(hostedPrefix)
+        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix(prefix) {
+            defaults.removeObject(forKey: key)
+        }
+    }
     func cursor(account: String) -> Int64 { (defaults.object(forKey: Self.cursorKey(account)) as? NSNumber)?.int64Value ?? 0 }
 
     /// Reads every page, applies each job to its row and only then moves the cursor. Ownership changes notify the
     /// phone immediately, before another page can fail and consume the event's cursor.
     func poll(api: ServerProcessingAPI, account: String, mode: ServerProcessingMode, reachability: ServerReachability,
-              now: () -> Int64, onReturned: @Sendable () async -> Void) async throws {
+              now: () -> Int64, hosted: HostedAudioStorage.Destination? = nil, onReturned: @Sendable () async -> Void) async throws {
         var cursor = cursor(account: account)
         for _ in 0..<Self.maxPages {
             let after = cursor
@@ -29,7 +40,7 @@ final class ServerJobPoller {
             let changed = try await database.queue.write { db -> Bool in
                 var any = false
                 for job in page.jobs {
-                    if try Self.apply(db, job: job, mode: mode, now: stamp) { any = true }
+                    if try Self.apply(db, job: job, mode: mode, now: stamp, hosted: hosted) { any = true }
                 }
                 return any
             }
@@ -42,10 +53,30 @@ final class ServerJobPoller {
 
     /// One job's state on its row. Only a row the server still owns, for this very job, changes. True when the segment
     /// is the phone's again.
-    static func apply(_ db: Database, job: ServerProcessingWire.Job, mode: ServerProcessingMode, now: Int64) throws -> Bool {
-        guard let row = try Row.fetchOne(db, sql: "SELECT segment_id,state FROM server_processing WHERE job_id=?", arguments: [job.jobId]),
+    static func apply(_ db: Database, job: ServerProcessingWire.Job, mode: ServerProcessingMode, now: Int64,
+                      hosted: HostedAudioStorage.Destination? = nil) throws -> Bool {
+        guard let row = try Row.fetchOne(db, sql: """
+            SELECT segment_id,state FROM server_processing
+            WHERE job_id=? AND hosted_origin IS ? AND hosted_account IS ?
+            """, arguments: [job.jobId, hosted?.origin, hosted?.account]),
               let state = ServerProcessingState(rawValue: row["state"]), [.queued, .running, .done].contains(state) else { return false }
         let segment: Int64 = row["segment_id"]
+        if hosted != nil {
+            if job.state == "retry_wait", let pause = job.hostedPause {
+                try db.execute(sql: """
+                    UPDATE server_processing SET state='queued',last_error=?,hosted_pause_reset=?,updated_at=? WHERE segment_id=?
+                    """, arguments: ["hosted-pause:" + pause.error, pause.resetAtMs, now, segment])
+                return false
+            }
+            if job.error == "audio-too-long" {
+                try db.execute(sql: """
+                    UPDATE server_processing SET state='queued',last_error='hosted-audio-too-long',
+                        hosted_pause_reset=NULL,updated_at=? WHERE segment_id=?
+                    """, arguments: [now, segment])
+                return false
+            }
+            try db.execute(sql: "UPDATE server_processing SET hosted_pause_reset=NULL WHERE segment_id=?", arguments: [segment])
+        }
         switch job.state {
         case "queued", "running":
             guard state != .done else { return false }
@@ -56,7 +87,9 @@ final class ServerJobPoller {
             // takes it back by the release path.
             try db.execute(sql: "UPDATE server_processing SET state='queued',last_error='retry_wait',updated_at=? WHERE segment_id=?", arguments: [now, segment])
         case "done":
-            try db.execute(sql: "UPDATE server_processing SET state='done',updated_at=? WHERE segment_id=?", arguments: [now, segment])
+            let clearPause = hosted == nil ? "" : ",last_error=NULL"
+            try db.execute(sql: "UPDATE server_processing SET state='done',updated_at=?\(clearPause) WHERE segment_id=?",
+                           arguments: [now, segment])
         case "cancelled" where mode == .serverOnly:
             // Superseded or deleted on the server: upload again (a whole-segment delete answers `segment-deleted`).
             try db.execute(sql: "UPDATE server_processing SET state='waiting',upload_id=NULL,sha256=NULL,job_id=NULL,lease_expires_at=NULL,last_error='cancelled',updated_at=? WHERE segment_id=?",

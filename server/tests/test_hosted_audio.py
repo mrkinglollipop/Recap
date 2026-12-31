@@ -242,38 +242,120 @@ def test_cloud_audio_reserves_configured_ceiling_and_settles_reported_cost(tmp_p
     assert bare.rows('SELECT count(*) FROM hosted_usage_reservation') == [(0,)]
 
 
-def test_worker_settles_cloud_asr_cost_and_pauses_when_unpriced(tmp_path):
+def test_hosted_audio_never_reaches_cloud_asr_but_ordinary_cloud_speech_is_unchanged(tmp_path):
+    import functools
+    from recap_server.processing import cloud_asr, worker
+
+    class Provider:
+        def __init__(self):
+            self.sent = []
+
+        def transcribe(self, audio, seconds):
+            self.sent.append(len(audio))
+            return cloud_asr.Reply('Hello there.', None, 0.0)
+
+        def forget_key(self):
+            pass
+
+    def run_with_cloud_enabled(world, person, provider, local):
+        def cloud_loader():
+            return cloud_asr.CloudSpeech(local(), cloud_asr.Settings(), client=provider,
+                                         prepare=lambda samples: samples.tobytes())
+
+        def hosted_loader():
+            return local()
+
+        return worker.JobRunner(world.h.config.database_path, world.backend, world.h.clock,
+                                speech_loader=cloud_loader, hosted_speech_loader=hosted_loader,
+                                voice_loader=world.models.voices(),
+                                namer=functools.partial(worker.default_namer, config=world.h.config),
+                                cloud_asr=True).run_one()
+
     with _world(tmp_path, hosted_audio_limit_ms=30_000, hosted_audio_microusd_per_hour=72_000_000) as world:
         h = world.h
+        local = world.models.speech()
+        provider = Provider()
         person = h.account()
         _enroll(person, h)
-        local = world.models.speech()
-
-        class Cloud(local):
-            cost_usd = 0.0001
-            cost_known = True
-
-        world.models.speech = lambda: Cloud
         segment, data, job = _capture_job(world, person)
-        run_job(world, cloud_asr=True)
+        assert run_with_cloud_enabled(world, person, provider, local) == 'done'
         assert world.feed(person)[job]['state'] == 'done'
+        assert provider.sent == [], 'hosted processing audio never reaches third-party cloud ASR'
         assert world.audio(_storage(h, person), segment) == data
-        assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(100, 0)]
-        assert h.rows('SELECT cost_microusd FROM hosted_spend_reservation') == [(100,)]
+        assert h.rows("SELECT units,state FROM hosted_usage_reservation WHERE feature='audio' AND operation_id=?",
+                      (job,))[0][1] == 'received'
+        assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(0, 0)]
+        assert h.rows('SELECT coalesce(sum(ceiling_microusd), 0), coalesce(sum(cost_microusd), 0) '
+                      'FROM hosted_spend_reservation') == [(0, 0)]
+
+        ordinary = h.account()
+        ordinary_segment, ordinary_data, ordinary_job = _capture_job(world, ordinary)
+        assert run_with_cloud_enabled(world, ordinary, provider, local) == 'done'
+        assert world.feed(ordinary)[ordinary_job]['state'] == 'done'
+        assert provider.sent, 'ordinary account cloud speech is unchanged'
+        assert world.audio(ordinary.account_id, ordinary_segment) == ordinary_data
+        body = world.get(ordinary, f'/jobs/{ordinary_job}/result').json()
+        assert body['stt']['model'] == cloud_asr.DEFAULT_MODEL
 
     unpriced = tmp_path / 'unpriced'
     unpriced.mkdir()
     with _world(unpriced) as world:
         h = world.h
+        local = world.models.speech()
+        provider = Provider()
         person = h.account()
         _enroll(person, h)
         segment, data, job = _capture_job(world, person)
-        run_job(world, expect='hosted-pause', cloud_asr=True)
-        receipt = world.feed(person)[job]
-        assert receipt['state'] == 'retry_wait' and receipt['error'] == 'spending-paused'
-        assert receipt['hosted_pause'] == {'error': 'spending-paused', 'reset_at_ms': None}
+        assert run_with_cloud_enabled(world, person, provider, local) == 'done'
+        assert provider.sent == [] and world.feed(person)[job]['state'] == 'done'
         assert world.audio(_storage(h, person), segment) == data
-        assert h.rows('SELECT count(*) FROM hosted_usage_reservation') == [(0,)]
+        assert h.rows("SELECT state FROM hosted_usage_reservation WHERE operation_id=?", (job,)) == [('received',)]
+        assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(0, 0)]
+
+
+def test_hosted_speech_loader_keeps_relay_and_local_but_has_no_cloud_provider(tmp_path, monkeypatch):
+    from recap_server.processing import asr, cloud_asr, relay, worker
+    from test_processing_end_to_end import Models as FakeModels
+
+    local = FakeModels()
+    monkeypatch.setattr(asr, 'load', lambda models_dir, choice: local.speech()())
+    settings = worker.Settings(str(tmp_path), '/models', cloud=cloud_asr.Settings())
+    speech = settings.hosted_speech_loader()()
+    assert not isinstance(speech, cloud_asr.CloudSpeech), 'no relay: local Parakeet alone, not the cloud wrapper'
+    speech.release()
+
+    with_relay = worker.Settings(str(tmp_path), '/models', cloud=cloud_asr.Settings(),
+                                 relay=relay.RelaySettings('a' * 64, b'\x01' * 32))
+    speech = with_relay.hosted_speech_loader()()
+    assert isinstance(speech, cloud_asr.CloudSpeech) and speech.relay_only
+    assert speech._client.secondary is None, 'first-party relay Mac stays, third-party provider does not'
+    speech.release()
+
+    speech = with_relay.speech_loader()()
+    assert isinstance(speech, cloud_asr.CloudSpeech) and not speech.relay_only
+    speech.release()
+
+
+def test_hosted_job_without_its_loader_does_not_open_the_cloud_loader(tmp_path):
+    with _world(tmp_path) as world:
+        person = world.h.account()
+        _enroll(person, world.h)
+        segment, data, job = _capture_job(world, person)
+        opened = []
+        local = world.models.speech()
+        runner = world.runner(cloud_asr=True)
+
+        def cloud_loader():
+            opened.append(True)
+            return local()
+
+        runner.speech_loader = cloud_loader
+        outcome = runner.run_one()
+        assert opened == []
+        assert outcome == 'other'
+        assert world.audio(_storage(world.h, person), segment) == data
+        assert world.feed(person)[job]['state'] == 'queued'
+
 
 def test_zero_sound_audio_still_enforces_hosted_stop_and_counts_minimum_unit(tmp_path, monkeypatch):
     from recap_server.processing import cloud_asr
@@ -569,7 +651,7 @@ def test_private_only_spans_do_not_require_cloud_audio_pricing(tmp_path):
         end = T_START + FRAMES * 20
         job = upload(world.client, person, segment, data, end_ms=end, private=[
             {'start_ms': T_START, 'end_ms': end, 'level': 'noCloudAI'}])['job']['job_id']
-        run_job(world, cloud_asr=True)
+        run_job(world, cloud_asr=True, hosted_speech_loader=world.models.speech())
         assert world.feed(person)[job]['state'] == 'done'
         assert world.audio(_storage(h, person), segment) == data
         assert h.rows("SELECT units,state FROM hosted_usage_reservation WHERE feature='audio' AND operation_id=?",

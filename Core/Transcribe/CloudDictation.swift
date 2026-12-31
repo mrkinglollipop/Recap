@@ -44,10 +44,11 @@ enum DictationService: String, CaseIterable, Identifiable {
 }
 
 enum DictationError: Error, LocalizedError, Equatable {
-    case onDeviceOnly, noKey(String), microphoneDenied, nothingHeard, failed(String)
+    case onDeviceOnly, hostedChoiceRequired, noKey(String), microphoneDenied, nothingHeard, failed(String)
     var errorDescription: String? {
         switch self {
         case .onDeviceOnly: return "Turn off On-device only to dictate."
+        case .hostedChoiceRequired: return "Choose a dictation service in Settings › AI › Dictation while Recap Cloud is active."
         case .noKey(let service): return "Add a \(service) key in Settings › AI › Dictation."
         case .microphoneDenied: return "Allow the microphone in Settings to dictate."
         case .nothingHeard: return "Didn’t hear anything."
@@ -59,35 +60,41 @@ enum DictationError: Error, LocalizedError, Equatable {
 /// Groq has no entry in `ProcessingProvider`, so its one key lives in its own Keychain item.
 struct DictationKeyStore {
     static let service = "recap.dictation-key"
+    let items: any ArchiveSecItemAccess
+    init(items: any ArchiveSecItemAccess = SystemArchiveSecItems()) { self.items = items }
+    private var base: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: Self.service,
+         kSecAttrAccount as String: "groq", kSecAttrSynchronizable as String: false]
+    }
     func read() -> String? {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: Self.service,
-            kSecAttrAccount as String: "groq", kSecAttrSynchronizable as String: false,
-            kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
+        var query = base
+        query[kSecReturnData as String] = true; query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess, let data = result as? Data else { return nil }
+        guard items.copyMatching(query, result: &result) == errSecSuccess, let data = result as? Data else { return nil }
         return String(data: data, encoding: .utf8)
     }
     func save(_ key: String) throws {
         let key = try ProviderKeyValidation.normalized(key)
-        let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: Self.service,
-            kSecAttrAccount as String: "groq", kSecAttrSynchronizable as String: false]
         let attributes: [String: Any] = [kSecValueData as String: Data(key.utf8),
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
-        var status = SecItemUpdate(base as CFDictionary, attributes as CFDictionary)
-        if status == errSecItemNotFound { status = SecItemAdd(base.merging(attributes) { _, new in new } as CFDictionary, nil) }
+        var status = items.update(base, attributes: attributes)
+        if status == errSecItemNotFound { status = items.add(base.merging(attributes) { _, new in new }) }
         guard status == errSecSuccess else { throw KeyStoreError.status(status) }
     }
     func delete() {
-        SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: Self.service,
-                       kSecAttrAccount as String: "groq", kSecAttrSynchronizable as String: false] as CFDictionary)
+        _ = items.delete(base)
     }
 }
 
 /// The owner's choice, saved with the account's settings.
 struct DictationChoice {
     let defaults: AccountSettings
+    /// A service the person actually picked in AI › Dictation. The historic xAI fallback is not a choice.
+    var explicitService: DictationService? {
+        defaults.string(forKey: "dictation.service").flatMap(DictationService.init(rawValue:))
+    }
     var service: DictationService {
-        get { defaults.string(forKey: "dictation.service").flatMap(DictationService.init(rawValue:)) ?? .xai }
+        get { explicitService ?? .xai }
         nonmutating set { defaults.set(newValue.rawValue, forKey: "dictation.service") }
     }
     func model(for service: DictationService) -> String {
@@ -97,7 +104,8 @@ struct DictationChoice {
     @discardableResult func setModel(_ id: String, for service: DictationService) -> Bool {
         defaults.set(id, forKey: "dictation.model.\(service.rawValue)")
     }
-    func key(for service: DictationService, keys: any ProviderKeyStoring) -> String? {
+    func key(for service: DictationService, keys: any ProviderKeyStoring,
+             groqKeys: DictationKeyStore = DictationKeyStore()) -> String? {
         if let provider = service.processingProvider {
             // Account vendors keep each key under its account; read the one in use, as recaps do.
             let saved: String?
@@ -110,7 +118,56 @@ struct DictationChoice {
             guard let saved, !saved.isEmpty else { return nil }
             return saved
         }
-        return DictationKeyStore().read()
+        return groqKeys.read()
+    }
+
+    /// Resolves the service, model and personal key to send with right now. While an active Recap Cloud
+    /// membership is configured, dictation is not relayed through it: the person must have explicitly
+    /// picked a provider here and still hold their own key for it.
+    func plan(keys: any ProviderKeyStoring, groqKeys: DictationKeyStore = DictationKeyStore(),
+              hostedRestriction: Bool) throws -> DictationPlan {
+        let service: DictationService
+        if hostedRestriction {
+            guard let saved = explicitService else { throw DictationError.hostedChoiceRequired }
+            service = saved
+        } else {
+            service = self.service
+        }
+        guard let key = key(for: service, keys: keys, groqKeys: groqKeys) else {
+            throw DictationError.noKey(service.title)
+        }
+        return DictationPlan(service: service, model: model(for: service), key: key)
+    }
+}
+
+/// The personal service, model and key for one dictation send.
+struct DictationPlan: Equatable {
+    let service: DictationService
+    let model: String
+    let key: String
+}
+
+/// Reads whether this configured build has an active Recap Cloud membership. Hosted processing does not
+/// include live dictation, so an active membership makes Ask dictation require a separate explicit choice.
+struct HostedCloudDictationPolicy {
+    let configuration: HostedCloudConfiguration?
+    let membership: HostedCloudMembershipStore
+
+    init(configuration: HostedCloudConfiguration? = HostedCloudConfiguration(),
+         membership: HostedCloudMembershipStore = HostedCloudMembershipStore()) {
+        self.configuration = configuration
+        self.membership = membership
+    }
+
+    var restrictsDictation: Bool {
+        guard let configuration else { return false }
+        do {
+            guard let membership = try membership.read() else { return false }
+            return membership.active && membership.origin == configuration.origin
+        } catch {
+            // A locked Keychain does not prove the membership ended; keep the restriction in a hosted build.
+            return true
+        }
     }
 }
 

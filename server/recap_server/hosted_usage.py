@@ -13,8 +13,9 @@ def register(app, ctx):
         def work(conn):
             _, account = ctx.authenticate(conn, sessions_header(request))
             state = hosted_meter.usage(conn, ctx.config, account, ctx.now())
-            if hosted_jobs.available(ctx.config):
-                limits = {**hosted_provider.limits_for(ctx.config), **hosted_provider.ask_limits_for(ctx.config)}
+            if hosted_jobs.audio_available(ctx.config):
+                limits = ({**hosted_provider.limits_for(ctx.config), **hosted_provider.ask_limits_for(ctx.config)}
+                          if hosted_provider.configured(ctx.config) is not None else {})
                 state.update(features=['audio', *limits], request_limits=limits)
             elif state['stop_reason'] is None:
                 state['stop_reason'] = 'hosted-disabled'

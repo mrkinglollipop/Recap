@@ -8,6 +8,7 @@ enum ServerProcessingWire {
         var resultFormats: [Int]?
         var processing: Bool
         var voices: Bool?
+        var hostedAudioScope: Bool? = nil
     }
     struct Span: Codable, Equatable { var startMs: Int64; var endMs: Int64 }
     struct PrivateSpan: Codable, Equatable { var startMs: Int64; var endMs: Int64; var level: String }
@@ -34,7 +35,12 @@ enum ServerProcessingWire {
         var nextIndex: Int?
         var chunkCount: Int?
     }
-    struct SegmentJob: Decodable, Equatable { var jobId: String; var kind: String; var state: String }
+    struct SegmentJob: Decodable, Equatable {
+        var jobId: String; var kind: String; var state: String
+        var error: String? = nil
+        var hostedPause: HostedPause? = nil
+        var leaseExpiresAt: Int64? = nil
+    }
     struct SegmentForget: Decodable, Equatable { var forgetId: String?; var state: String }
     struct Segment: Decodable, Equatable {
         var segmentUid: String?
@@ -53,6 +59,7 @@ enum ServerProcessingWire {
     /// AUDKEEP1: a segment's capture file, as the server holds it now, with the sha256 it checked it against.
     struct SegmentAudio: Equatable { var data: Data; var sha256: String }
     struct UploadStatus: Decodable, Equatable { var upload: Upload; var segment: Segment? }
+    struct HostedPause: Decodable, Equatable { var error: String; var resetAtMs: Int64? }
     struct Job: Decodable, Equatable {
         var jobId: String
         var segmentUid: String?
@@ -61,6 +68,7 @@ enum ServerProcessingWire {
         var error: String?
         var leaseExpiresAt: Int64?
         var seq: Int64?
+        var hostedPause: HostedPause? = nil
     }
     struct Completed: Decodable, Equatable { var segment: Segment?; var job: Job? }
     struct JobPage: Decodable, Equatable { var jobs: [Job]; var cursor: Int64?; var more: Bool? }
@@ -175,14 +183,15 @@ final class ServerProcessingClient: ServerProcessingAPI {
     private var baseURL: URL { pinnedBaseURL ?? AccountConfiguration.serverURL }  // read per request: the server can be chosen after this was made
     private let pinnedBaseURL: URL?
     private let token: String
+    private let hosted: Bool
     private let clock: () -> Int64
     private let lock = NSLock()
     private var offset: Int64?
     var serverOffsetMilliseconds: Int64? { lock.lock(); defer { lock.unlock() }; return offset }
 
-    init(http: any AccountHTTPTransport = AccountURLSession(), baseURL: URL? = nil, token: String,
+    init(http: any AccountHTTPTransport = AccountURLSession(), baseURL: URL? = nil, token: String, hosted: Bool = false,
          clock: @escaping () -> Int64 = { Int64((Date().timeIntervalSince1970 * 1000).rounded()) }) {
-        self.http = http; self.pinnedBaseURL = baseURL; self.token = token; self.clock = clock
+        self.http = http; self.pinnedBaseURL = baseURL; self.token = token; self.hosted = hosted; self.clock = clock
     }
 
     func capabilities() async throws -> ServerProcessingWire.Capabilities {
@@ -293,6 +302,7 @@ final class ServerProcessingClient: ServerProcessingAPI {
     }
     private func request(_ path: String, method: String, hasBody: Bool, contentType: String, headers: [String: String],
                          query: [URLQueryItem] = [], cellular: Bool) throws -> URLRequest {
+        if hosted && pinnedBaseURL == nil { throw ServerProcessingError.malformed }
         var components = URLComponents(url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)
         if !query.isEmpty { components?.queryItems = query }
         guard let url = components?.url else { throw ServerProcessingError.malformed }
@@ -302,6 +312,7 @@ final class ServerProcessingClient: ServerProcessingAPI {
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         request.setValue(Self.apiVersion, forHTTPHeaderField: "X-Recap-Processing-Api")
         request.setValue(Self.resultFormat, forHTTPHeaderField: "Accept-Result-Format")
+        if hosted { request.setValue("hosted", forHTTPHeaderField: "X-Recap-Processing-Scope") }
         if hasBody { request.setValue(contentType, forHTTPHeaderField: "Content-Type") }
         for (key, value) in headers { request.setValue(value, forHTTPHeaderField: key) }
         return request

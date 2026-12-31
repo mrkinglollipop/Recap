@@ -4,6 +4,9 @@ the voiceprint routes (1.5).
 Rules for every route (1.1): a session (`Authorization: Bearer`), then `X-Recap-Processing-Api` (422 when missing,
 426 `upgrade-required` below `MIN_CLIENT_API`), then the writer check (409 `not-writer`), as the mirror routes do.
 `capabilities` needs only a session; `usage` any session of the account. Every answer carries `server_time_ms`.
+`X-Recap-Processing-Scope: hosted` limits a marked request to the account's isolated hosted scope (404
+`not-found` without enrollment); unmarked requests keep their existing behavior. `capabilities` advertises
+`hosted_audio_scope` so clients can require the marker before uploading or forgetting.
 Path, query and headers are read by hand (`test_structure.py`). Every query names `account_id`; nothing here reads
 another account's rows (`test_processing_isolation.py`). Logs name codes and counts only.
 
@@ -75,6 +78,8 @@ FORGET_ID = re.compile(r'[A-Za-z0-9._:-]{1,200}\Z')
 ENROLLMENT = re.compile(r'enrollment:[A-Za-z0-9._-]{1,128}\Z')
 
 PREFIX = '/v1/processing'
+SCOPE_HEADER = 'x-recap-processing-scope'
+SCOPE_HOSTED = 'hosted'
 SEGMENT = PREFIX + '/segments/{segment_uid}'
 UPLOAD = SEGMENT + '/uploads/{upload_id}'
 JOB = PREFIX + '/jobs/{job_id}'
@@ -105,16 +110,30 @@ def _api(request):
         raise Failure(426, 'upgrade-required')
 
 
+def _hosted(request):
+    """True for `X-Recap-Processing-Scope: hosted`; False when the header is absent."""
+    value = request.headers.get(SCOPE_HEADER)
+    if value is None:
+        return False
+    if value != SCOPE_HOSTED:
+        raise invalid(SCOPE_HEADER)
+    return True
+
+
 def _account(ctx, conn, request, *, writer=True):
     session, account = ctx.authenticate(conn, sessions_header(request))
     _api(request)
     if writer and not writers.is_writer(conn, account, session):
         raise not_writer()
-    from .. import hosted_delete
+    from .. import hosted_delete, hosted_invites
+    if _hosted(request) and hosted_invites.enrolled_at(conn, account) is None:
+        raise not_found()
     return hosted_delete.processing_account(conn, account, now_ms=ctx.now())
 
 
-def _targets(conn, account):
+def _targets(conn, account, *, hosted=False):
+    if hosted:
+        return (account,)
     from .. import hosted_invites
     owner = hosted_invites.owner_for_storage(conn, account)
     return (account,) if owner is None or owner == account else (account, owner)
@@ -275,13 +294,23 @@ def _missing(conn, account, segment_uid, upload):
     return not_found()
 
 
-def segment_view(conn, account, segment_uid):
+def _summary_job(job, hosted=False):
+    out = {'job_id': job['job_id'], 'kind': job['kind'], 'state': job['state']}
+    if hosted:
+        out['error'] = job['error']
+        out['lease_expires_at'] = job['lease_expires_at']
+        if job['hosted_pause_error'] is not None:
+            out['hosted_pause'] = {'error': job['hosted_pause_error'],
+                                   'reset_at_ms': job['hosted_pause_reset_at']}
+    return out
+
+
+def segment_view(conn, account, segment_uid, *, hosted=False):
     """1.7. None when the server has never heard of the segment."""
     forgotten = [{'start_ms': s, 'end_ms': e, 'forget_id': f, 'state': st} for f, s, e, st in conn.execute(
         'SELECT forget_id, start_ms, end_ms, state FROM processing_forget WHERE account_id = ? AND segment_uid = ? '
         'ORDER BY start_ms, forget_id', (account, segment_uid))]
-    jobs = [{'job_id': j['job_id'], 'kind': j['kind'], 'state': j['state']}
-            for j in queue.segment_jobs(conn, account, segment_uid)]
+    jobs = [_summary_job(j, hosted) for j in queue.segment_jobs(conn, account, segment_uid)]
     seg = _segment(conn, account, segment_uid)
     if seg is None:
         if not forgotten and not jobs:
@@ -402,15 +431,22 @@ def _wants_process_job(conn, account, segment_uid):
                         (account, segment_uid)).fetchone() is None
 
 
-def _complete_view(conn, account, segment_uid):
+def _complete_view(conn, account, segment_uid, *, hosted=False):
     seg = _segment(conn, account, segment_uid)
     jobs = [j for j in queue.segment_jobs(conn, account, segment_uid) if j['kind'] == 'process']
     open_ = [j for j in jobs if j['state'] in queue.OPEN]
     job = (open_ or jobs or [None])[-1] if seg is not None and seg['process'] else None
+    if job is None:
+        view = None
+    else:
+        view = {'job_id': job['job_id'], 'state': job['state'], 'lease_expires_at': job['lease_expires_at']}
+        if hosted:
+            view['error'] = job['error']
+            if job['hosted_pause_error'] is not None:
+                view['hosted_pause'] = {'error': job['hosted_pause_error'],
+                                        'reset_at_ms': job['hosted_pause_reset_at']}
     return {'segment': None if seg is None else {'segment_uid': segment_uid, 'generation': seg['generation'],
-                                                 'sha256': seg['sha256'], 'tier': seg['tier']},
-            'job': None if job is None else {'job_id': job['job_id'], 'state': job['state'],
-                                             'lease_expires_at': job['lease_expires_at']}}
+                                                 'sha256': seg['sha256'], 'tier': seg['tier']}, 'job': view}
 
 
 def _read_header(data, meta):
@@ -491,7 +527,8 @@ def register(app, ctx):
             processing = keys.available(ctx.config)
             voices = processing and any(getattr(r, 'path', '').startswith(PREFIX + '/voices') for r in app.routes)
             return _answer(ctx, {'api': API, 'min_client_api': MIN_CLIENT_API, 'result_formats': RESULT_FORMATS,
-                                 'naming_rules': NAMING_RULES, 'processing': processing, 'voices': voices})
+                                 'naming_rules': NAMING_RULES, 'processing': processing, 'voices': voices,
+                                 'hosted_audio_scope': True})
         return await run(work)
 
     # -- Upload (1.4 to 1.7). ------------------------------------------------------------------------------------
@@ -512,11 +549,11 @@ def register(app, ctx):
                 if old['segment_uid'] != segment_uid or _stored(cipher, old)[0] != meta:
                     raise conflict()
                 return _answer(ctx, {'upload': _upload_view(meta['upload_id'], old['state'], old['next_index'], meta),
-                                     'segment': segment_view(conn, account, segment_uid)})
+                                     'segment': segment_view(conn, account, segment_uid, hosted=_hosted(request))})
             if _tombstoned(conn, account, segment_uid, meta['start_ms'], meta['end_ms']):  # Rule 4.
                 raise Failure(409, 'segment-deleted')
             found_owner = found_seg = None
-            for target in _targets(conn, account):
+            for target in _targets(conn, account, hosted=_hosted(request)):
                 candidate = _segment(conn, target, segment_uid)
                 if candidate is not None and meta['sha256'] in (candidate['sha256'], candidate['phone_sha256']):
                     found_owner, found_seg = target, candidate
@@ -539,7 +576,7 @@ def register(app, ctx):
                     queue.create(conn, found_owner, segment_uid, found_seg['upload_id'], found_seg['generation'],
                                  'process', lease_expires_at=now + queue.LEASE_AT_UPLOAD_MS, now_ms=now)
                 return _answer(ctx, {'upload': _upload_view(meta['upload_id'], 'duplicate', meta['chunk_count'], meta),
-                                     'segment': segment_view(conn, found_owner, segment_uid)})
+                                     'segment': segment_view(conn, found_owner, segment_uid, hosted=_hosted(request))})
             seg = _segment(conn, account, segment_uid)
             # Rule 3 (or a first upload): a new version, whose generation is fixed now (it is part of every chunk's
             # logical id). Older open uploads of the segment will never complete.
@@ -556,7 +593,7 @@ def register(app, ctx):
                          "next_index, created_at) VALUES (?, ?, ?, ?, 'receiving', 0, ?)",
                          (account, meta['upload_id'], segment_uid, encrypted, now))
             return _answer(ctx, {'upload': _upload_view(meta['upload_id'], 'receiving', 0, meta),
-                                 'segment': segment_view(conn, account, segment_uid)})
+                                 'segment': segment_view(conn, account, segment_uid, hosted=_hosted(request))})
         return await run(work)
 
     @app.get(SEGMENT + '/uploads')
@@ -573,7 +610,7 @@ def register(app, ctx):
                 raise not_found()
             meta, _generation = _stored(_cipher(ctx, conn, account, ctx.now()), upload)
             return _answer(ctx, {'upload': _upload_view(given[0], upload['state'], upload['next_index'], meta),
-                                 'segment': segment_view(conn, account, segment_uid)})
+                                 'segment': segment_view(conn, account, segment_uid, hosted=_hosted(request))})
         return await run(work)
 
     @app.put(UPLOAD + '/chunks/{index}')
@@ -657,7 +694,7 @@ def register(app, ctx):
             cipher = _cipher(ctx, conn, account, now)
             meta, generation = _stored(cipher, upload)
             if upload['state'] == 'complete':
-                return _answer(ctx, _complete_view(conn, account, segment_uid))
+                return _answer(ctx, _complete_view(conn, account, segment_uid, hosted=_hosted(request)))
             if upload['state'] != 'receiving' or upload['next_index'] != meta['chunk_count']:
                 raise conflict()
             ctx.capacity.check()
@@ -756,7 +793,7 @@ def register(app, ctx):
                 queue.create(conn, account, segment_uid, upload_id, seg['generation'], 'process',
                              lease_expires_at=lease, now_ms=now)
             LOG.info('processing upload complete: %d chunks, %d bytes', meta['chunk_count'], meta['bytes'])
-            return _answer(ctx, _complete_view(conn, account, segment_uid))
+            return _answer(ctx, _complete_view(conn, account, segment_uid, hosted=_hosted(request)))
         return await run(work)
 
     @app.get(SEGMENT)
@@ -770,7 +807,7 @@ def register(app, ctx):
             account = _account(ctx, conn, request)
             _ready(ctx)
             segment_uid = _path_uid(request, 'segment_uid')
-            for target in _targets(conn, account):
+            for target in _targets(conn, account, hosted=_hosted(request)):
                 view = segment_view(conn, target, segment_uid)
                 if view is not None:
                     return target, view, _held_inputs(ctx, conn, target, segment_uid, view)
@@ -793,7 +830,7 @@ def register(app, ctx):
             account = _account(ctx, conn, request, writer=False)
             _ready(ctx)
             segment_uid = _path_uid(request, 'segment_uid')
-            for target in _targets(conn, account):
+            for target in _targets(conn, account, hosted=_hosted(request)):
                 seg = _segment(conn, target, segment_uid)
                 if seg is None or seg['upload_id'] is None:
                     continue
@@ -833,7 +870,7 @@ def register(app, ctx):
             segment_uid = _path_uid(request, 'segment_uid')
             if _object(raw).get('kind') != 'improve':
                 raise invalid('kind')
-            for account in _targets(conn, account):
+            for account in _targets(conn, account, hosted=_hosted(request)):
                 seg = _segment(conn, account, segment_uid)
                 if seg is not None:
                     break
@@ -855,7 +892,7 @@ def register(app, ctx):
             account = _account(ctx, conn, request)
             _ready(ctx)
             after, limit = _job_page(request)
-            targets = _targets(conn, account)
+            targets = _targets(conn, account, hosted=_hosted(request))
             found, cursor, more = queue.events(conn, account, after, limit,
                                                fallback_account=targets[1] if len(targets) > 1 else None)
             return _answer(ctx, {'jobs': found, 'cursor': cursor, 'more': more})
@@ -872,8 +909,9 @@ def register(app, ctx):
             reason = _object(raw).get('reason')
             if reason not in queue.RELEASE_REASONS:
                 raise invalid('reason')
-            for account in _targets(conn, account):
-                outcome, job = queue.release(conn, account, job_id, reason, ctx.now())
+            hosted = _hosted(request)
+            for account in _targets(conn, account, hosted=hosted):
+                outcome, job = queue.release(conn, account, job_id, reason, ctx.now(), hosted=hosted)
                 if outcome != 'not-found':
                     return outcome, _answer(ctx, {'job': queue.view(job)})
             raise not_found()
@@ -894,7 +932,7 @@ def register(app, ctx):
             _ready(ctx)
             job_id = _path_uid(request, 'job_id')
             _object(raw)
-            for account in _targets(conn, account):
+            for account in _targets(conn, account, hosted=_hosted(request)):
                 outcome, job = queue.requeue(conn, account, job_id, ctx.now())
                 if outcome != 'not-found':
                     return outcome, _answer(ctx, {'job': queue.view(job)})
@@ -910,7 +948,7 @@ def register(app, ctx):
             account = _account(ctx, conn, request)
             _ready(ctx)
             job_id = _path_uid(request, 'job_id')
-            for account in _targets(conn, account):
+            for account in _targets(conn, account, hosted=_hosted(request)):
                 job = queue.get(conn, account, job_id)
                 row = conn.execute('SELECT body FROM processing_result WHERE account_id = ? AND job_id = ?',
                                    (account, job_id)).fetchone()
@@ -946,7 +984,7 @@ def register(app, ctx):
                 if agreed > turns:
                     raise invalid('naming')
             changed = 0
-            for account in _targets(conn, account):
+            for account in _targets(conn, account, hosted=_hosted(request)):
                 changed = conn.execute('UPDATE processing_result SET ack = ?, ack_code = ?, acked_at = ? '
                                        'WHERE account_id = ? AND job_id = ?',
                                        (outcome, code, ctx.now(), account, job_id)).rowcount
@@ -1039,9 +1077,7 @@ def register(app, ctx):
                     raise invalid('end_ms')
                 parsed.append({'forget_id': forget_id, 'segment_uid': segment_uid, 'start_ms': start, 'end_ms': end})
             now = ctx.now()
-            from .. import hosted_invites
-            owner = hosted_invites.owner_for_storage(conn, account)
-            accounts = (account,) if owner is None or owner == account else (account, owner)
+            accounts = _targets(conn, account, hosted=_hosted(request))
             for target in accounts:  # each key exists before any forget seals or reopens its data
                 _cipher(ctx, conn, target, now)
             answered = {}

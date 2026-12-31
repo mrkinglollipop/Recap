@@ -59,6 +59,32 @@ final class HostedCloudUsageRenderTests: XCTestCase {
         }
     }
 
+    @MainActor func testHostedAudioJobNoticeRendersLimitAndReset() async throws {
+        let model = HostedCloudUsageModel(state: .signedOut) {
+            XCTFail("The job notice must not read the network.")
+            throw HostedCloudUsageClient.Failure.signedOut
+        }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let size = scene.effectiveGeometry.coordinateSpace.bounds.size
+        for (appearance, scheme) in [("light", ColorScheme.light), ("dark", .dark)] {
+            for (label, wait) in [
+                ("quota", ServerProcessingEngine.HostedAudioWait(reason: "hosted-pause:quota-exceeded", resetAt: 1_800_000_000_000)),
+                ("too-long", .init(reason: "hosted-audio-too-long", resetAt: nil))
+            ] {
+                let view = List { HostedCloudHomeNotice(model: model, audioWait: wait, viewUsage: {}) }
+                    .preferredColorScheme(scheme)
+                    .modifier(RecapThemeRoot())
+                try await LiveAccessibility.host(view, size: size, sizeClass: scene.traitCollection.horizontalSizeClass) { root in
+                    let words = LiveAccessibility.elements(in: root).map { $0.label }.joined(separator: " ")
+                    XCTAssertTrue(words.contains("Recording continues. Audio stays on this iPhone."))
+                    XCTAssertEqual(words.contains("Resets "), label == "quota")
+                    XCTAssertEqual(words.contains("too long"), label == "too-long")
+                    attach(root, name: "hosted-audio-home-" + label + "-" + appearance)
+                }
+            }
+        }
+    }
+
     @MainActor private func attach(_ view: UIView, name: String) {
         let screenshot = UIGraphicsImageRenderer(size: view.bounds.size).image { _ in
             view.drawHierarchy(in: view.bounds, afterScreenUpdates: true)

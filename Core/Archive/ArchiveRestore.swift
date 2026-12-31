@@ -344,9 +344,9 @@ enum ArchiveRestoreError: Error, Equatable {
     static func resetDeviceState(_ database: RecapDatabase, session: AccountSession, key: StoredAccountKey,
                                  master: ArchiveMasterKey, epoch: String, now: Int64, clearAudioPaths: Bool,
                                  defaults: UserDefaults = .standard) throws {
-        // Cloud stage 1: the restored processing rows are older than the job cursor (`ServerJobPoller.forgetCursor`).
+        // The restored processing rows can predate either job feed's cursor.
         defer {
-            ServerJobPoller.forgetCursor(defaults: defaults, account: session.accountID)
+            ServerJobPoller.resetAfterRestore(defaults: defaults, account: session.accountID)
             // Footnote voices: the restored links are this iPhone's set now; nothing missing from them is let go.
             FootnotePeople.forget(defaults: defaults, account: session.accountID)
         }

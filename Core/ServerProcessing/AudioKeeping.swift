@@ -75,6 +75,7 @@ enum AudioKeeping {
     }
     /// Everything about the row itself that must hold when it is freed; checked again in the freeing transaction.
     static let eligibleSQL = """
+        sp.hosted_origin IS NULL AND
         s.local_state='local' AND s.audio_path IS NOT NULL AND s.uid IS NOT NULL AND s.import_id IS NULL AND s.end_time IS NOT NULL
           AND sp.state IN (\(settledStates)) AND sp.upload_id IS NOT NULL
           AND NOT EXISTS(SELECT 1 FROM transcription_progress p WHERE p.segment_id=s.id AND p.sealed=0)

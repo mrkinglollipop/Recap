@@ -27,6 +27,7 @@ import json
 import logging
 import struct
 
+from .. import hosted_invites
 from ..errors import conflict, invalid
 from . import keys, queue
 from . import store as stores
@@ -315,6 +316,19 @@ def _enforce_audio(conn, config, cipher, account_id, segment_uid, ranges, tag, n
     # Incoming chunks have no `processing_chunk` rows (1.3 keeps an open upload's planned generation in its encrypted
     # manifest); the upload rows name them.
     uploads = _open_uploads(conn, cipher, account_id, segment_uid)
+    owner = hosted_invites.owner_for_storage(conn, account_id)
+    if owner is not None and owner != account_id:
+        # The hosted phone stops the upload as soon as a Forget is recorded. It will not
+        # complete an upload to trigger rewriting, so purge overlapping staged chunks now.
+        retained = []
+        for upload_id, next_index, up_start, up_end in uploads:
+            if not any(start < up_end and end > up_start for start, end in ranges):
+                retained.append((upload_id, next_index, up_start, up_end))
+            elif not any(start <= up_start and end >= up_end for start, end in ranges):
+                _end_upload(conn, account_id, upload_id, next_index, tag, now_ms, queued)
+            else:
+                retained.append((upload_id, next_index, up_start, up_end))  # whole deletion records its stronger tombstone below
+        uploads = retained
     if segment is None:
         # Nothing complete is stored. An open upload a range covers whole ends here; any other open upload's chunks
         # may hold audio from before the forget, including chunks not sent yet: its complete calls enforce_segment,

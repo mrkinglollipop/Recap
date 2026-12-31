@@ -234,12 +234,16 @@ final class DraftTranscriber: @unchecked Sendable {
         return groups
     }
 
-    func engine(start: Int64, end: Int64) async throws -> any STTEngine {
+    func engine(start: Int64, end: Int64, onPhoneOnly: Bool = false) async throws -> any STTEngine {
         let policy = try database.map { database in
             try database.queue.read { try RuleProcessingIntervals.policy($0, start: start, end: end) }
         } ?? RuleProcessingPolicy()
         let apple = engines.apple
         if policy.isKeptPrivate {
+            return FallbackSTTEngine(wantedRank: TranscriberRoute.appleRank, primary: nil, fallback: { apple() })
+        }
+        if onPhoneOnly {
+            if let phoneFallback = engines.phoneFallback { return try await phoneFallback() }
             return FallbackSTTEngine(wantedRank: TranscriberRoute.appleRank, primary: nil, fallback: { apple() })
         }
         let route = await engines.route(policy.transcriber.flatMap(TranscriberChoice.init(rawValue:)))

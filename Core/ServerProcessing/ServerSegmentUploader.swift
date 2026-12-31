@@ -117,7 +117,7 @@ final class ServerSegmentUploader {
 
     enum Outcome: Equatable {
         /// A process upload holds a job (`lease` server ms, when the answer gave one).
-        case job(id: String, state: String, lease: Int64?)
+        case job(id: String, state: String, lease: Int64?, error: String?, pause: ServerProcessingWire.HostedPause?)
         /// A keep-only copy is stored.
         case kept
         /// The server already had these bytes and no job for them (a process upload that found none).
@@ -128,17 +128,23 @@ final class ServerSegmentUploader {
     /// values; keep-only uploads (which may be kept off cellular) feed neither. Throws `ServerChunkInFlight` when a
     /// chunk is with iOS and not answered yet; its answer wakes the engine, whose next attempt resumes here.
     func upload(_ prepared: Prepared, api: ServerProcessingAPI, reachability: ServerReachability, now: () -> Int64,
-                cellular: Bool, track: Bool) async throws -> Outcome {
-        let manifest = prepared.manifest, uid = prepared.uid, uploadID = manifest.uploadId, chunks = chunks
+                cellular: Bool, track: Bool, transport: ServerChunkTransport? = nil,
+                hosted: Bool = false, authorize: () throws -> Void = {}) async throws -> Outcome {
+        let manifest = prepared.manifest, uid = prepared.uid, uploadID = manifest.uploadId, chunks = transport ?? chunks
         // A chunk stored while the app slept ends an upload outage as one stored here does (`ServerReachability`).
         if chunks.takeDelivered(uploadID: uploadID), track { try await reachability.observe(.chunk, now: now) {} }
         let begun = try await reachability.observe(track ? .uploadRequest : .untracked, now: now) {
-            try await api.beginUpload(segmentUID: uid, manifest: manifest, cellular: cellular)
+            try authorize()
+            return try await api.beginUpload(segmentUID: uid, manifest: manifest, cellular: cellular)
         }
         if begun.upload.state == "duplicate" {
             guard manifest.process else { return .kept }
-            let open = begun.segment?.jobs?.last(where: { $0.kind == "process" && ["queued", "running", "done", "retry_wait"].contains($0.state) })
-            return open.map { .job(id: $0.jobId, state: $0.state, lease: nil) } ?? .noJob
+            let open = begun.segment?.jobs?.last {
+                $0.kind == "process" && (["queued", "running", "done", "retry_wait"].contains($0.state)
+                    || hosted && $0.error == "audio-too-long")
+            }
+            return open.map { .job(id: $0.jobId, state: $0.state, lease: hosted ? $0.leaseExpiresAt : nil,
+                                   error: $0.error, pause: $0.hostedPause) } ?? .noJob
         }
         var next = begun.upload.nextIndex ?? 0
         while next < manifest.chunkCount {
@@ -148,7 +154,8 @@ final class ServerSegmentUploader {
             let chunk = ServerChunk(segmentID: prepared.segmentID, segmentUID: uid, uploadID: uploadID, index: next, bytes: slice,
                                     forgetRevision: manifest.forgetRevision, cellular: cellular)
             let status = try await reachability.observe(track ? .chunk : .untracked, now: now) {
-                try await chunks.put(chunk, api: api)
+                try authorize()
+                return try await chunks.put(chunk, api: api)
             }
             // The server says where it is; never go backwards, never loop on an answer that does not move.
             let reported = status.upload.nextIndex ?? next + 1
@@ -156,10 +163,11 @@ final class ServerSegmentUploader {
             next = reported
         }
         let completed = try await reachability.observe(track ? .uploadRequest : .untracked, now: now) {
-            try await api.completeUpload(segmentUID: uid, uploadID: uploadID, cellular: cellular)
+            try authorize()
+            return try await api.completeUpload(segmentUID: uid, uploadID: uploadID, cellular: cellular)
         }
         guard manifest.process else { return .kept }
         guard let job = completed.job else { return .noJob }
-        return .job(id: job.jobId, state: job.state, lease: job.leaseExpiresAt)
+        return .job(id: job.jobId, state: job.state, lease: job.leaseExpiresAt, error: job.error, pause: job.hostedPause)
     }
 }

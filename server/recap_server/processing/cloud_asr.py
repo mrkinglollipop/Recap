@@ -4,7 +4,8 @@ With the switch off and no Mac relay (`RECAP_STT_RELAY=off`), this module is nev
 alone, with no network, and its results are exactly what they were. With cloud off and a Mac relay on, the worker uses
 `CloudSpeech(relay_only=True)` here: the Mac relays answer, Parakeet is the only fallback, and no provider settings,
 key file, egress or OpenRouter client is created or called. With the switch on, the existing relay-then-provider
-behaviour and stamps are unchanged.
+behaviour and stamps are unchanged, except that hosted processing jobs use the relay-only/local loader so their audio
+never reaches the provider.
 
 With it on, the speech stage wraps the local model (`asr.SpeechModel`) in `CloudSpeech`. For every phone span
 (`asr.spans`, at most 30 s, the same spans the phone sends its own cloud transcriber):

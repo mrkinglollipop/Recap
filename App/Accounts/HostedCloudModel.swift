@@ -46,6 +46,7 @@ import Combine
         if isActive { Task { await usage.refresh() } }
         #if os(iOS)
         ProcessingRuntime.shared()?.kick()
+        ServerProcessingEngine.current?.kick()
         #endif
     }
 

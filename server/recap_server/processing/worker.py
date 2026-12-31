@@ -140,6 +140,9 @@ class Backend:
     def fail(self, conn, account_id, job_id, code, now) -> str:  # failed at once with `code`
         raise NotImplementedError
 
+    def hosted_account(self, conn, account_id) -> bool:
+        return False  # fakes are ordinary, unmetered accounts
+
     def hosted_audio(self, conn, account_id, job_id, units_ms, now, *, cloud=False, dispatched_ms=None):
         return None  # fakes/unmetered backends allow the speech stage
 
@@ -215,6 +218,10 @@ class ModuleBackend(Backend):
 
     def fail(self, conn, account_id, job_id, code, now):
         return self._call('queue', self.QUEUE['fail'], conn, account_id, job_id, code, now)
+
+    def hosted_account(self, conn, account_id):
+        from .. import hosted_invites
+        return hosted_invites.owner_for_storage(conn, account_id) is not None
 
     def hosted_audio(self, conn, account_id, job_id, units_ms, now, *, cloud=False, dispatched_ms=None):
         from .. import hosted_audio
@@ -376,13 +383,15 @@ def default_namer(db_path, account_id, batches, *, config=None, segment_uid=None
 
 
 class JobRunner:
-    def __init__(self, db_path, backend: Backend, clock, *, speech_loader, voice_loader,
+    def __init__(self, db_path, backend: Backend, clock, *, speech_loader, hosted_speech_loader=None, voice_loader,
                  rss=rss_bytes, report=None, namer=default_namer, notify=None, busy_timeout_ms=None,
                  voice_remote=None, cloud_asr=False):
         self.db_path = db_path
         self.backend = backend
         self.clock = clock
         self.speech_loader = speech_loader
+        # Hosted processing jobs never use third-party cloud ASR, even when speech_loader has cloud transcripts on.
+        self.hosted_speech_loader = hosted_speech_loader
         self.cloud_asr = cloud_asr
         self.voice_loader = voice_loader
         # `voice_relay.RemoteVoices` when a Mac is listed for voices: `(audio, segment, decoded, forgotten)` to
@@ -517,6 +526,7 @@ class JobRunner:
             try:
                 conn.execute('BEGIN')
                 key = self.backend.account_key(conn, account_id)
+                hosted = self.backend.hosted_account(conn, account_id)
                 segment = self.backend.segment_input(conn, key, account_id, job.segment_uid, job.generation)
                 conn.execute('COMMIT')
             finally:
@@ -530,7 +540,7 @@ class JobRunner:
             self._check_rss('decode')
             result.check_clock(decoded, start_ms=segment.start_ms, end_ms=segment.end_ms)
             private = [opuslog.Range(int(a), int(b)) for a, b in segment.private]
-            stt, pieces = self._speech(job, key, segment, decoded, forgotten, private)
+            stt, pieces = self._speech(job, key, segment, decoded, forgotten, private, hosted=hosted)
             voices, batches = self._voices(audio, segment, decoded, forgotten)
             audio = None
             body = result.build(job=job, segment=segment, decoded=decoded, stt=stt, pieces=pieces,
@@ -570,11 +580,12 @@ class JobRunner:
                 return remote
         return self._stage('voices', self.voice_loader, lambda m: diarize.diarize(m, decoded, forgotten))
 
-    def _speech(self, job: Job, key, segment: SegmentInput, decoded, forgotten, private):
+    def _speech(self, job: Job, key, segment: SegmentInput, decoded, forgotten, private, *, hosted=False):
         """The speech stage, bought at most once per job. Cloud transcription is paid and the voice stage after it can
         fail (a model that will not load, a restart, a crash), which puts the job back in the queue uncharged; so the
         words are saved (sealed, `processing_speech`) the moment they come back, and any later run of the same job
-        reuses them instead of sending the same audio again."""
+        reuses them instead of sending the same audio again. Hosted jobs use the relay/local loader only: their audio
+        never reaches third-party cloud ASR."""
         account_id, fingerprint = job.account_id, speech_fingerprint(segment)
         conn = db.connect(self.db_path, busy_timeout_ms=self.busy_timeout_ms or db.BUSY_TIMEOUT_MS)
         try:
@@ -586,18 +597,24 @@ class JobRunner:
             if out is not None:
                 LOG.info('job %s: speech reused from an earlier run', job.job_id)
                 return out
-        part = self._hosted_audio(job, decoded, forgotten, private)
+        cloud = self.cloud_asr and not hosted
+        speech_loader = self.hosted_speech_loader if hosted else self.speech_loader
+        if hosted and speech_loader is None:
+            if self.cloud_asr:
+                raise RuntimeError('hosted job needs a local speech loader')
+            speech_loader = self.speech_loader
+        part = self._hosted_audio(job, decoded, forgotten, private, cloud=cloud)
         loaded = []
 
         def load_speech():
-            model = self.speech_loader()
-            if self.cloud_asr:
+            model = speech_loader()
+            if cloud:
                 loaded.append(model)
             return model
 
         stt, pieces = self._stage('speech', load_speech,
                                   lambda m: asr.transcribe(m, decoded, forgotten, private=private))
-        if self.cloud_asr and part is not None:
+        if cloud and part is not None:
             self._hosted_speech_cost(job, loaded[0] if loaded else None, part)
         try:
             with self._transaction() as conn:
@@ -607,7 +624,7 @@ class JobRunner:
             LOG.warning('job %s: speech not saved: %s', job.job_id, type(error).__name__)
         return stt, pieces
 
-    def _hosted_audio(self, job: Job, decoded, forgotten, private=()):
+    def _hosted_audio(self, job: Job, decoded, forgotten, private=(), *, cloud=False):
         """Count retained sound frames from decoded samples after silence removal, before any transcription call."""
         units_ms = 0
         dispatched_ms = 0
@@ -616,7 +633,7 @@ class JobRunner:
             samples = decoded.pcm[a * opuslog.FRAME_SAMPLES:b * opuslog.FRAME_SAMPLES]
             if any(samples):
                 heard = True
-                if not (self.cloud_asr and asr.touches(decoded.walls, a, b, private)):
+                if not (cloud and asr.touches(decoded.walls, a, b, private)):
                     dispatched_ms += (b - a) * opuslog.FRAME_MS
                 units_ms += round(cloud_asr.sound_seconds(samples) * 50) * opuslog.FRAME_MS
         if not heard:
@@ -624,7 +641,7 @@ class JobRunner:
         units_ms = max(units_ms, 1)  # signal below the silence floor is still dispatched, with a 1 ms floor
         with self._transaction() as conn:
             outcome = self.backend.hosted_audio(conn, job.account_id, job.job_id, units_ms, self.clock.now_ms(),
-                                                cloud=self.cloud_asr, dispatched_ms=dispatched_ms)
+                                                cloud=cloud, dispatched_ms=dispatched_ms)
         if outcome == 'audio-too-long':
             raise HostedAudioTooLong()
         if isinstance(outcome, dict):
@@ -852,25 +869,38 @@ class Settings:
             raise SystemExit('Bad settings: %s' % error) from None
         return cls(env['RECAP_DATA_DIR'], env[MODELS_ENV], speech, cloud, relay_settings)
 
+    def _load_local(self):
+        return asr.load(self.models_dir, self.speech)
+
+    def _relay_factory(self):
+        if self.relay is None or not self.relay.speech_agents:  # a voices-only file leaves speech as it was
+            return None
+        from ..config import DATABASE_NAME
+        database_path = os.path.join(self.data_dir, DATABASE_NAME)
+        relay_settings = self.relay
+
+        def relay_factory():  # one client per relay agent, in file order
+            return [relay.RelayClient(database_path, relay_settings, agent=agent,
+                                      busy_timeout_ms=WORKER_BUSY_TIMEOUT_MS)
+                    for agent in relay_settings.speech_agents]
+        return relay_factory
+
+    def _relay_or_local_loader(self):
+        relay_factory = self._relay_factory()
+        if relay_factory is None:
+            return self._load_local
+        return cloud_asr.relay_only_loader(self._load_local, relay_factory)
+
     def speech_loader(self):
         """Parakeet as chosen, with cloud transcripts on wrapped in `cloud_asr.CloudSpeech`, or with relay only."""
-        def load_local():
-            return asr.load(self.models_dir, self.speech)
-        relay_factory = None
-        if self.relay is not None and self.relay.speech_agents:  # a voices-only file leaves speech as it was
-            from ..config import DATABASE_NAME
-            database_path = os.path.join(self.data_dir, DATABASE_NAME)
-            relay_settings = self.relay
-
-            def relay_factory():  # one client per relay agent, in file order
-                return [relay.RelayClient(database_path, relay_settings, agent=agent,
-                                          busy_timeout_ms=WORKER_BUSY_TIMEOUT_MS)
-                        for agent in relay_settings.speech_agents]
         if self.cloud is None:
-            if relay_factory is None:
-                return load_local
-            return cloud_asr.relay_only_loader(load_local, relay_factory)
-        return cloud_asr.loader(load_local, self.cloud, data_dir=self.data_dir, relay=relay_factory)
+            return self._relay_or_local_loader()
+        return cloud_asr.loader(self._load_local, self.cloud, data_dir=self.data_dir, relay=self._relay_factory())
+
+    def hosted_speech_loader(self):
+        """Hosted processing audio never reaches third-party cloud ASR, even when cloud transcripts are enabled:
+        use the configured first-party relay Mac and local Parakeet only."""
+        return self._relay_or_local_loader()
 
     def voice_remote(self):
         """`voice_relay.RemoteVoices` for the Macs the relay file lists for voices; None when it lists none."""
@@ -897,6 +927,7 @@ def _child_main(settings: Settings, channel):
     config = Config.from_env({**os.environ, 'RECAP_DATA_DIR': settings.data_dir})
     runner = JobRunner(config.database_path, ModuleBackend(config), SYSTEM,
                        speech_loader=settings.speech_loader(),
+                       hosted_speech_loader=settings.hosted_speech_loader(),
                        voice_loader=lambda: diarize.load(settings.models_dir),
                        voice_remote=settings.voice_remote(), cloud_asr=settings.cloud is not None,
                        report=lambda *message: channel.send(message), notify=wake.enqueue,
