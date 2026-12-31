@@ -62,7 +62,7 @@ import GRDB
                     for (prefix, showsHelp) in [("empty-home", true), ("empty-home-no-help", false)] {
                         let root = RecapsList(conversations: [], updatedAt: .now, playback: nil, sample: true,
                                               pendantProblem: HomeStatusNotice.pendant(paired: false), needsRecapHelp: showsHelp,
-                                              dayPage: DaySample.source([]))
+                                              dayPage: emptyDayPage())
                             .environment(\.collections, collections)
                         let name = "\(prefix)-\(pose)-\(mode)-\(typeName)"
                         try await capture(root, name: name, size: size, widthClass: widthClass, type: type, scheme: scheme) { nodes in
@@ -105,7 +105,7 @@ import GRDB
             XCTAssertTrue(labels.contains("Pair your pendant to start recording"))
         }
         try await LiveAccessibility.host(RecapsList(conversations: [], updatedAt: .now, playback: nil, sample: true,
-                                                    needsRecapHelp: false, dayPage: DaySample.source([])),
+                                                    needsRecapHelp: false, dayPage: emptyDayPage()),
                                          size: CGSize(width: 402, height: 874)) { host in
             let labels = LiveAccessibility.elements(in: host).map(\.label)
             XCTAssertTrue(labels.contains { $0.contains(HomeEmptyStart.importTitle) })
@@ -113,6 +113,15 @@ import GRDB
             XCTAssertFalse(labels.contains(HomeEmptyStart.aiSettings))
             XCTAssertFalse(labels.contains("Pair your pendant to start recording"))
         }
+    }
+
+    /// A real unrecorded Today page for the unfolded detail column, not the sample day's written summary.
+    private func emptyDayPage() -> DayPageSource {
+        let now = Date()
+        let day = DayLine.dayKey(for: now, timeZone: .current)
+        let content = DayPageContent.make(day: day, counts: DayLine.Counts(conversations: 0, minutes: 0, places: 0),
+                                          rollup: nil, now: now, timeZone: .current, locale: Locale(identifier: "en_US"))
+        return .sample(content, day: day)
     }
 
     private func capture<V: View>(_ view: V, name: String, size: CGSize, widthClass: UserInterfaceSizeClass,
@@ -141,13 +150,15 @@ import GRDB
         if type == .accessibility5 {
             for scroll in scrollViews(host.view) {
                 let bottom = max(-scroll.adjustedContentInset.top, scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom)
-                if bottom > scroll.contentOffset.y + 1 {
-                    scroll.setContentOffset(CGPoint(x: 0, y: bottom), animated: false)
+                var y = scroll.contentOffset.y
+                while y < bottom - 1 {
+                    y = min(bottom, y + scroll.bounds.height * 0.6)
+                    scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: y), animated: false)
+                    try await Task.sleep(for: .milliseconds(150))
+                    nodes += LiveAccessibility.elements(in: host.view)
                 }
             }
-            try await Task.sleep(for: .milliseconds(200))
             try save(host.view, size: size, to: folder.appendingPathComponent(name + "-bottom.png"))
-            nodes += LiveAccessibility.elements(in: host.view)
         }
         try check(nodes)
     }

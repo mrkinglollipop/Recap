@@ -13,12 +13,8 @@ import UIKit
 
     func testWelcomeAndRefusedSignInLayoutsAndScreenshots() async throws {
         let (welcome, welcomeServer) = try makeAccount(closed: false)
-        let (refused, refusedServer) = try makeAccount(closed: true)
-        await refused.signIn(anchor: UIWindow())
-        XCTAssertEqual(refused.signInFailure, .signupsClosed)
         // Keep the quiet passkey offer from taking over the first-start screen in this fixture.
         welcomeServer.failure = AccountError.unavailable
-        refusedServer.failure = AccountError.unavailable
         for (pose, size, widthClass) in Self.poses {
             for (mode, scheme) in [("light", ColorScheme.light), ("dark", .dark)] {
                 for (typeName, type) in [("default", DynamicTypeSize.large), ("ax5", .accessibility5)] {
@@ -39,6 +35,11 @@ import UIKit
                         let button = try XCTUnwrap(nodes.first { $0.isButton && $0.label.contains("Use Without an Account") }, "welcome \(suffix)")
                         XCTAssertGreaterThanOrEqual(button.object.accessibilityFrame.height, 43.5, "welcome \(suffix)")
                     }
+                    // Leaving the sign-in screen clears the refusal, so each refused render gets its own account.
+                    let (refused, refusedServer) = try makeAccount(closed: true)
+                    await refused.signIn(anchor: UIWindow())
+                    XCTAssertEqual(refused.signInFailure, .signupsClosed)
+                    refusedServer.failure = AccountError.unavailable
                     try await capture(AccountSetupView(account: refused), name: "refused-sign-in-\(suffix)", size: size, widthClass: widthClass,
                                       type: type, scheme: scheme) { nodes in
                         let labels = nodes.map(\.label)
