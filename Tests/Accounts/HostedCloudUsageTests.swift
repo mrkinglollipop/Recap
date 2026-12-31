@@ -3,6 +3,15 @@ import Foundation
 import XCTest
 
 final class HostedCloudUsageTests: XCTestCase {
+    func testHostedAudioWaitExplainsTheRecordingLimitWithoutInventingAReset() throws {
+        let notice = try XCTUnwrap(HostedCloudUsageNotice.make(from: .init(reason: "hosted-audio-too-long", resetAt: nil)))
+        XCTAssertTrue(notice.title.contains("too long"))
+        XCTAssertEqual(notice.detail, "Recording continues. Audio stays on this iPhone.")
+        let quota = try XCTUnwrap(HostedCloudUsageNotice.make(from: .init(reason: "hosted-pause:quota-exceeded", resetAt: 1_800_000_000_000)))
+        XCTAssertTrue(quota.detail.hasPrefix("Resets "))
+        XCTAssertTrue(quota.detail.hasSuffix(notice.detail))
+    }
+
     func testReservationsCountAndOneLimitDoesNotPauseTheOthers() throws {
         let usage = try fixture()
         XCTAssertEqual(usage.status(for: .audio), .near)

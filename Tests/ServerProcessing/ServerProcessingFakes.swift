@@ -30,6 +30,7 @@ final class FakeProcessingServer: ServerProcessingAPI {
     var results: [String: Data] = [:]
     /// Only the result request cannot reach the server (every other call answers).
     var resultUnreachable = false
+    var recoveredHostedPause: ServerProcessingWire.HostedPause?
     private(set) var acks: [(job: String, ack: ServerProcessingWire.Ack)] = []
     private(set) var releases: [(job: String, reason: String)] = []
     var releaseAnswer: ServerProcessingWire.Release = .released
@@ -47,10 +48,11 @@ final class FakeProcessingServer: ServerProcessingAPI {
         if down || upload && uploadsDown { throw ServerProcessingError.unreachable }
     }
     /// A job state change, as the worker or the API records it (contract 2.5).
-    func event(_ job: String, _ state: String, error: String? = nil, lease: Int64? = nil) {
+    func event(_ job: String, _ state: String, error: String? = nil, lease: Int64? = nil,
+               hostedPause: ServerProcessingWire.HostedPause? = nil) {
         guard let uid = jobs[job]?.uid else { return }
         jobs[job] = (uid, state)
-        events.append(.init(jobId: job, segmentUid: uid, kind: "process", state: state, error: error, leaseExpiresAt: lease, seq: Int64(events.count + 1)))
+        events.append(.init(jobId: job, segmentUid: uid, kind: "process", state: state, error: error, leaseExpiresAt: lease, seq: Int64(events.count + 1), hostedPause: hostedPause))
     }
 
     func capabilities() async throws -> ServerProcessingWire.Capabilities { try gate("capabilities"); return capabilitiesAnswer }
@@ -79,6 +81,10 @@ final class FakeProcessingServer: ServerProcessingAPI {
         guard manifest.process else { return .init(segment: nil, job: nil) }
         let job = "job-\(jobs.count + 1)", lease = now() + 30 * 60_000
         jobs[job] = (segmentUID, "queued")
+        if let pause = recoveredHostedPause {
+            return .init(segment: nil, job: .init(jobId: job, segmentUid: segmentUID, kind: "process", state: "retry_wait",
+                                                 error: pause.error, leaseExpiresAt: lease, seq: nil, hostedPause: pause))
+        }
         event(job, "queued", lease: lease)
         return .init(segment: nil, job: .init(jobId: job, segmentUid: segmentUID, kind: "process", state: "queued", error: nil, leaseExpiresAt: lease, seq: nil))
     }

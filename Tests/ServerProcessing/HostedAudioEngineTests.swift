@@ -1,0 +1,180 @@
+import XCTest
+@testable import Recap
+
+final class HostedAudioEngineTests: XCTestCase {
+    private let start = Int64(ServerProcessingFixture.start)
+
+    func testHostedSessionTranscribesWithoutChangingTheExistingChoiceOrDeletingAudio() async throws {
+        let f = try makeHosted()
+        let bytes = try Data(contentsOf: f.url)
+
+        _ = await f.engine.tick()
+
+        XCTAssertEqual(try f.processingState(), "queued")
+        XCTAssertEqual(f.server.stored[try f.uid()], bytes)
+        guard try f.processingState() == "queued" else { return }
+        try await f.coordinator.catchUp()
+        XCTAssertEqual(try f.chunkTexts(), [], "The phone must leave hosted-owned audio alone.")
+        let job = try f.job()
+        f.server.event(job, "done")
+        f.server.results[job] = try f.resultBody(job: job, pieces: [(start + 100, start + 2_000, "hosted fixture words")])
+        _ = await f.engine.tick()
+
+        XCTAssertEqual(try f.chunkTexts(), ["hosted fixture words"])
+        XCTAssertEqual(try Data(contentsOf: f.url), bytes)
+        XCTAssertEqual(try f.engine.ownerChoice(), .iphone)
+    }
+    func testPriorRecordingDoesNotGoToHostedServer() async throws {
+        let f = try makeHosted(joinedAt: start)
+        _ = await f.engine.tick()
+        XCTAssertEqual(f.server.uploadCalls, 0)
+        try await f.coordinator.catchUp()
+        XCTAssertEqual(try f.chunkEngines(), ["fake"])
+    }
+
+    func testOlderServerNeverReceivesHostedAudio() async throws {
+        let f = try makeHosted()
+        f.server.capabilitiesAnswer.hostedAudioScope = nil
+        _ = await f.engine.tick()
+        XCTAssertEqual(f.server.uploadCalls, 0)
+        try await f.coordinator.catchUp()
+        XCTAssertEqual(try f.chunkEngines(), ["fake"])
+    }
+
+    func testKeptPrivateOverlapAfterTheFileStartNeverUploads() async throws {
+        let f = try makeHosted()
+        try f.execute("""
+            INSERT INTO rule_processing_interval(rule_id,start_time,end_time,private_level,priority,until_conversation_end)
+            VALUES('fixture-private',?,?,?,0,0)
+            """, [start + 100, start + 2_000, RulePrivateLevel.noCloudAI.rawValue])
+        _ = await f.engine.tick()
+        XCTAssertEqual(f.server.uploadCalls, 0)
+        try await f.coordinator.catchUp()
+        XCTAssertEqual(try f.chunkEngines(), ["fake"])
+    }
+
+    func testHostedPrivacyIsCheckedAgainBetweenBeginAndChunk() async throws {
+        let f = try makeHosted()
+        f.server.uploadGate = {
+            try? f.write { try AccountSettings.set($0, value: true, forKey: "processing.onDeviceOnly") }
+        }
+
+        _ = await f.engine.tick()
+
+        XCTAssertTrue(f.server.calls.contains("begin"))
+        XCTAssertFalse(f.server.calls.contains("chunk"))
+        XCTAssertFalse(f.server.calls.contains("complete"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: f.url.path))
+    }
+
+    func testLeavingStopsNewUploadsAndDoesNotOverwriteEarlierChoice() async throws {
+        let f = try makeHosted()
+        _ = await f.engine.tick()
+        let existingUploads = f.server.uploadCalls
+        XCTAssertGreaterThan(existingUploads, 0)
+        f.state.hostedMembership?.active = false
+        let new = try f.addSegment(after: 3_600_000)
+        _ = await f.engine.tick()
+        XCTAssertEqual(f.server.uploadCalls, existingUploads)
+        XCTAssertNil(try f.string("SELECT state FROM server_processing WHERE segment_id=?", [new.segment]))
+        XCTAssertEqual(try f.engine.ownerChoice(), .iphone)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: f.url.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: new.url.path))
+    }
+
+    func testHostedAllowancePauseKeepsJobEvenDuringLaterNetworkOutage() async throws {
+        let f = try makeHosted()
+        _ = await f.engine.tick()
+        let job = try f.job()
+        let reset = f.clock + 86_400_000
+        f.server.event(job, "retry_wait", error: "quota-exceeded",
+                       hostedPause: .init(error: "quota-exceeded", resetAtMs: reset))
+        _ = await f.engine.tick()
+        f.server.down = true
+        _ = await f.engine.tick()
+        f.advance(minutes: 20)
+        _ = await f.engine.tick()
+        try await f.coordinator.catchUp()
+        XCTAssertEqual(try f.job(), job)
+        XCTAssertEqual(try f.chunkTexts(), [])
+        XCTAssertEqual(try f.engine.hostedAudioWait()?.resetAt, reset)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: f.url.path))
+    }
+
+    func testHostedUploadRecoveryReadsPauseFromCompletionEvenWithoutFeedEvent() async throws {
+        let f = try makeHosted()
+        let reset = f.clock + 60_000
+        f.server.recoveredHostedPause = .init(error: "quota-exceeded", resetAtMs: reset)
+        _ = await f.engine.tick()
+        XCTAssertEqual(try f.engine.hostedAudioWait()?.resetAt, reset)
+        XCTAssertEqual(f.server.uploadCalls, 3)
+        let job = try f.job()
+        _ = await f.engine.tick()
+        XCTAssertEqual(try f.job(), job)
+        XCTAssertEqual(f.server.uploadCalls, 3)
+    }
+
+    func testHostedOutageLetsPhoneFinishAndLateResultDoesNotWriteTwice() async throws {
+        let f = try makeHosted(personalCloudDraft: true)
+        _ = await f.engine.tick()
+        let job = try f.job()
+        f.server.down = true
+        _ = await f.engine.tick()
+        f.advance(minutes: 16)
+        _ = await f.engine.tick()
+        try await f.coordinator.catchUp()
+        let phoneWords = try f.chunkTexts()
+        XCTAssertEqual(try f.chunkEngines(), ["fake"])
+        let rank = try XCTUnwrap(f.int("SELECT e.rank FROM transcript_run r JOIN stt_engine e ON e.id=r.engine_id WHERE r.state='current'"))
+        let wanted = try f.int("SELECT wants_rank FROM transcript_run WHERE state='current'")
+        XCTAssertFalse(TranscriptionUpgradeQueue.needsPass(rank: Int(rank), wants: wanted.map(Int.init),
+                                                            requested: false, target: TranscriberRoute.cloudRank),
+                       "A local takeover must not schedule a later paid upgrade.")
+        f.server.down = false
+        f.server.event(job, "done")
+        f.server.results[job] = try f.resultBody(job: job, pieces: [(start + 100, start + 2_000, "late hosted words")])
+        _ = await f.engine.tick()
+        XCTAssertEqual(try f.chunkTexts(), phoneWords)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: f.url.path))
+    }
+
+    func testForgetSurvivesOfflineLeaveAndEngineRestart() async throws {
+        let f = try makeHosted()
+        _ = await f.engine.tick()
+        let uid = try f.uid()
+        XCTAssertNotNil(f.server.stored[uid])
+        f.server.down = true
+        f.state.hostedMembership?.active = false
+        let segment = try f.segmentID()
+        try f.write { try f.repository.forget(segmentID: segment, start: start, end: start + 5_000, in: $0) }
+        _ = await f.engine.tick()
+        XCTAssertNotNil(f.server.stored[uid])
+        f.server.down = false
+        f.server.forgetState = { _ in "pending" }
+        let repository = try TranscriptRepository(database: RecapDatabase(path: f.root.appendingPathComponent("recap.sqlite").path), root: f.root)
+        let reopened = ServerProcessingEngine(repository: repository, defaults: f.defaults, session: { nil },
+                                              clock: { f.clock }, autoRun: false,
+                                              hostedMembership: { f.state.hostedMembership }, makeHostedAPI: { _ in f.server })
+        _ = await reopened.tick()
+        XCTAssertEqual(f.server.forgetBatches.last?.first?.segmentUid, uid)
+        XCTAssertEqual(f.server.forgetBatches.last?.first?.startMs, start)
+        XCTAssertEqual(f.server.forgetBatches.last?.first?.endMs, start + 5_000)
+        let first = try XCTUnwrap(f.server.forgetBatches.last)
+        f.server.forgetState = { _ in "done" }
+        _ = await reopened.tick()
+        XCTAssertEqual(f.server.forgetBatches.last, first, "Pending purges retry with the original identity.")
+        let count = f.server.forgetBatches.count
+        _ = await reopened.tick()
+        XCTAssertEqual(f.server.forgetBatches.count, count, "A confirmed purge has no outstanding retry.")
+    }
+
+    private func makeHosted(joinedAt: Int64? = nil, personalCloudDraft: Bool = false) throws -> ServerProcessingFixture {
+        let origin = try XCTUnwrap(URL(string: "https://cloud.example.com"))
+        let account = AccountSession(token: "fixture-hosted-token", accountID: "fixture-hosted-account",
+                                     appleUser: "fixture-user", created: false, issuingOrigin: origin)
+        return try ServerProcessingFixture(test: self, mode: .iphone, account: account,
+                                           hostedMembership: .init(origin: origin, session: account,
+                                                                   joinedAt: joinedAt ?? start - 1, active: true),
+                                           personalCloudDraft: personalCloudDraft)
+    }
+}

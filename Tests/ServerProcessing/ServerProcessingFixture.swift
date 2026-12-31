@@ -6,6 +6,7 @@ import GRDB
 final class ServerFixtureState {
     var clock: Int64 = 1_700_000_100_000
     var signedIn = true
+    var hostedMembership: HostedCloudMembership?
     var phoneEngines = 0
     /// Awaited by the phone's engine before it finishes a segment (nothing is sealed until it returns).
     var phoneGate: (() async -> Void)?
@@ -35,7 +36,9 @@ final class ServerProcessingFixture {
     /// over the in-memory server (the server itself when nil).
     init(test: XCTestCase, mode: ServerProcessingMode, frames: Int = 250, withEngine: Bool = true,
          voiceprints: (@MainActor (ServerProcessingMode, String?) -> Void)? = nil, autoRun: Bool = false,
-         api: ((FakeProcessingServer) -> ServerProcessingAPI)? = nil, roundPriority: TaskPriority = .utility) throws {
+         api: ((FakeProcessingServer) -> ServerProcessingAPI)? = nil, account: AccountSession = ServerProcessingFixture.session,
+         roundPriority: TaskPriority = .utility, hostedMembership: HostedCloudMembership? = nil,
+         personalCloudDraft: Bool = false) throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("srv1-" + UUID().uuidString)
         self.root = root
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -45,17 +48,29 @@ final class ServerProcessingFixture {
         let state = state, server = server
         let madeAPI = api?(server)
         server.now = { state.clock }
+        state.hostedMembership = hostedMembership
+        if hostedMembership != nil { server.capabilitiesAnswer.hostedAudioScope = true }
         let engineSleep: (TimeInterval) async throws -> Void = autoRun
             ? { _ in try await Task.sleep(for: .seconds(3_600)) }
             : { _ in }
         engine = ServerProcessingEngine(repository: repository, defaults: defaults,
-                                        session: { state.signedIn ? ServerProcessingFixture.session : nil },
+                                        session: { state.signedIn ? account : nil },
                                         makeAPI: { _ in madeAPI ?? server }, clock: { state.clock }, sleep: engineSleep, autoRun: autoRun, voiceprints: voiceprints,
-                                        roundPriority: roundPriority)
-        coordinator = TranscriptionCoordinator(repository: repository, maxChunkSeconds: 30, server: withEngine ? engine : nil) {
+                                        roundPriority: roundPriority, hostedMembership: { state.hostedMembership },
+                                        makeHostedAPI: { _ in server })
+        let phone: () -> any STTEngine = {
             state.phoneEngines += 1
             return ServerTestSTT(beforeFinish: { await state.phoneGate?() })
         }
+        let draft: DraftTranscriber? = personalCloudDraft ? DraftTranscriber(database: repository.database, engines: .init(
+            route: { _ in CTX1Tests.route(.cloud) },
+            cloud: { _ in
+                XCTFail("A hosted recording returned to this phone cannot spend a personal key.")
+                throw ProviderError.transport
+            },
+            parakeet: { nil }, apple: phone, phoneFallback: { phone() })) : nil
+        coordinator = TranscriptionCoordinator(repository: repository, maxChunkSeconds: 30, draft: draft,
+                                                server: withEngine ? engine : nil, makeEngine: { phone() })
         try repository.database.queue.write { try AccountSettings.set($0, value: mode.rawValue, forKey: ServerProcessingMode.settingKey) }
         let data = try Data(contentsOf: XCTUnwrap(Bundle(for: ServerProcessingFixture.self).url(forResource: "known-speech", withExtension: "frames")))
         let size: UInt16 = try data.integer(at: 0)

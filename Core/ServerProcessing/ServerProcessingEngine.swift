@@ -67,6 +67,8 @@ final class ServerProcessingEngine: @unchecked Sendable {
     private let defaults: UserDefaults
     private let session: () -> AccountSession?
     private let makeAPI: (AccountSession) -> ServerProcessingAPI
+    private let hostedMembership: () -> HostedCloudMembership?
+    private let makeHostedAPI: (HostedCloudMembership) -> ServerProcessingAPI
     private let clock: () -> Int64
     private let sleep: (TimeInterval) async throws -> Void
     /// False in tests: rounds run only when the test calls `tick()`.
@@ -110,8 +112,13 @@ final class ServerProcessingEngine: @unchecked Sendable {
          clock: @escaping () -> Int64 = { Int64((Date().timeIntervalSince1970 * 1000).rounded()) },
          sleep: @escaping (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }, autoRun: Bool = true,
          voiceprints: (@MainActor (ServerProcessingMode, String?) -> Void)? = nil,
-         voiceprintsOnServer: (() -> Bool)? = nil, roundPriority: TaskPriority = .utility) {
+         voiceprintsOnServer: (() -> Bool)? = nil, roundPriority: TaskPriority = .utility,
+         hostedMembership: @escaping () -> HostedCloudMembership? = { nil },
+         makeHostedAPI: @escaping (HostedCloudMembership) -> ServerProcessingAPI = {
+             ServerProcessingClient(baseURL: $0.origin, token: $0.session.token, hosted: true)
+         }) {
         self.repository = repository; self.defaults = defaults; self.session = session; self.makeAPI = makeAPI
+        self.hostedMembership = hostedMembership; self.makeHostedAPI = makeHostedAPI
         self.clock = clock; self.sleep = sleep; self.autoRun = autoRun; self.voiceprints = voiceprints
         self.roundPriority = roundPriority
         self.voiceprintsOnServer = voiceprintsOnServer ?? {
@@ -138,7 +145,12 @@ final class ServerProcessingEngine: @unchecked Sendable {
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil, AccountConfiguration.enabled else { return nil }
         let session: () -> AccountSession? = { try? AccountConfiguration.savedSession() }
         let engine = ServerProcessingEngine(repository: repository, session: session,
-                                            voiceprints: ServerVoiceprintLink.updater(database: repository.database, session: session))
+                                            voiceprints: ServerVoiceprintLink.updater(database: repository.database, session: session),
+                                            hostedMembership: {
+            guard let configuration = HostedCloudConfiguration(),
+                  let member = try? HostedCloudMembershipStore().read(), member.origin == configuration.origin else { return nil }
+            return member
+        })
         // Chunks go as background upload tasks, so iOS keeps sending them while Recap is suspended.
         engine.uploader.chunks = ServerBackgroundChunks.live(root: repository.root, database: repository.database, account: session,
                                                              mode: { [weak engine] in (try? engine?.configuredMode()) ?? .iphone },
@@ -171,7 +183,9 @@ final class ServerProcessingEngine: @unchecked Sendable {
                 guard path.hasPrefix(root), !path.hasPrefix(root + "audio/external/") else { return }
                 // A closed file goes up without waiting for a phone pass (which may not run off screen). Registration
                 // is the same idempotent step every pass takes; in This iPhone only nothing changes.
-                if (try? self.configuredMode()) ?? .iphone != .iphone { try? self.repository.register(url: url) }
+                if self.hostedMembership()?.active == true || (try? self.configuredMode()) ?? .iphone != .iphone {
+                    try? self.repository.register(url: url)
+                }
                 self.kick()
             }
         })
@@ -255,8 +269,8 @@ final class ServerProcessingEngine: @unchecked Sendable {
                          now: Int64 = Int64((Date().timeIntervalSince1970 * 1000).rounded())) -> ServerProcessingPresence {
         let read = try? database.queue.read { db -> (String?, Int, Int, Bool) in
             let stored = try AccountSettings.object(db, forKey: ServerProcessingMode.settingKey) as? String
-            let open = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM server_processing sp WHERE sp.state IN (\(ServerProcessingSchema.serverOwnedStates))") ?? 0
-            let held = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM server_processing sp WHERE \(heldCondition)") ?? 0
+            let open = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM server_processing sp WHERE sp.hosted_origin IS NULL AND sp.state IN (\(ServerProcessingSchema.serverOwnedStates))") ?? 0
+            let held = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM server_processing sp WHERE sp.hosted_origin IS NULL AND (\(heldCondition))") ?? 0
             let onDeviceOnly = try ServerProcessingMode.onDeviceOnly(db)
             return (stored, open, held, onDeviceOnly)
         }
@@ -298,6 +312,10 @@ final class ServerProcessingEngine: @unchecked Sendable {
     ///
     /// Server only, once the server has been ready here, claims whatever the server last answered: its segments wait.
     func claimNow() throws {
+        if let membership = hostedMembership(), membership.active {
+            try database.queue.write { try HostedAudioStorage.claim($0, membership: membership, now: clock()) }
+            return
+        }
         let mode = try configuredMode()
         guard mode.usesServer, let account = session(),
               defaults.bool(forKey: Self.availableKey(account.accountID)) || waitsForServer(mode, account: account) else { return }
@@ -353,7 +371,7 @@ final class ServerProcessingEngine: @unchecked Sendable {
         await inForgetTurn {
             // From here a new removal starts another send: this one may already have read the outbox.
             self.lock.withLock { self.forgetStarted = false }
-            guard let account = self.session(), let mode = try? self.configuredMode(),
+            guard let account = self.session(), account.issuingOrigin == nil, let mode = try? self.configuredMode(),
                   (try? self.outbox.hasUnconfirmed()) == true,
                   mode.usesServer || (try? self.hasServerCopy()) == true || self.voiceprintsOnServer() else { return }
             let reach = ServerReachability(defaults: self.defaults, account: account.accountID)
@@ -382,14 +400,15 @@ final class ServerProcessingEngine: @unchecked Sendable {
     /// (`promoteKeepOnly`), and once recording stops nothing else would start a round for it, so one starts now. Only
     /// in a server mode, and only when such a segment is waiting.
     func phonePassEnded() {
-        guard (try? configuredMode().usesServer) == true else { return }
+        guard hostedMembership()?.active == true || (try? configuredMode().usesServer) == true else { return }
         // A file that closed while this pass ran was not claimed (the pass held the claim): claim and upload it now,
         // without waiting for the next file close or for the pass's own gate (`mayRun`).
         if lock.withLock({ () -> Bool in let refused = claimRefused; claimRefused = false; return refused }) { kick(); return }
+        guard hostedMembership()?.active != true else { return }
         let due = (try? database.queue.read { db in
             try Bool.fetchOne(db, sql: """
                 SELECT EXISTS(SELECT 1 FROM server_processing sp JOIN transcription_progress p ON p.segment_id=sp.segment_id
-                               WHERE sp.state='phone' AND sp.job_id IS NULL AND p.sealed=1)
+                               WHERE sp.hosted_origin IS NULL AND sp.state='phone' AND sp.job_id IS NULL AND p.sealed=1)
                 """) ?? false
         }) ?? false
         if due { kick() }
@@ -443,9 +462,11 @@ final class ServerProcessingEngine: @unchecked Sendable {
     }
 
     private struct OpenRow { let segment: Int64; let state: ServerProcessingState; let job: String?; let lease: Int64?; let error: String? }
-    private func rows(_ sql: String, _ arguments: StatementArguments = []) throws -> [OpenRow] {
+    private func rows(_ sql: String, _ arguments: StatementArguments = [],
+                      hosted: HostedAudioStorage.Destination? = nil) throws -> [OpenRow] {
         try database.queue.read { db in
-            try Row.fetchAll(db, sql: "SELECT sp.segment_id,sp.state,sp.job_id,sp.lease_expires_at,sp.last_error FROM server_processing sp JOIN segment s ON s.id=sp.segment_id WHERE \(sql) ORDER BY s.start_time,s.id", arguments: arguments)
+            try Row.fetchAll(db, sql: "SELECT sp.segment_id,sp.state,sp.job_id,sp.lease_expires_at,sp.last_error FROM server_processing sp JOIN segment s ON s.id=sp.segment_id WHERE sp.hosted_origin IS ? AND sp.hosted_account IS ? AND (\(sql)) ORDER BY s.start_time,s.id",
+                             arguments: [hosted?.origin, hosted?.account] + arguments)
                 .compactMap { row in
                     ServerProcessingState(rawValue: row["state"]).map {
                         OpenRow(segment: row["segment_id"], state: $0, job: row["job_id"], lease: row["lease_expires_at"], error: row["last_error"])
@@ -455,7 +476,7 @@ final class ServerProcessingEngine: @unchecked Sendable {
     }
     // Synchronous on purpose: from an async context GRDB's async overloads would be chosen.
     private func hasServerCopy() throws -> Bool {
-        try database.queue.read { try Bool.fetchOne($0, sql: "SELECT EXISTS(SELECT 1 FROM server_processing WHERE upload_id IS NOT NULL OR job_id IS NOT NULL)") ?? false }
+        try database.queue.read { try Bool.fetchOne($0, sql: "SELECT EXISTS(SELECT 1 FROM server_processing WHERE hosted_origin IS NULL AND (upload_id IS NOT NULL OR job_id IS NOT NULL))") ?? false }
     }
     private func storedUploadID(_ segment: Int64) throws -> String {
         try database.queue.read { try String.fetchOne($0, sql: "SELECT upload_id FROM server_processing WHERE segment_id=?", arguments: [segment]) }
@@ -470,7 +491,7 @@ final class ServerProcessingEngine: @unchecked Sendable {
     private func promoteKeepOnly() throws {
         try database.queue.write { db in
             try db.execute(sql: """
-                UPDATE server_processing SET state='keep_only',upload_id=NULL,sha256=NULL,updated_at=? WHERE state='phone' AND job_id IS NULL
+                UPDATE server_processing SET state='keep_only',upload_id=NULL,sha256=NULL,updated_at=? WHERE hosted_origin IS NULL AND state='phone' AND job_id IS NULL
                   AND EXISTS(SELECT 1 FROM transcription_progress p WHERE p.segment_id=server_processing.segment_id AND p.sealed=1)
                 """, arguments: [clock()])
         }
@@ -497,7 +518,8 @@ final class ServerProcessingEngine: @unchecked Sendable {
         HeatActivity.mark("server_round", started: true) // Wall time of one upload/poll round (cloud-only audit).
         defer { HeatActivity.mark("server_round", started: false) }
         tidy()
-        guard session()?.issuingOrigin == nil else { return false }
+        let hostedBusy = try await hostedRound()
+        guard session()?.issuingOrigin == nil, hostedMembership()?.active != true else { return hostedBusy }
         // An owner who never chose: the default follows whether this account's server has been ready here
         // (`serverReady`), so until it has, ask it first. Until it says yes, nothing changes: This iPhone only.
         // With On-Device Only on the default stays This iPhone only whatever the server says, so it is not asked.
@@ -519,11 +541,11 @@ final class ServerProcessingEngine: @unchecked Sendable {
         let onServer = try hasServerCopy() || voiceprintsOnServer()
         let forgets = try outbox.hasUnconfirmed() && (mode.usesServer || onServer)
         // This iPhone only, nothing on the server: no call at all (contract 7.2).
-        if !mode.usesServer, open.isEmpty, owed.isEmpty, !forgets { return false }
+        if !mode.usesServer, open.isEmpty, owed.isEmpty, !forgets { return hostedBusy }
         guard let account = session() else {
             // No account: what the server owned comes back now; a release is sent once an account is back.
             if !open.isEmpty { try takeBackLocally(open, reason: "unreachable"); await hooksReturned() }
-            return false
+            return hostedBusy
         }
         let api = client(for: account), reach = ServerReachability(defaults: defaults, account: account.accountID)
         // Forgets first (contract 6): a removal the owner made never waits behind this round's other calls, an upload
@@ -583,7 +605,206 @@ final class ServerProcessingEngine: @unchecked Sendable {
         // A held recording (Server only) needs no round until the owner picks another mode, which wakes the engine.
         let still = try rows("(sp.state IN (\(ServerProcessingSchema.serverOwnedStates),'keep_only') AND NOT (\(Self.heldCondition))) OR (sp.state='phone' AND sp.job_id IS NOT NULL)")
         let unsent = try outbox.hasUnconfirmed() && (effective.usesServer || onServer)
-        return !still.isEmpty || unsent || voicesLeft
+        return hostedBusy || !still.isEmpty || unsent || voicesLeft
+    }
+
+    // MARK: - Invite-only first-party audio
+
+    static let hostedAudioChanged = Notification.Name("ServerProcessingEngine.hostedAudioChanged")
+    struct HostedAudioWait: Equatable {
+        let reason: String
+        let resetAt: Int64?
+    }
+
+    func hostedAudioWait() throws -> HostedAudioWait? {
+        guard let member = hostedMembership(), member.active else { return nil }
+        let scope = HostedAudioStorage.Destination(member)
+        return try database.queue.read { db in
+            try Row.fetchOne(db, sql: """
+                SELECT last_error,hosted_pause_reset FROM server_processing
+                WHERE hosted_origin=? AND hosted_account=? AND state IN ('waiting','uploading','queued','running')
+                  AND (last_error LIKE 'hosted-pause:%' OR last_error='hosted-audio-too-long')
+                ORDER BY last_error='hosted-audio-too-long' DESC,updated_at DESC LIMIT 1
+                """, arguments: [scope.origin, scope.account]).map {
+                HostedAudioWait(reason: $0["last_error"], resetAt: $0["hosted_pause_reset"])
+            }
+        }
+    }
+
+    private struct HostedUploadStopped: Error {}
+
+    private func hostedRound() async throws -> Bool {
+        let before = try hostedAudioWait()
+        defer {
+            if (try? hostedAudioWait()) != before {
+                Task { @MainActor in NotificationCenter.default.post(name: Self.hostedAudioChanged, object: nil) }
+            }
+        }
+        let member = hostedMembership()
+        let scope = member.map(HostedAudioStorage.Destination.init)
+        let active = member?.active == true
+        // Keychain loss, leaving or privacy wins over any outstanding server result. Retain the
+        // upload receipt and deletion destination, but give the local copy back without a network wait.
+        let returned = try await database.queue.write { db -> Bool in
+            let allowed = try active && !ServerProcessingMode.onDeviceOnly(db)
+            try db.execute(sql: """
+                UPDATE server_processing SET state='phone',last_error='hosted-returned',hosted_pause_reset=NULL,updated_at=?
+                WHERE hosted_origin IS NOT NULL AND state IN (\(ServerProcessingSchema.serverOwnedStates))
+                  AND (?=0 OR hosted_origin IS NOT ? OR hosted_account IS NOT ?)
+                """, arguments: [self.clock(), allowed, scope?.origin, scope?.account])
+            return db.changesCount > 0
+        }
+        if returned { await hooksReturned() }
+        guard let member, let scope else { return false }
+        let owes = try await database.queue.read { try HostedAudioStorage.owesForget($0, target: scope) }
+        if active, try !onDeviceOnly(), let hooks = currentHooks(), !(await hooks.claim()) {
+            lock.withLock { claimRefused = true }
+        }
+        let inFlight = try !rows("sp.state IN (\(ServerProcessingSchema.serverOwnedStates))", hosted: scope).isEmpty
+        guard inFlight || owes else { return false }
+        let api = makeHostedAPI(member)
+        let featureReach = ServerReachability(defaults: defaults, account: "hosted-capabilities:" + scope.key)
+        let uploadReach = ServerReachability(defaults: defaults, account: "hosted-upload:" + scope.key)
+        let jobsReach = ServerReachability(defaults: defaults, account: "hosted-jobs:" + scope.key)
+        let resultReach = ServerReachability(defaults: defaults, account: "hosted-result:" + scope.key)
+        // Confirm marked traffic is supported even when no uploads are owed. Older servers can
+        // ignore the header and route to an ordinary account instead.
+        let canUseScope: Bool
+        do {
+            canUseScope = try await featureReach.observe(.request, now: clock) {
+                try await api.capabilities().hostedAudioScope == true
+            }
+        } catch {
+            try await hostedUsePhoneWhenUnreachable(scope: scope, feature: featureReach, upload: uploadReach,
+                                                   jobs: jobsReach, result: resultReach)
+            if try !rows("sp.state IN (\(ServerProcessingSchema.serverOwnedStates))", hosted: scope).isEmpty { return true }
+            return owes
+        }
+        guard canUseScope else {
+            let open = try rows("sp.state IN (\(ServerProcessingSchema.serverOwnedStates))", hosted: scope)
+                .filter { !Self.isHostedLimit($0.error) }
+            if !open.isEmpty { try takeBackLocally(open, reason: "hosted-scope-unavailable"); await hooksReturned() }
+            return owes
+        }
+        if owes {
+            // Forget always runs before new audio, including after leave or with On-Device Only.
+            try? await HostedAudioStorage.sendForgets(database, target: scope, api: api)
+        }
+        guard active, try !onDeviceOnly() else {
+            return try await database.queue.read { try HostedAudioStorage.owesForget($0, target: scope) }
+        }
+        try await hostedUsePhoneWhenUnreachable(scope: scope, feature: featureReach, upload: uploadReach,
+                                               jobs: jobsReach, result: resultReach)
+        var returnedToPhone = false
+        uploads: for row in try rows("sp.state IN ('waiting','uploading')", hosted: scope) {
+            guard try due(row.segment) else { continue }
+            if try await !database.queue.read({ try HostedAudioStorage.permits($0, segment: row.segment, joinedAt: member.joinedAt) }) {
+                try takeBackLocally([row], reason: "hosted-private")
+                returnedToPhone = true
+                continue
+            }
+            let uploadID = try storedUploadID(row.segment)
+            switch prepare(row.segment, process: true, uploadID: uploadID) {
+            case .wait: continue
+            case .notUploadable(let reason) where reason == "too-long" || reason == "too-large":
+                try set(row.segment, "state='queued',last_error='hosted-audio-too-long'")
+            case .notUploadable:
+                try takeBackLocally([row], reason: "hosted-no-audio")
+                returnedToPhone = true
+            case .ready(let prepared):
+                do {
+                    try hostedAuthorize(prepared, membership: member)
+                    try await database.queue.write { db in
+                        guard try HostedAudioStorage.permits(db, segment: row.segment, joinedAt: member.joinedAt,
+                                                            fileEnd: prepared.manifest.endMs) else { throw HostedUploadStopped() }
+                        try HostedAudioStorage.rememberUpload(db, target: scope, uid: prepared.uid)
+                        try db.execute(sql: """
+                            UPDATE server_processing SET state='uploading',upload_id=?,sha256=?,updated_at=?
+                            WHERE segment_id=? AND state IN ('waiting','uploading')
+                            """, arguments: [uploadID, prepared.manifest.sha256, self.clock(), row.segment])
+                    }
+                    // Hosted uploads use foreground chunks so this per-request privacy check cannot
+                    // be bypassed by a chunk enqueued with the operating system before a privacy edit.
+                    let result = try await uploader.upload(prepared, api: api, reachability: uploadReach, now: clock,
+                                                           cellular: true, track: true, transport: ServerForegroundChunks(), hosted: true) {
+                        try self.hostedAuthorize(prepared, membership: member)
+                    }
+                    switch result {
+                    case .job(let id, let state, let lease, let error, let pause):
+                        let mapped = state == "running" || state == "done" ? state : "queued"
+                        let reason = error == "audio-too-long" ? "hosted-audio-too-long" : pause.map { "hosted-pause:" + $0.error }
+                        try set(row.segment, "state=?,job_id=?,lease_expires_at=?,upload_failures=0,last_error=?,hosted_pause_reset=?",
+                                [mapped, id, lease, reason, pause?.resetAtMs])
+                    case .kept, .noJob:
+                        try takeBackLocally([row], reason: "hosted-no-job")
+                        returnedToPhone = true
+                    }
+                } catch is HostedUploadStopped {
+                    try takeBackLocally([row], reason: "hosted-privacy-changed")
+                    returnedToPhone = true
+                } catch ServerProcessingError.unreachable {
+                    try set(row.segment, "upload_failures=upload_failures+1,last_error='unreachable'")
+                    break uploads
+                } catch let error as ServerProcessingError {
+                    if error.code == "segment-deleted" {
+                        try set(row.segment, "state='phone',job_id=NULL,last_error='hosted-deleted'")
+                        returnedToPhone = true
+                    } else {
+                        try set(row.segment, "upload_failures=upload_failures+1")
+                    }
+                }
+            }
+        }
+        let open = try rows("sp.state IN ('queued','running','done') AND sp.job_id IS NOT NULL", hosted: scope)
+        if !open.isEmpty {
+            _ = await step {
+                try await self.poller.poll(api: api, account: "hosted:" + scope.key, mode: .serverFallback,
+                                           reachability: jobsReach, now: self.clock, hosted: scope,
+                                           onReturned: { await self.hooksReturned() })
+                return false
+            }
+            if hostedMembership()?.active == true, try !onDeviceOnly() {
+                returnedToPhone = try await applyDone(api, mode: .serverFallback, reach: resultReach, hosted: scope) || returnedToPhone
+            }
+        }
+        if returnedToPhone { await hooksReturned() }
+        try await hostedUsePhoneWhenUnreachable(scope: scope, feature: featureReach, upload: uploadReach,
+                                               jobs: jobsReach, result: resultReach)
+        if try !rows("sp.state IN (\(ServerProcessingSchema.serverOwnedStates))", hosted: scope).isEmpty { return true }
+        return try await database.queue.read { try HostedAudioStorage.owesForget($0, target: scope) }
+    }
+
+    private func hostedAuthorize(_ prepared: ServerSegmentUploader.Prepared, membership: HostedCloudMembership) throws {
+        guard let current = hostedMembership(), current == membership, current.active,
+              prepared.manifest.startMs > current.joinedAt, prepared.manifest.private.isEmpty else { throw HostedUploadStopped() }
+        let scope = HostedAudioStorage.Destination(current)
+        let allowed = try database.queue.read { db in
+            guard try Bool.fetchOne(db, sql: """
+                SELECT EXISTS(SELECT 1 FROM server_processing sp JOIN segment s ON s.id=sp.segment_id
+                  WHERE sp.segment_id=? AND s.uid=? AND sp.hosted_origin=? AND sp.hosted_account=?
+                    AND sp.state IN ('waiting','uploading'))
+                """, arguments: [prepared.segmentID, prepared.uid, scope.origin, scope.account]) == true else { return false }
+            return try HostedAudioStorage.permits(db, segment: prepared.segmentID, joinedAt: current.joinedAt,
+                                                 fileEnd: prepared.manifest.endMs)
+        }
+        guard allowed else { throw HostedUploadStopped() }
+    }
+
+    private static func isHostedLimit(_ reason: String?) -> Bool {
+        reason == "hosted-audio-too-long" || reason?.hasPrefix("hosted-pause:") == true
+    }
+
+    private func hostedUsePhoneWhenUnreachable(scope: HostedAudioStorage.Destination, feature: ServerReachability,
+                                               upload: ServerReachability, jobs: ServerReachability, result: ServerReachability) async throws {
+        let stamp = clock()
+        let allDown = feature.requestsDown(now: stamp) || jobs.requestsDown(now: stamp)
+        let uploadsDown = upload.uploadsDown(now: stamp), resultsDown = result.requestsDown(now: stamp)
+        guard allDown || uploadsDown || resultsDown else { return }
+        let take = try rows("sp.state IN (\(ServerProcessingSchema.serverOwnedStates))", hosted: scope).filter { row in
+            !Self.isHostedLimit(row.error) &&
+                (allDown || uploadsDown && [.waiting, .uploading].contains(row.state) || resultsDown && row.state == .done)
+        }
+        if !take.isEmpty { try takeBackLocally(take, reason: "hosted-unreachable"); await hooksReturned() }
     }
 
     /// One step of a round; a failure (the server unreachable, a refusal) ends only that step.
@@ -692,7 +913,7 @@ final class ServerProcessingEngine: @unchecked Sendable {
                 do {
                     let outcome = try await uploader.upload(prepared, api: api, reachability: reach, now: clock, cellular: true, track: true)
                     switch outcome {
-                    case .job(let id, let state, let lease):
+                    case .job(let id, let state, let lease, _, _):
                         let mapped = state == "running" || state == "done" ? state : "queued"
                         let marker: String? = state == "retry_wait" ? "retry_wait" : nil
                         try set(row.segment, "state=?,job_id=?,lease_expires_at=?,upload_failures=0,last_error=?", [mapped, id, lease, marker])
@@ -776,9 +997,10 @@ final class ServerProcessingEngine: @unchecked Sendable {
     // MARK: Results
 
     /// Fetches and applies every `done` result. True when a segment came back to the phone.
-    private func applyDone(_ api: ServerProcessingAPI, mode: ServerProcessingMode, reach: ServerReachability) async throws -> Bool {
+    private func applyDone(_ api: ServerProcessingAPI, mode: ServerProcessingMode, reach: ServerReachability,
+                           hosted: HostedAudioStorage.Destination? = nil) async throws -> Bool {
         var returned = false
-        for row in try rows("sp.state='done' AND sp.job_id IS NOT NULL") {
+        for row in try rows("sp.state='done' AND sp.job_id IS NOT NULL", hosted: hosted) {
             guard let job = row.job else { continue }
             let body: Data
             do { body = try await reach.observe(.request, now: clock) { try await api.result(jobID: job) } }

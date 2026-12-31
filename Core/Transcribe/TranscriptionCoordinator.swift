@@ -373,10 +373,15 @@ actor TranscriptionCoordinator {
     private func transcribeBatch(_ frames: [DecodedAudioFrame], segment: Int64,
                                  forgotten: TranscriptRepository.ForgetSnapshot) async throws -> TranscriptRepository.DraftCommit {
         TranscriptionActivity.post(repository, segmentID: segment, at: frames.first.map { Int64(clamping: $0.wallMilliseconds) })
+        let hostedOnPhone = try await repository.database.queue.read { db in
+            try Bool.fetchOne(db, sql: """
+                SELECT EXISTS(SELECT 1 FROM server_processing WHERE segment_id=? AND hosted_origin IS NOT NULL)
+                """, arguments: [segment]) == true
+        }
         let route: () async throws -> any STTEngine
         if let draft, let first = frames.first, let last = frames.last {
             let start = Int64(clamping: first.wallMilliseconds), end = Int64(clamping: last.wallMilliseconds + 19)
-            route = { try await draft.engine(start: start, end: end) }
+            route = { try await draft.engine(start: start, end: end, onPhoneOnly: hostedOnPhone) }
         } else { route = makeEngine }
         let output: (results: [TimedTranscript], engine: any STTEngine)
         do { output = try await TranscriptionAudio.transcribe(frames, forgotten: forgotten.ranges, makeEngine: route) }
@@ -441,13 +446,16 @@ actor TranscriptionCoordinator {
                 }
                 flush()
             }
+            let provenance = (engine as? any ProvenancedSTTEngine)?.provenance ?? .apple
+            let draftRoute = engine as? any DraftRoutedEngine
+            // A hosted outage must not buy a personal Cloud upgrade after this phone finishes.
             return .init(frameCount: frames.last!.consumedFrames, results: kept,
                          consumedThrough: Int64(clamping: frames.last!.wallMilliseconds + 20),
-                         provenance: (engine as? any ProvenancedSTTEngine)?.provenance ?? .apple,
-                         wanted: (engine as? any DraftRoutedEngine)?.wantedRank,
+                         provenance: provenance,
+                         wanted: hostedOnPhone ? provenance.rank : draftRoute?.wantedRank,
                          batchStart: Int64(clamping: frames.first!.wallMilliseconds),
                          checkedNoSpeech: (engine as? CloudSpeechChecking)?.checkedNoSpeech,
-                         cloudFallback: (engine as? any DraftRoutedEngine)?.cloudFallback)
+                         cloudFallback: hostedOnPhone ? nil : draftRoute?.cloudFallback)
         } catch { throw error }
     }
 }
