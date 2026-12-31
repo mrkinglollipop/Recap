@@ -219,6 +219,15 @@ final class ServerProcessingEngine: @unchecked Sendable {
     }
     /// Privacy › On-Device Only: with it on, an owner who never chose stays on This iPhone only (`ServerProcessingMode.resolved`).
     func onDeviceOnly() throws -> Bool { try database.queue.read { try ServerProcessingMode.onDeviceOnly($0) } }
+
+    func claimBeforePhonePass() throws {
+        if hostedMembership()?.active == true {
+            // A database error does not give the paid draft route permission to take hosted work.
+            try claimNow()
+        } else {
+            try? claimNow()
+        }
+    }
     /// The mode in force: This iPhone only with On-Device Only on, else the owner's choice, else the default for this
     /// account's server (`ServerProcessingMode.resolved`).
     func configuredMode() throws -> ServerProcessingMode {
@@ -633,6 +642,7 @@ final class ServerProcessingEngine: @unchecked Sendable {
 
     private struct HostedUploadStopped: Error {}
     private static let hostedWork = "sp.state IN (\(ServerProcessingSchema.serverOwnedStates)) AND sp.last_error IS NOT 'hosted-audio-too-long'"
+    private static let hostedRelease = "sp.state='phone' AND sp.job_id IS NOT NULL"
 
     private func hostedRound() async throws -> Bool {
         let before = try hostedAudioWait()
@@ -649,7 +659,8 @@ final class ServerProcessingEngine: @unchecked Sendable {
         let returned = try await database.queue.write { db -> Bool in
             let allowed = try active && !ServerProcessingMode.onDeviceOnly(db)
             try db.execute(sql: """
-                UPDATE server_processing SET state='phone',last_error='hosted-returned',hosted_pause_reset=NULL,updated_at=?
+                UPDATE server_processing SET state='phone',last_error='hosted-returned',hosted_pause_reset=NULL,updated_at=?,
+                    job_id=CASE WHEN last_error LIKE 'hosted-pause:%' OR last_error='hosted-audio-too-long' THEN NULL ELSE job_id END
                 WHERE hosted_origin IS NOT NULL AND state IN (\(ServerProcessingSchema.serverOwnedStates))
                   AND (?=0 OR hosted_origin IS NOT ? OR hosted_account IS NOT ?)
                 """, arguments: [self.clock(), allowed, scope?.origin, scope?.account])
@@ -662,7 +673,8 @@ final class ServerProcessingEngine: @unchecked Sendable {
             lock.withLock { claimRefused = true }
         }
         let inFlight = try !rows(Self.hostedWork, hosted: scope).isEmpty
-        guard inFlight || owes else { return false }
+        let owesRelease = try !rows(Self.hostedRelease, hosted: scope).isEmpty
+        guard inFlight || owes || owesRelease else { return false }
         let api = makeHostedAPI(member)
         let featureReach = ServerReachability(defaults: defaults, account: "hosted-capabilities:" + scope.key)
         let uploadReach = ServerReachability(defaults: defaults, account: "hosted-upload:" + scope.key)
@@ -681,25 +693,32 @@ final class ServerProcessingEngine: @unchecked Sendable {
             try await hostedUsePhoneWhenUnreachable(scope: scope, feature: featureReach, upload: uploadReach,
                                                    jobs: jobsReach, result: resultReach)
             if try !rows(Self.hostedWork, hosted: scope).isEmpty { return true }
-            return owes
+            return owes || owesRelease
         }
         guard canUseScope else {
             let open = try rows(Self.hostedWork, hosted: scope)
                 .filter { !Self.isHostedLimit($0.error) }
             if !open.isEmpty { try takeBackLocally(open, reason: "hosted-scope-unavailable"); await hooksReturned() }
-            return owes
+            // A server upgrade or temporary account refusal can hide the scope. Known
+            // allowance pauses still wait on that job and must be polled when it returns.
+            return try owes || owesRelease || !rows(Self.hostedWork, hosted: scope).isEmpty
         }
+        var canUpload = true
         if owes {
             // Forget always runs before new audio, including after leave or with On-Device Only.
-            try? await HostedAudioStorage.sendForgets(database, target: scope, api: api)
+            do { try await HostedAudioStorage.sendForgets(database, target: scope, api: api) }
+            catch { canUpload = false }
         }
+        if owesRelease { try await settleHostedTakeBacks(api, scope: scope) }
         guard active, try !onDeviceOnly() else {
+            if try !rows(Self.hostedRelease, hosted: scope).isEmpty { return true }
             return try await database.queue.read { try HostedAudioStorage.owesForget($0, target: scope) }
         }
         try await hostedUsePhoneWhenUnreachable(scope: scope, feature: featureReach, upload: uploadReach,
                                                jobs: jobsReach, result: resultReach)
         var returnedToPhone = false
-        uploads: for row in try rows("sp.state IN ('waiting','uploading')", hosted: scope) {
+        let uploads = canUpload ? try rows("sp.state IN ('waiting','uploading')", hosted: scope) : []
+        uploadLoop: for row in uploads {
             guard try due(row.segment) else { continue }
             if try await !database.queue.read({ try HostedAudioStorage.permits($0, segment: row.segment, joinedAt: member.joinedAt) }) {
                 try takeBackLocally([row], reason: "hosted-private")
@@ -747,7 +766,7 @@ final class ServerProcessingEngine: @unchecked Sendable {
                     returnedToPhone = true
                 } catch ServerProcessingError.unreachable {
                     try set(row.segment, "upload_failures=upload_failures+1,last_error='unreachable'")
-                    break uploads
+                    break uploadLoop
                 } catch let error as ServerProcessingError {
                     if error.meansUnavailable || error.status == 401 {
                         try takeBackLocally([row], reason: "hosted-unavailable")
@@ -790,7 +809,26 @@ final class ServerProcessingEngine: @unchecked Sendable {
         try await hostedUsePhoneWhenUnreachable(scope: scope, feature: featureReach, upload: uploadReach,
                                                jobs: jobsReach, result: resultReach)
         if try !rows(Self.hostedWork, hosted: scope).isEmpty { return true }
+        if try !rows(Self.hostedRelease, hosted: scope).isEmpty { return true }
         return try await database.queue.read { try HostedAudioStorage.owesForget($0, target: scope) }
+    }
+
+    private func settleHostedTakeBacks(_ api: ServerProcessingAPI, scope: HostedAudioStorage.Destination) async throws {
+        for row in try rows(Self.hostedRelease, hosted: scope) {
+            guard let job = row.job else { continue }
+            do {
+                switch try await api.release(jobID: job, reason: "unreachable") {
+                case .released, .gone: break
+                case .leased: continue
+                case .done:
+                    // The phone already owns this segment. Acknowledge the late completion
+                    // without fetching or applying its words; the server still keeps the audio.
+                    do { try await api.ack(jobID: job, .init(outcome: "dropped-phone-first", code: nil, naming: nil)) }
+                    catch ServerProcessingError.answer(status: 404, code: _) { }
+                }
+            } catch { return }  // Retain the job ID until release or acknowledgement succeeds.
+            try set(row.segment, "state='released',job_id=NULL")
+        }
     }
 
     private func hostedAuthorize(_ prepared: ServerSegmentUploader.Prepared, membership: HostedCloudMembership) throws {

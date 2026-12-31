@@ -67,6 +67,18 @@ final class HostedAudioEngineTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: f.url.path))
     }
 
+    func testHostedPrivacyChangeAfterAChunkStopsCompletion() async throws {
+        let f = try makeHosted()
+        f.server.afterChunk = {
+            try? f.write { try AccountSettings.set($0, value: true, forKey: "processing.onDeviceOnly") }
+        }
+        _ = await f.engine.tick()
+        XCTAssertTrue(f.server.calls.contains("chunk"))
+        XCTAssertFalse(f.server.calls.contains("complete"))
+        XCTAssertTrue(f.server.jobIDs.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: f.url.path))
+    }
+
     func testLeavingStopsNewUploadsAndDoesNotOverwriteEarlierChoice() async throws {
         let f = try makeHosted()
         _ = await f.engine.tick()
@@ -112,6 +124,25 @@ final class HostedAudioEngineTests: XCTestCase {
         XCTAssertNotNil(try f.engine.hostedAudioWait())
         XCTAssertTrue(f.server.releases.isEmpty)
         XCTAssertEqual(try f.chunkTexts(), [])
+    }
+
+    func testPausedJobKeepsCheckingWhenScopeIsTemporarilyUnavailable() async throws {
+        let f = try makeHosted()
+        _ = await f.engine.tick()
+        let job = try f.job()
+        f.server.event(job, "retry_wait", error: "quota-exceeded",
+                       hostedPause: .init(error: "quota-exceeded", resetAtMs: f.clock + 60_000))
+        _ = await f.engine.tick()
+        f.server.capabilitiesAnswer.hostedAudioScope = nil
+        let busy = await f.engine.tick()
+        XCTAssertTrue(busy)
+        XCTAssertEqual(try f.job(), job)
+        f.server.capabilitiesAnswer.hostedAudioScope = true
+        f.server.event(job, "queued")
+        _ = await f.engine.tick()
+        XCTAssertNil(try f.engine.hostedAudioWait())
+        XCTAssertEqual(try f.job(), job)
+        XCTAssertEqual(f.server.uploadCalls, 3)
     }
 
     func testFinishedHostedJobClearsPreviousLimitAndCanFallBackIfResultIsDown() async throws {
@@ -209,9 +240,30 @@ final class HostedAudioEngineTests: XCTestCase {
         f.server.down = false
         f.server.event(job, "done")
         f.server.results[job] = try f.resultBody(job: job, pieces: [(start + 100, start + 2_000, "late hosted words")])
+        f.server.releaseAnswer = .done
+        f.server.ackDown = true
         _ = await f.engine.tick()
+        XCTAssertTrue(f.server.acks.isEmpty)
+        f.server.ackDown = false
+        _ = await f.engine.tick()
+        XCTAssertEqual(f.server.acks.map { $0.ack.outcome }, ["dropped-phone-first"])
         XCTAssertEqual(try f.chunkTexts(), phoneWords)
         XCTAssertTrue(FileManager.default.fileExists(atPath: f.url.path))
+    }
+
+    func testFailedHostedForgetIsRetriedBeforeNewUploads() async throws {
+        let f = try makeHosted()
+        _ = await f.engine.tick()
+        let segment = try f.segmentID()
+        try f.write { try f.repository.forget(segmentID: segment, start: start, end: start + 5_000, in: $0) }
+        _ = try f.addSegment(after: 3_600_000)
+        f.server.forgetsUnreachable = true
+        _ = await f.engine.tick()
+        XCTAssertEqual(f.server.uploadCalls, 3)
+        f.server.forgetsUnreachable = false
+        _ = await f.engine.tick()
+        XCTAssertEqual(f.server.forgetBatches.count, 1)
+        XCTAssertEqual(f.server.uploadCalls, 6)
     }
 
     func testForgetSurvivesOfflineLeaveAndEngineRestart() async throws {

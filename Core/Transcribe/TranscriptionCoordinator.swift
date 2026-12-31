@@ -145,9 +145,9 @@ actor TranscriptionCoordinator {
         // registration error after their durable progress has been saved.
         var unavailable = false
         // Cloud stage 1: before anything is drafted, segments the phone has not started go to the Recap server in a
-        // server mode (a failed claim leaves them to this pass, as today).
+        // server mode. The ordinary route retains its fallback on a failed claim.
         if let server {
-            try? server.claimNow()
+            try server.claimBeforePhonePass()
             server.kick()
         }
         segments: for initial in try repository.segments() {

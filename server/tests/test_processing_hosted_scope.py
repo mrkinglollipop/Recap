@@ -351,6 +351,29 @@ def test_marked_lease_expiry_cannot_release_a_hosted_limit(env, state, error):
     assert h.rows('SELECT state,error FROM processing_job WHERE job_id=?', (job,)) == [(state, error)]
 
 
+def test_incomplete_hosted_upload_is_purged_even_if_phone_never_retries(env):
+    from recap_server import deletion
+    from recap_server.processing.routes import STALE_UPLOAD_MS
+
+    h, client, a = env
+    enrolled(h, a)
+    seg, data = uid(), opuslog(3000)
+    meta = manifest(data)
+    assert marked_begin(client, a, seg, meta).status_code == 200
+    upload_id = meta['upload_id']
+    put = client.put(f'{base(seg)}/uploads/{upload_id}/chunks/0', content=data,
+                     headers=mheaders(a, **{'X-Chunk-Sha256': hashlib.sha256(data).hexdigest()}))
+    assert put.status_code == 200, put.text
+    scope = scope_of(h, a)
+    staged = stores.Store(h.config).path(scope, stores.incoming_path(upload_id, 0))
+    assert staged.is_file()
+    h.clock.advance(STALE_UPLOAD_MS)
+    deletion.cleanup(h.config, h.storage, object_store=False, now_ms=h.clock.now_ms())
+    assert not staged.exists()
+    assert h.rows('SELECT state FROM processing_upload WHERE upload_id=?', (upload_id,)) == [('abandoned',)]
+    assert h.rows('SELECT count(*) FROM processing_segment WHERE account_id=?', (scope,)) == [(0,)]
+
+
 def test_marked_hosted_audio_round_trip_without_provider(tmp_path):
     from test_processing_end_to_end import FRAMES, World, capture, run_job
 

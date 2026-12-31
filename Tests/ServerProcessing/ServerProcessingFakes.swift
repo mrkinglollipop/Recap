@@ -12,12 +12,14 @@ final class FakeProcessingServer: ServerProcessingAPI {
     /// Only upload requests fail (a 507 `disk-low` while polls still answer).
     var uploadsDown = false
     var beginRefusal: ServerProcessingError?
+    var forgetsUnreachable = false
     var failJobsAfter: Int64?
     /// Only acknowledgements fail as "can't be reached".
     var ackDown = false
     var jobsGate: (@Sendable () async -> Void)?
     /// Awaited by each upload's begin request, after it is counted.
     var uploadGate: (@Sendable () async -> Void)?
+    var afterChunk: (() -> Void)?
     /// Awaited by each forgets request before it is answered (`down` is read after it).
     var forgetsGate: (@Sendable () async -> Void)?
     /// Called with each manifest whose upload completed.
@@ -71,6 +73,7 @@ final class FakeProcessingServer: ServerProcessingAPI {
         try gate("chunk", upload: true)
         guard index == received[uploadID, default: []].count else { throw ServerProcessingError.answer(status: 409, code: "conflict") }
         received[uploadID, default: []].append(bytes)
+        afterChunk?()
         return .init(upload: .init(uploadId: uploadID, state: "receiving", nextIndex: index + 1, chunkCount: manifests[uploadID]?.chunkCount), segment: nil)
     }
     func completeUpload(segmentUID: String, uploadID: String, cellular: Bool) async throws -> ServerProcessingWire.Completed {
@@ -177,7 +180,9 @@ final class FakeProcessingServer: ServerProcessingAPI {
     func settings(mode: String) async throws { try gate("settings"); settingsModes.append(mode) }
     func forgets(_ forgets: [ServerProcessingWire.Forget]) async throws -> [ServerProcessingWire.ForgetState] {
         if let forgetsGate { await forgetsGate() }
-        try gate("forgets"); forgetBatches.append(forgets); onForgets?(forgets)
+        try gate("forgets")
+        if forgetsUnreachable { throw ServerProcessingError.unreachable }
+        forgetBatches.append(forgets); onForgets?(forgets)
         return forgets.map { .init(forgetId: $0.forgetId, state: forgetState($0)) }
     }
 }
