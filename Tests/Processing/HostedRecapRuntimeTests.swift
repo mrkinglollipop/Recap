@@ -74,24 +74,27 @@ import GRDB
         let itemIDs = try await fixture.database.queue.read { try Int64.fetchAll($0, sql: "SELECT id FROM item ORDER BY id") }
         let itemRef = "i\(try XCTUnwrap(itemIDs.first))"
         server.dayResult = #"{"paragraph":"Fixture day.","remember":[],"sections":[{"title":"Fixture","lines":[{"text":"A hosted day line.","items":["#(itemRef)"]}]}]}"#
-        let day: String = try XCTUnwrap(try await fixture.database.queue.read { try String.fetchOne($0, sql: "SELECT day FROM conversation WHERE id=?", arguments: [conversation]) })
+        let dayValue = try await fixture.database.queue.read { try String.fetchOne($0, sql: "SELECT day FROM conversation WHERE id=?", arguments: [conversation]) }
+        let day: String = try XCTUnwrap(dayValue)
         let revision = try await fixture.database.queue.read { db in
             try Int64.fetchOne(db, sql: "SELECT rev FROM rollup_input WHERE scope_key=?", arguments: [day]) ?? 0
         }
         try await fixture.database.queue.write { db in
             try ExtractionJobs.queue(db, kind: "day", target: day, rev: revision, reason: "stale", settings: fixture.settings.forKind("day"), now: fixture.now)
         }
-        let dayJob = try XCTUnwrap(try await fixture.database.queue.read { db in
+        let dayJobValue = try await fixture.database.queue.read { db in
             try Row.fetchAll(db, sql: "SELECT * FROM job WHERE kind='day' AND target=? AND state='queued'", arguments: [day]).map(ProcessingQueue.Job.init).first
-        })
+        }
+        let dayJob = try XCTUnwrap(dayJobValue)
         XCTAssertTrue(await sandbox.runtime.owns(dayJob))
         try await sandbox.runtime.submit(dayJob, settings: { fixture.settings })
         try await sandbox.runtime.reconcile()
         XCTAssertEqual(server.ackOutcomes, ["applied", "applied"])
         XCTAssertTrue(server.putKinds.contains("summary"))
-        let summary = try XCTUnwrap(try await fixture.database.queue.read { db in
+        let summaryValue = try await fixture.database.queue.read { db in
             try String.fetchOne(db, sql: "SELECT body FROM summary WHERE scope='day' AND scope_key=?", arguments: [day])
-        })
+        }
+        let summary = try XCTUnwrap(summaryValue)
         XCTAssertTrue(summary.contains("A hosted day line."))
     }
 
