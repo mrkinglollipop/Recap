@@ -647,11 +647,14 @@ final class ServerProcessingEngineTests: XCTestCase {
         let account = ServerProcessingFixture.session.accountID
         let firstRecapLibrary = try f.database.queue.read { try XCTUnwrap(ServerFirstRecapReference.libraryID($0)) }
         f.defaults.set(NSNumber(value: 42), forKey: ServerJobPoller.cursorKey(account))
+        let other = ServerJobPoller.cursorKey("other-account")
+        f.defaults.set(NSNumber(value: 3), forKey: other)
         try ArchiveRestore.resetDeviceState(f.database, session: ServerProcessingFixture.session,
                                             key: StoredAccountKey(accountID: account, keyID: "key-1", ordinal: 1, bytes: Data(repeating: 1, count: 32)),
                                             master: try ArchiveMasterKey(keyData: Data(repeating: 8, count: 32), profileID: String(repeating: "a", count: 32)),
                                             epoch: "epoch-1", now: 1, clearAudioPaths: false, defaults: f.defaults)
         XCTAssertNil(f.defaults.object(forKey: ServerJobPoller.cursorKey(account)), "the next poll reads from the start")
+        XCTAssertEqual(f.defaults.integer(forKey: other), 3, "unrelated ordinary accounts are unchanged")
         let restoredLibrary = try f.database.queue.read { try XCTUnwrap(ServerFirstRecapReference.libraryID($0)) }
         XCTAssertNotEqual(restoredLibrary, firstRecapLibrary, "old recap results cannot name the restored library")
     }

@@ -11,10 +11,21 @@ final class ServerJobPoller {
     init(database: RecapDatabase, defaults: UserDefaults) { self.database = database; self.defaults = defaults }
 
     static func cursorKey(_ account: String) -> String { "serverProcessing.jobCursor." + account }
+    private static let hostedPrefix = "hosted:"
+    static func hostedCursorAccount(_ destination: HostedAudioStorage.Destination) -> String { hostedPrefix + destination.key }
     /// A Restore rolls `server_processing` back to the snapshot, but this cursor lives outside the database and stays
     /// ahead: the next poll would skip the events of jobs the restored rows still wait on. Reading from the start again
     /// is safe, since an event changes only a row the server still owns for that very job.
     static func forgetCursor(defaults: UserDefaults, account: String) { defaults.removeObject(forKey: cursorKey(account)) }
+    static func resetAfterRestore(defaults: UserDefaults, account: String) {
+        forgetCursor(defaults: defaults, account: account)
+        // The snapshot replaces the whole database, including any hosted processing
+        // rows kept after leaving. No device-local hosted cursor belongs to those rows.
+        let prefix = cursorKey(hostedPrefix)
+        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix(prefix) {
+            defaults.removeObject(forKey: key)
+        }
+    }
     func cursor(account: String) -> Int64 { (defaults.object(forKey: Self.cursorKey(account)) as? NSNumber)?.int64Value ?? 0 }
 
     /// Reads every page, applies each job to its row and only then moves the cursor. Ownership changes notify the

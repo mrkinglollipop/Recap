@@ -145,6 +145,30 @@ final class HostedAudioEngineTests: XCTestCase {
         XCTAssertEqual(f.server.uploadCalls, 3)
     }
 
+    @MainActor func testRestoreReplaysCompletionForAHostedJobPausedInTheSnapshot() async throws {
+        let f = try makeHosted()
+        _ = await f.engine.tick()
+        let job = try f.job()
+        f.server.event(job, "retry_wait", error: "quota-exceeded",
+                       hostedPause: .init(error: "quota-exceeded", resetAtMs: f.clock + 60_000))
+        _ = await f.engine.tick()
+        f.server.event(job, "done")
+        _ = await f.engine.tick()
+        XCTAssertEqual(try f.processingState(), "done")
+
+        // Restore a snapshot from before this device consumed the completion event.
+        try f.execute("UPDATE server_processing SET state='queued',last_error='hosted-pause:quota-exceeded'")
+        let session = ServerProcessingFixture.session
+        try ArchiveRestore.resetDeviceState(f.database, session: session,
+                                            key: StoredAccountKey(accountID: session.accountID, keyID: "key-1", ordinal: 1, bytes: Data(repeating: 1, count: 32)),
+                                            master: try ArchiveMasterKey(keyData: Data(repeating: 8, count: 32), profileID: String(repeating: "a", count: 32)),
+                                            epoch: "epoch-1", now: 1, clearAudioPaths: false, defaults: f.defaults)
+        f.server.results[job] = try f.resultBody(job: job, pieces: [(start + 100, start + 2_000, "restored hosted words")])
+        _ = await f.engine.tick()
+        XCTAssertNil(try f.engine.hostedAudioWait())
+        XCTAssertEqual(try f.chunkTexts(), ["restored hosted words"])
+    }
+
     func testFinishedHostedJobClearsPreviousLimitAndCanFallBackIfResultIsDown() async throws {
         let f = try makeHosted()
         _ = await f.engine.tick()

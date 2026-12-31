@@ -798,7 +798,7 @@ final class ServerProcessingEngine: @unchecked Sendable {
         let open = try rows(Self.hostedWork + " AND sp.job_id IS NOT NULL", hosted: scope)
         if !open.isEmpty {
             do {
-                try await self.poller.poll(api: api, account: "hosted:" + scope.key, mode: .serverFallback,
+                try await self.poller.poll(api: api, account: ServerJobPoller.hostedCursorAccount(scope), mode: .serverFallback,
                                            reachability: jobsReach, now: self.clock, hosted: scope,
                                            onReturned: { await self.hooksReturned() })
                 if let offset = api.serverOffsetMilliseconds {
