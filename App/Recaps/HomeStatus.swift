@@ -49,9 +49,16 @@ enum HomeEmptyStart {
     static let importIdentifier = "recaps.imports.empty"
     static let aiSettingsIdentifier = "recaps.aiSettings"
 
-    /// Shown only while no on-device model is ready, no AI key is saved and no server may write recaps instead.
-    nonisolated static func showsRecapHelp(appleReady: Bool, keysAbsent: Bool, serverCanWrite: Bool) -> Bool {
-        !appleReady && keysAbsent && !serverCanWrite
+    /// Shown only while no on-device model is ready, no AI key is saved and no signed-in server may write recaps instead.
+    nonisolated static func showsRecapHelp(appleReady: Bool, keysAbsent: Bool, signedIn: Bool) -> Bool {
+        !appleReady && keysAbsent && !signedIn
+    }
+
+    /// A saved server address without a sign-in cannot write recaps, so only a signed-in session counts as a server.
+    nonisolated static func showsRecapHelp(appleReady: Bool, keys: KeyStore = KeyStore(),
+        items: any ArchiveSecItemAccess = SystemArchiveSecItems()) throws -> Bool {
+        let signedIn = try AccountSessionStore(items: items).read() != nil
+        return showsRecapHelp(appleReady: appleReady, keysAbsent: try keys.allAIKeysAbsent(), signedIn: signedIn)
     }
 
     /// Reads the true state for an unsigned phone with no key and no Apple model ready.
@@ -59,13 +66,7 @@ enum HomeEmptyStart {
         let appleReady = SystemLanguageModel.default.availability == .available
         if appleReady { return false }
         do {
-            return try await PriorityWork.run(.utility) {
-                guard try KeyStore().allAIKeysAbsent() else { return false }
-                let items = SystemArchiveSecItems()
-                let session = try AccountSessionStore(items: items).read()
-                let serverChoice = try RecapServerChoiceStore(items: items).read()
-                return showsRecapHelp(appleReady: false, keysAbsent: true, serverCanWrite: !(session == nil && serverChoice == nil))
-            }
+            return try await PriorityWork.run(.utility) { try showsRecapHelp(appleReady: false) }
         } catch { return false }
     }
 }

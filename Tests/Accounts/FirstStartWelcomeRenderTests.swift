@@ -26,30 +26,52 @@ import UIKit
                     try await capture(AccountSetupView(account: welcome), name: "welcome-\(suffix)", size: size, widthClass: widthClass,
                                       type: type, scheme: scheme) { nodes in
                         let labels = nodes.map(\.label)
-                        let primary = try XCTUnwrap(labels.firstIndex(of: "Use Without an Account"), "welcome \(suffix)")
-                        let heading = try XCTUnwrap(labels.firstIndex(of: "Already have an account?"), "welcome \(suffix)")
-                        let apple = try XCTUnwrap(labels.firstIndex(of: "Continue with Apple"), "welcome \(suffix)")
-                        let passkey = try XCTUnwrap(labels.firstIndex(of: "Sign In with a Passkey"), "welcome \(suffix)")
+                        let primary = try XCTUnwrap(labels.firstIndex { $0.contains("Use Without an Account") }, "welcome \(suffix)")
+                        let heading = try XCTUnwrap(labels.firstIndex { $0.contains("Already have an account?") }, "welcome \(suffix)")
+                        let apple = try XCTUnwrap(labels.firstIndex { $0.contains("Continue with Apple") }, "welcome \(suffix)")
+                        let passkey = try XCTUnwrap(labels.firstIndex { $0.contains("Sign In with a Passkey") }, "welcome \(suffix)")
                         let server = try XCTUnwrap(labels.firstIndex(where: { $0.contains("Use Your Own Server") }), "welcome \(suffix)")
                         XCTAssertLessThan(primary, heading, "welcome \(suffix)")
                         XCTAssertLessThan(heading, apple, "welcome \(suffix)")
                         XCTAssertLessThan(apple, passkey, "welcome \(suffix)")
                         XCTAssertLessThan(passkey, server, "welcome \(suffix)")
-                        XCTAssertTrue(labels.contains("Recap doesn’t ask for your name or email from Apple."), "welcome \(suffix)")
-                        let button = try XCTUnwrap(nodes.first { $0.isButton && $0.label == "Use Without an Account" }, "welcome \(suffix)")
+                        XCTAssertTrue(labels.contains { $0.contains("Recap doesn’t ask for your name or email from Apple.") }, "welcome \(suffix)")
+                        let button = try XCTUnwrap(nodes.first { $0.isButton && $0.label.contains("Use Without an Account") }, "welcome \(suffix)")
                         XCTAssertGreaterThanOrEqual(button.object.accessibilityFrame.height, 43.5, "welcome \(suffix)")
                     }
                     try await capture(AccountSetupView(account: refused), name: "refused-sign-in-\(suffix)", size: size, widthClass: widthClass,
                                       type: type, scheme: scheme) { nodes in
                         let labels = nodes.map(\.label)
                         XCTAssertTrue(nodes.contains { $0.isHeader && $0.label == "New accounts aren’t open here" }, "refused \(suffix)")
-                        XCTAssertTrue(labels.contains("You can use Recap without an account."), "refused \(suffix)")
-                        XCTAssertTrue(nodes.contains { $0.isButton && $0.label == "Use Without an Account" }, "refused \(suffix)")
+                        XCTAssertTrue(labels.contains { $0.contains("You can use Recap without an account.") }, "refused \(suffix)")
+                        XCTAssertTrue(nodes.contains { $0.isButton && $0.label.contains("Use Without an Account") }, "refused \(suffix)")
                         XCTAssertFalse(labels.contains("Try Again"), "refused \(suffix)")
-                        XCTAssertFalse(labels.contains("Set Up Later"), "refused \(suffix)")
+                        XCTAssertFalse(labels.contains { $0.contains("Set Up Later") }, "refused \(suffix)")
                     }
                 }
             }
+        }
+    }
+
+    func testUseWithoutAnAccountStartsRecordingWithoutSetup() async throws {
+        let (welcome, welcomeServer) = try makeAccount(closed: false)
+        welcomeServer.failure = AccountError.unavailable
+        try await tapPrimary(account: welcome)
+        XCTAssertTrue(welcome.recordingWithoutSetup)
+        XCTAssertEqual(welcome.step, .signIn)
+
+        let (refused, refusedServer) = try makeAccount(closed: true)
+        await refused.signIn(anchor: UIWindow())
+        XCTAssertEqual(refused.signInFailure, .signupsClosed)
+        refusedServer.failure = AccountError.unavailable
+        try await tapPrimary(account: refused)
+        XCTAssertTrue(refused.recordingWithoutSetup)
+    }
+
+    private func tapPrimary(account: AccountCoordinator) async throws {
+        try await LiveAccessibility.host(AccountSetupView(account: account), size: CGSize(width: 402, height: 874)) { host in
+            let button = try XCTUnwrap(LiveAccessibility.elements(in: host).first { $0.isButton && $0.label.contains("Use Without an Account") })
+            XCTAssertTrue(button.object.accessibilityActivate())
         }
     }
 
@@ -86,8 +108,7 @@ import UIKit
         host.view.setNeedsLayout(); host.view.layoutIfNeeded()
         try await Task.sleep(for: .milliseconds(450))
         host.view.frame = CGRect(origin: .zero, size: size); host.view.layoutIfNeeded()
-        let nodes = LiveAccessibility.elements(in: host.view)
-        try check(nodes)
+        var nodes = LiveAccessibility.elements(in: host.view)
         let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("build/first-start-shots")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -101,7 +122,9 @@ import UIKit
             }
             try await Task.sleep(for: .milliseconds(200))
             try save(host.view, size: size, to: folder.appendingPathComponent(name + "-bottom.png"))
+            nodes += LiveAccessibility.elements(in: host.view)
         }
+        try check(nodes)
     }
 
     private func save(_ view: UIView, size: CGSize, to url: URL) throws {

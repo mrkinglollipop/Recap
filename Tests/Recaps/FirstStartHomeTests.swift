@@ -12,11 +12,25 @@ import GRDB
         ("duo-unfolded", CGSize(width: 951, height: 669), .regular)
     ]
 
-    func testRecapHelpIsTrueOnlyWithoutAModelKeyOrServer() {
-        XCTAssertTrue(HomeEmptyStart.showsRecapHelp(appleReady: false, keysAbsent: true, serverCanWrite: false))
-        XCTAssertFalse(HomeEmptyStart.showsRecapHelp(appleReady: true, keysAbsent: true, serverCanWrite: false))
-        XCTAssertFalse(HomeEmptyStart.showsRecapHelp(appleReady: false, keysAbsent: false, serverCanWrite: false))
-        XCTAssertFalse(HomeEmptyStart.showsRecapHelp(appleReady: false, keysAbsent: true, serverCanWrite: true))
+    func testRecapHelpIsTrueOnlyWithoutAModelKeyOrSignedInServer() {
+        XCTAssertTrue(HomeEmptyStart.showsRecapHelp(appleReady: false, keysAbsent: true, signedIn: false))
+        XCTAssertFalse(HomeEmptyStart.showsRecapHelp(appleReady: true, keysAbsent: true, signedIn: false))
+        XCTAssertFalse(HomeEmptyStart.showsRecapHelp(appleReady: false, keysAbsent: false, signedIn: false))
+        XCTAssertFalse(HomeEmptyStart.showsRecapHelp(appleReady: false, keysAbsent: true, signedIn: true))
+    }
+
+    func testSavedServerAddressWithoutSignInStillShowsRecapHelp() throws {
+        let items = FakeArchiveSecItems()
+        let keys = KeyStore(secItems: items)
+        try RecapServerChoiceStore(items: items).save("recap.example.com")
+        var help = try HomeEmptyStart.showsRecapHelp(appleReady: false, keys: keys, items: items)
+        XCTAssertTrue(help, "A saved server address without a sign-in cannot write recaps")
+        try AccountSessionStore(items: items).save(AccountSession(token: "fixture", accountID: "fixture-account",
+                                                                  appleUser: "fixture-sub", created: false))
+        help = try HomeEmptyStart.showsRecapHelp(appleReady: false, keys: keys, items: items)
+        XCTAssertFalse(help, "A signed-in server may write recaps")
+        help = try HomeEmptyStart.showsRecapHelp(appleReady: true, keys: keys, items: items)
+        XCTAssertFalse(help, "Apple's model writes recaps")
     }
 
     func testEmptyHomeRowsLeadAndActivate() async throws {
@@ -45,27 +59,34 @@ import GRDB
         for (pose, size, widthClass) in Self.poses {
             for (mode, scheme) in [("light", ColorScheme.light), ("dark", .dark)] {
                 for (typeName, type) in [("default", DynamicTypeSize.large), ("ax5", .accessibility5)] {
-                    let root = RecapsList(conversations: [], updatedAt: .now, playback: nil, sample: true,
-                                          pendantProblem: HomeStatusNotice.pendant(paired: false), needsRecapHelp: true,
-                                          dayPage: DaySample.source([]))
-                        .environment(\.collections, collections)
-                    let name = "empty-home-\(pose)-\(mode)-\(typeName)"
-                    try await capture(root, name: name, size: size, widthClass: widthClass, type: type, scheme: scheme) { nodes in
-                        let labels = nodes.map(\.label)
-                        let importIndex = try XCTUnwrap(labels.firstIndex(of: HomeEmptyStart.importTitle), name)
-                        let pairingIndex = try XCTUnwrap(labels.firstIndex(of: "Pair your pendant to start recording"), name)
-                        let helpIndex = try XCTUnwrap(labels.firstIndex(of: HomeEmptyStart.recapHelp), name)
-                        let aiIndex = try XCTUnwrap(labels.firstIndex(of: HomeEmptyStart.aiSettings), name)
-                        XCTAssertLessThan(importIndex, pairingIndex, name)
-                        XCTAssertLessThan(pairingIndex, helpIndex, name)
-                        XCTAssertLessThan(helpIndex, aiIndex, name)
-                        let importButton = try XCTUnwrap(nodes.first { $0.isButton && $0.label == HomeEmptyStart.importTitle }, name)
-                        let pairingButton = try XCTUnwrap(nodes.first { $0.isButton && $0.label == "Pair your pendant to start recording" }, name)
-                        let aiButton = try XCTUnwrap(nodes.first { $0.isButton && $0.label == HomeEmptyStart.aiSettings }, name)
-                        for button in [importButton, pairingButton, aiButton] {
-                            XCTAssertGreaterThanOrEqual(button.object.accessibilityFrame.height, 43.5, name)
+                    for (prefix, showsHelp) in [("empty-home", true), ("empty-home-no-help", false)] {
+                        let root = RecapsList(conversations: [], updatedAt: .now, playback: nil, sample: true,
+                                              pendantProblem: HomeStatusNotice.pendant(paired: false), needsRecapHelp: showsHelp,
+                                              dayPage: DaySample.source([]))
+                            .environment(\.collections, collections)
+                        let name = "\(prefix)-\(pose)-\(mode)-\(typeName)"
+                        try await capture(root, name: name, size: size, widthClass: widthClass, type: type, scheme: scheme) { nodes in
+                            let labels = nodes.map(\.label)
+                            let importIndex = try XCTUnwrap(labels.firstIndex(of: HomeEmptyStart.importTitle), name)
+                            let pairingIndex = try XCTUnwrap(labels.firstIndex(of: "Pair your pendant to start recording"), name)
+                            XCTAssertLessThan(importIndex, pairingIndex, name)
+                            let importButton = try XCTUnwrap(nodes.first { $0.isButton && $0.label == HomeEmptyStart.importTitle }, name)
+                            let pairingButton = try XCTUnwrap(nodes.first { $0.isButton && $0.label == "Pair your pendant to start recording" }, name)
+                            XCTAssertGreaterThanOrEqual(importButton.object.accessibilityFrame.height, 43.5, name)
+                            XCTAssertGreaterThanOrEqual(pairingButton.object.accessibilityFrame.height, 43.5, name)
+                            XCTAssertTrue(labels.contains { $0.contains(HomeEmptyStart.noPendantNeed) }, name)
+                            if showsHelp {
+                                let helpIndex = try XCTUnwrap(labels.firstIndex { $0.contains(HomeEmptyStart.recapHelp) }, name)
+                                let aiIndex = try XCTUnwrap(labels.firstIndex { $0.contains(HomeEmptyStart.aiSettings) }, name)
+                                XCTAssertLessThan(pairingIndex, helpIndex, name)
+                                XCTAssertLessThan(helpIndex, aiIndex, name)
+                                let aiButton = try XCTUnwrap(nodes.first { $0.isButton && $0.label.contains(HomeEmptyStart.aiSettings) }, name)
+                                XCTAssertGreaterThanOrEqual(aiButton.object.accessibilityFrame.height, 43.5, name)
+                            } else {
+                                XCTAssertFalse(labels.contains { $0.contains(HomeEmptyStart.recapHelp) }, name)
+                                XCTAssertFalse(labels.contains { $0.contains(HomeEmptyStart.aiSettings) }, name)
+                            }
                         }
-                        XCTAssertTrue(labels.contains(HomeEmptyStart.noPendantNeed), name)
                     }
                 }
             }
@@ -78,16 +99,16 @@ import GRDB
                                                     pendantProblem: HomeStatusNotice.pendant(paired: false), needsRecapHelp: true),
                                          size: CGSize(width: 402, height: 874)) { host in
             let labels = LiveAccessibility.elements(in: host).map(\.label)
-            XCTAssertFalse(labels.contains(HomeEmptyStart.importTitle))
-            XCTAssertFalse(labels.contains(HomeEmptyStart.recapHelp))
-            XCTAssertFalse(labels.contains(HomeEmptyStart.aiSettings))
+            XCTAssertFalse(labels.contains { $0.contains(HomeEmptyStart.importTitle) })
+            XCTAssertFalse(labels.contains { $0.contains(HomeEmptyStart.recapHelp) })
+            XCTAssertFalse(labels.contains { $0.contains(HomeEmptyStart.aiSettings) })
             XCTAssertTrue(labels.contains("Pair your pendant to start recording"))
         }
         try await LiveAccessibility.host(RecapsList(conversations: [], updatedAt: .now, playback: nil, sample: true,
                                                     needsRecapHelp: false, dayPage: DaySample.source([])),
                                          size: CGSize(width: 402, height: 874)) { host in
             let labels = LiveAccessibility.elements(in: host).map(\.label)
-            XCTAssertTrue(labels.contains(HomeEmptyStart.importTitle))
+            XCTAssertTrue(labels.contains { $0.contains(HomeEmptyStart.importTitle) })
             XCTAssertFalse(labels.contains(HomeEmptyStart.recapHelp))
             XCTAssertFalse(labels.contains(HomeEmptyStart.aiSettings))
             XCTAssertFalse(labels.contains("Pair your pendant to start recording"))
@@ -112,8 +133,7 @@ import GRDB
         host.view.frame = window.bounds; host.view.layoutIfNeeded()
         try await Task.sleep(for: .milliseconds(400))
         host.view.layoutIfNeeded()
-        let nodes = LiveAccessibility.elements(in: host.view)
-        try check(nodes)
+        var nodes = LiveAccessibility.elements(in: host.view)
         let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("build/first-start-shots")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -127,7 +147,9 @@ import GRDB
             }
             try await Task.sleep(for: .milliseconds(200))
             try save(host.view, size: size, to: folder.appendingPathComponent(name + "-bottom.png"))
+            nodes += LiveAccessibility.elements(in: host.view)
         }
+        try check(nodes)
     }
 
     private func save(_ view: UIView, size: CGSize, to url: URL) throws {

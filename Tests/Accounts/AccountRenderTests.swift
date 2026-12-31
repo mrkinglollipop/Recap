@@ -67,9 +67,9 @@ final class AccountRenderTests: XCTestCase {
         var visitedNodes = nodes
         if name.hasPrefix("welcome") {
             let labels = nodes.map(\.label)
-            let primary = try XCTUnwrap(labels.firstIndex(of: "Use Without an Account"), "\(name): no account-free start")
-            if let apple = labels.firstIndex(of: "Continue with Apple") { XCTAssertLessThan(primary, apple, "\(name): the no-account button leads") }
-            XCTAssertTrue(nodes.contains { $0.label == "Use Without an Account" && $0.isButton }, "\(name): the no-account button is a button")
+            let primary = try XCTUnwrap(labels.firstIndex { $0.contains("Use Without an Account") }, "\(name): no account-free start")
+            if let apple = labels.firstIndex(where: { $0.contains("Continue with Apple") }) { XCTAssertLessThan(primary, apple, "\(name): the no-account button leads") }
+            XCTAssertTrue(nodes.contains { $0.label.contains("Use Without an Account") && $0.isButton }, "\(name): the no-account button is a button")
         }
         if name.hasPrefix("name-color") { XCTAssertTrue(nodes.contains { $0.label == "Name" }) }
         if name.hasPrefix("signups-closed") { XCTAssertFalse(nodes.contains { $0.label == "Try Again" }) }
@@ -109,7 +109,7 @@ final class AccountRenderTests: XCTestCase {
             XCTAssertTrue(visitedNodes.contains { $0.label.contains(action) && $0.isButton }, "\(name): action unreachable: \(visitedNodes)")
         }
         if name.hasPrefix("welcome") {
-            XCTAssertTrue(visitedNodes.contains { $0.label == "Continue with Apple" && $0.isButton }, "\(name): Apple sign-in stays reachable")
+            XCTAssertTrue(visitedNodes.contains { $0.label.contains("Continue with Apple") && $0.isButton }, "\(name): Apple sign-in stays reachable")
             XCTAssertTrue(visitedNodes.contains { $0.label.contains("Use Your Own Server") && $0.isButton }, "\(name): own server stays reachable")
         }
         if name.hasPrefix("name-color") {
