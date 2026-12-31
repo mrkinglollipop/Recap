@@ -120,6 +120,7 @@ final class HostedInvitationLinkTests: XCTestCase {
                 try await Task.sleep(for: .milliseconds(50))
             }
             let sheet = try XCTUnwrap(shown, "The invitation link must show the review screen.")
+            XCTAssertNil(cloud.linkRequest, "The shown invitation link is consumed.")
             XCTAssertTrue(LiveAccessibility.elements(in: sheet).contains { $0.label == "Join the Free Test" && $0.isButton })
         }
     }
@@ -144,6 +145,7 @@ final class HostedInvitationLinkTests: XCTestCase {
                 try await Task.sleep(for: .milliseconds(50))
             }
             let sheet = try XCTUnwrap(shown, "A link must open the review screen in the main app.")
+            XCTAssertNil(cloud.linkRequest, "The shown invitation link is consumed.")
             XCTAssertTrue(LiveAccessibility.elements(in: sheet).contains { $0.label == "Join the Free Test" && $0.isButton })
         }
     }

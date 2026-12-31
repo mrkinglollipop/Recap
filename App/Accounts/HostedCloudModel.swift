@@ -145,7 +145,7 @@ struct HostedInvitationLinkRootPresenter: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .onReceive(model.$linkRequest.compactMap { $0 }) { request in receive(request) }
+            .onReceive(model.$linkRequest.compactMap { $0 }.receive(on: DispatchQueue.main)) { request in receive(request) }
             .onAppear { if let request = model.linkRequest { receive(request) } }
             .sheet(item: $presentation, onDismiss: {
                 presentation = nil
@@ -171,7 +171,7 @@ struct HostedInvitationLinkReceiver: ViewModifier {
     @ViewBuilder func body(content: Content) -> some View {
         if let model {
             content
-                .onReceive(model.$linkRequest.compactMap { $0 }) { request in receive(request, model: model) }
+                .onReceive(model.$linkRequest.compactMap { $0 }.receive(on: DispatchQueue.main)) { request in receive(request, model: model) }
                 .onAppear { if let request = model.linkRequest { receive(request, model: model) } }
         } else { content }
     }
