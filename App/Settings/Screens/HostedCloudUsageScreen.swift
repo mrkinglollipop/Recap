@@ -1,5 +1,9 @@
 import SwiftUI
 
+extension Notification.Name {
+    static let hostedChangeSetupRequested = Notification.Name("recap.hosted.changeSetup")
+}
+
 /// Present only when this build has a hosted address. Ordinary builds mount no hosted surface or model.
 struct HostedCloudSettingsContext {
     let model: HostedCloudModel
@@ -107,6 +111,9 @@ struct HostedCloudUsageScreen: View {
             if refreshOnAppear, hostedContext?.model.isActive != false { Task { await model.refresh() } }
         }
         .refreshable { await model.refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: .hostedChangeSetupRequested)) { _ in
+            if hostedContext?.model.isEnrolled == true { confirmLeave = true }
+        }
         .confirmationDialog("Leave Recap Cloud?", isPresented: $confirmLeave, titleVisibility: .visible) {
             Button("Leave", role: .destructive) { hostedContext?.model.leave() }
             Button("Cancel", role: .cancel) {}
