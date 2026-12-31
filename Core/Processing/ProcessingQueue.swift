@@ -594,20 +594,20 @@ final class ProcessingQueue {
     /// Prepare every part of a hosted generation with the advertised request limits, mark its attempts staged,
     /// and stamp the hosted job ID into the rows so a restart can recover the same identity.
     func prepareHosted(_ picked: Job, limits: HostedCloudUsage.RequestLimit, hostedID: UUID,
-                       gate: (Database) throws -> Bool) throws -> (Job, [Prepared])? {
+                       joinedAfter: Int64? = nil, gate: (Database) throws -> Bool) throws -> (Job, [Prepared])? {
         let stamp = now()
         return try store.database.queue.write { db in
             guard try gate(db), let id = try Int64.fetchOne(db, sql: "SELECT id FROM job WHERE generation=? AND part=1", arguments: [picked.generation]) else { return nil }
             var result: (Job, [Prepared])?
             try db.inSavepoint {
-                guard let first = try prepare(db, jobID: id, stamp: stamp, gate: { true }, hosted: limits) else { return .commit }
+                guard let first = try prepare(db, jobID: id, stamp: stamp, gate: { true }, hosted: limits, joinedAfter: joinedAfter) else { return .commit }
                 guard let job = try Self.job(db, id: id) else { return .rollback }
                 let remaining = try Int64.fetchAll(db, sql: "SELECT id FROM job WHERE generation=? AND part BETWEEN 2 AND parts ORDER BY part",
                                                   arguments: [job.generation])
                 guard remaining.count + 1 == job.parts else { return .rollback }
                 var parts = [first]
                 for id in remaining {
-                    guard let part = try prepare(db, jobID: id, stamp: stamp, gate: { true }, hosted: limits) else { return .rollback }
+                    guard let part = try prepare(db, jobID: id, stamp: stamp, gate: { true }, hosted: limits, joinedAfter: joinedAfter) else { return .rollback }
                     parts.append(part)
                 }
                 let hosted = hostedID.uuidString.lowercased()
@@ -625,7 +625,7 @@ final class ProcessingQueue {
     }
 
     private func prepare(_ db: Database, jobID: Int64, stamp: Int64, gate: () -> Bool,
-                         hosted: HostedCloudUsage.RequestLimit? = nil) throws -> Prepared? {
+                         hosted: HostedCloudUsage.RequestLimit? = nil, joinedAfter: Int64? = nil) throws -> Prepared? {
         guard gate() else { return nil }
         guard var job = try Self.job(db, id: jobID), Self.kinds.contains(job.kind), job.state == "queued", job.desired,
               job.part <= job.parts, job.nextAttemptAt <= stamp, !Self.routing(job.error).probe else { return nil }
@@ -695,7 +695,7 @@ final class ProcessingQueue {
             return nil
         }
         if job.requestBody == nil {
-            let built = job.kind == "extract" ? try buildGeneration(db, job: job, now: stamp, hosted: hosted)
+            let built = job.kind == "extract" ? try buildGeneration(db, job: job, now: stamp, hosted: hosted, joinedAfter: joinedAfter)
                                                : try buildRollup(db, job: job, now: stamp, hosted: hosted)
             guard built,
                   let built = try Self.job(db, id: jobID), built.state == "queued", built.desired,
@@ -901,7 +901,17 @@ final class ProcessingQueue {
         }
     }
 
-    func hostedNeed(forHostedID id: UUID) throws -> (generation: String, need: HostedQueueNeed)? {
+    static func storedHostedInputsAreAfter(_ db: Database, generation: String, cutoff: Int64) throws -> Bool {
+        try Bool.fetchOne(db, sql: """
+            SELECT NOT EXISTS(
+                SELECT 1 FROM job j LEFT JOIN job_input i ON i.job_id=j.id
+                WHERE j.generation=? AND j.part<=j.parts AND j.request_body IS NOT NULL
+                  AND (j.inputs_unknown=1 OR i.start_time<=?)
+            )
+            """, arguments: [generation, cutoff]) == true
+    }
+
+    func hostedNeed(forHostedID id: UUID, joinedAfter: Int64? = nil) throws -> (generation: String, need: HostedQueueNeed)? {
         try store.database.queue.read { db in
             guard let generation = try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key=?",
                                                       arguments: ["hosted.id." + id.uuidString.lowercased()]) else { return nil }
@@ -910,6 +920,9 @@ final class ProcessingQueue {
             if jobs.allSatisfy({ $0.state == "done" }) { return (first.generation, .alreadyApplied) }
             if !first.desired || jobs.contains(where: { $0.state == "failed" || $0.state == "superseded" }) { return (first.generation, .obsolete) }
             if try isKeptPrivate(db, first) { return (first.generation, .obsolete) }
+            if let joinedAfter, try !Self.storedHostedInputsAreAfter(db, generation: generation, cutoff: joinedAfter) {
+                return (first.generation, .obsolete)
+            }
             for job in jobs where try isObsolete(db, job) { return (first.generation, .obsolete) }
             return (first.generation, .needed)
         }
@@ -1843,6 +1856,10 @@ final class ProcessingQueue {
         var segmentSpans = Set<[Int64]>()
         /// R140: something that went in has provenance nothing records, so it may hold any span's words.
         var unknown = false
+        func isAfter(_ cutoff: Int64) -> Bool {
+            !unknown && spans.allSatisfy { $0[0] > cutoff } && segmentSpans.allSatisfy { $0[1] > cutoff }
+        }
+
         mutating func formUnion(_ other: Inputs) {
             spans.formUnion(other.spans); people.formUnion(other.people); threads.formUnion(other.threads); segmentSpans.formUnion(other.segmentSpans)
             unknown = unknown || other.unknown
@@ -1913,7 +1930,8 @@ final class ProcessingQueue {
     /// a live part a missing part is filled in only when the new split has the same parts and
     /// the same line ranges for every live part. Otherwise it waits while a part is in flight,
     /// then restarts the generation whole. Returns false when nothing may be sent now.
-    private func buildGeneration(_ db: Database, job: Job, now stamp: Int64, hosted: HostedCloudUsage.RequestLimit? = nil) throws -> Bool {
+    private func buildGeneration(_ db: Database, job: Job, now stamp: Int64,
+                                 hosted: HostedCloudUsage.RequestLimit? = nil, joinedAfter: Int64? = nil) throws -> Bool {
         var rows = try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? ORDER BY part", arguments: [job.generation]).map(Job.init)
         func failGeneration(_ code: String) throws -> Bool {
             try db.execute(sql: "UPDATE job SET state='failed', error=?, updated_at=? WHERE generation=? AND state IN ('held','queued') AND part<=parts",
@@ -1957,17 +1975,21 @@ final class ProcessingQueue {
             SELECT id,start_time,end_time FROM conversation WHERE state!='merged' AND import_id IS NULL AND day=? AND start_time<? AND id!=?
             ORDER BY start_time DESC,id DESC LIMIT 1
             """, arguments: [day, start, conversationID]),
+           joinedAfter.map({ (before["start_time"] as Int64) > $0 }) ?? true,
            try !RuleProcessingIntervals.conversation(db, id: before["id"]).isKeptPrivate,
            let summary = try Row.fetchOne(db, sql: "SELECT body,run_id FROM summary WHERE scope='conversation' AND scope_key=?", arguments: [String(before["id"] as Int64)]),
            let body = try? JSONSerialization.jsonObject(with: Data((summary["body"] as String).utf8)) as? [String: Any] {
-            previous = .init(startTime: before["start_time"], endTime: before["end_time"],
-                             title: body["title"] as? String ?? "", gist: body["gist"] as? String ?? "")
-            inputs.spans.insert([before["start_time"], before["end_time"]])
-            // R139 (and R140): PREVIOUS is context, not a source; its run's inputs are recorded for Forget (R57 a),
-            // but an unknown there never makes this run unknown.
             var context = try runInputs(db, run: summary["run_id"])
-            context.unknown = false
-            inputs.formUnion(context)
+            // A newer recap may itself have read older material, or have unknown provenance.
+            if joinedAfter.map({ context.isAfter($0) }) ?? true {
+                previous = .init(startTime: before["start_time"], endTime: before["end_time"],
+                                 title: body["title"] as? String ?? "", gist: body["gist"] as? String ?? "")
+                inputs.spans.insert([before["start_time"], before["end_time"]])
+                // R139 (and R140): PREVIOUS is context, not a source; its run's inputs are recorded
+                // for Forget (R57 a), but an unknown there never makes this run unknown.
+                context.unknown = false
+                inputs.formUnion(context)
+            }
         }
         // R173: the soft pause before a pendant conversation, with the other side's last lines, so
         // the model can say whether the talk continues across it. Not over an owner's Separate.
@@ -1976,9 +1998,10 @@ final class ProcessingQueue {
         if importID == nil {
             sleeps = try ConversationRules.sleeps(db, from: start, to: end)
             if let before = try Row.fetchOne(db, sql: """
-                SELECT id,end_time FROM conversation WHERE state!='merged' AND import_id IS NULL AND end_time<=? AND id!=?
+                SELECT id,start_time,end_time FROM conversation WHERE state!='merged' AND import_id IS NULL AND end_time<=? AND id!=?
                 ORDER BY end_time DESC,id DESC LIMIT 1
                 """, arguments: [start, conversationID]),
+               joinedAfter.map({ (before["start_time"] as Int64) > $0 }) ?? true,
                try !RuleProcessingIntervals.conversation(db, id: before["id"]).isKeptPrivate,
                ConversationOperations.joinable(db, after: before["end_time"], before: start),
                try Int.fetchOne(db, sql: "SELECT count(*) FROM conversation_separation WHERE at_time=?", arguments: [start]) == 0,
@@ -2008,6 +2031,8 @@ final class ProcessingQueue {
         for item in try Row.fetchAll(db, sql: """
             SELECT id,kind,text,owner_state,run_id FROM item WHERE conversation_id=? AND owner_state IN ('confirmed','edited','dropped') ORDER BY id
             """, arguments: [conversationID]) {
+            let provenance = try Self.itemInputs(db, item: item["id"])
+            guard joinedAfter.map({ provenance.isAfter($0) }) ?? true else { continue }
             let frozen = ExtractionInputBuilder.FrozenItem(id: item["id"], kind: item["kind"], text: item["text"])
             if (item["owner_state"] as String) == "dropped" { dropped.append(frozen) } else { keep.append(frozen) }
             for source in try Row.fetchAll(db, sql: "SELECT segment_id,start_time,end_time FROM item_source WHERE item_id=?", arguments: [item["id"] as Int64]) {
@@ -2015,7 +2040,7 @@ final class ProcessingQueue {
                 else { inputs.spans.insert([source["start_time"], source["end_time"]]) }
             }
             // R140: a KEEP (or DROPPED) item's own provenance, which a restore carries; unknown makes this run unknown.
-            inputs.formUnion(try Self.itemInputs(db, item: item["id"]))
+            inputs.formUnion(provenance)
         }
         let place = importID != nil ? nil : try (conv["place_id"] as Int64?).flatMap { try String.fetchOne(db, sql: "SELECT \(PlaceStore.displayNameSQL) FROM place p WHERE p.id=?", arguments: [$0]) }
         try SpeakerStore(database: store.database).assignPendingClusters(db)
@@ -2040,14 +2065,15 @@ final class ProcessingQueue {
             context.calendar = try ConversationHints.invite(db, conversation: conversationID)
             context.allDay = try ConversationHints.allDay(db, start: start, end: end)
         }
-        if importID == nil, ConversationLearning.fewShotEnabled {
+        // Library-wide prompt examples are not scoped to enrollment.
+        if joinedAfter == nil, importID == nil, ConversationLearning.fewShotEnabled {
             let features = try ConversationLearning.features(db, conversation: conv, root: store.database.storageRoot, timeZone: store.timeZone)
             context.classificationFeatures = features
             context.ownerLabels = ConversationLearning.fewShot(try ConversationLearning.examples(db), for: features, excluding: conversationID)
         }
         // IMP1: a few of the owner's own importance marks, as preferences for signal. Like PREVIOUS, each example's
         // title and gist went in as context (R57 a): its span and its run's inputs are this run's inputs too.
-        if importID == nil, ConversationImportance.examplesEnabled {
+        if joinedAfter == nil, importID == nil, ConversationImportance.examplesEnabled {
             let examples = try ConversationImportance.examples(db, excluding: conversationID,
                                                                people: Set(context.speakers.map(\.personID)), place: conv["place_id"])
             for example in examples {

@@ -156,6 +156,50 @@ import Security
         XCTAssertTrue(server.requests.isEmpty)
     }
 
+    func testHostedRecapExcludesPreviousRecapAndPauseWordsFromBeforeEnrollment() async throws {
+        for olderContextAllowed in [false, true] {
+            let fixture = try QueueFixture()
+            let server = FakeHostedServer()
+            let sandbox = try Sandbox(fixture: fixture, server: server)
+            let before = try fixture.conversation([("Earlier transcript fixture", t0, t0 + 10_000)])
+            try fixture.extract(before, extraction(title: "Earlier recap fixture", items: []))
+            let after = try fixture.conversation([("Current transcript fixture", t0 + 250_000, t0 + 260_000)])
+            try sandbox.join(joinedAt: t0 + (olderContextAllowed ? -1_000 : 20_000))
+            let job = try XCTUnwrap(try fixture.desired(after).first)
+            let owned = await sandbox.runtime.submit(job, settings: { fixture.settings })
+            XCTAssertTrue(owned)
+            let body = try XCTUnwrap(server.putRequests.first?.httpBody)
+            let wire = String(decoding: body, as: UTF8.self)
+            XCTAssertTrue(wire.contains("Current transcript fixture"))
+            XCTAssertEqual(wire.contains("Earlier recap fixture"), olderContextAllowed)
+            XCTAssertEqual(wire.contains("Earlier transcript fixture"), olderContextAllowed)
+        }
+    }
+
+    func testSavedHostedRequestWithPreEnrollmentContextIsNotReplayed() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        _ = try fixture.conversation([("Earlier transcript fixture", t0, t0 + 10_000)])
+        let after = try fixture.conversation([("Current transcript fixture", t0 + 250_000, t0 + 260_000)])
+        try sandbox.join(joinedAt: t0 + 20_000)
+        let job = try XCTUnwrap(try fixture.desired(after).first)
+        let id = UUID()
+        let limit = HostedCloudUsage.RequestLimit(maxBodyBytes: 1_000_000, maxPartBytes: 524_288,
+                                                  maxInputTokens: 131_072, maxOutputTokens: 65_536, maxParts: 64)
+        // Simulate pending bytes saved by a build that did not pass the enrollment cutoff.
+        let (_, prepared) = try XCTUnwrap(try fixture.queue.prepareHosted(job, limits: limit, hostedID: id, gate: { _ in true }))
+        let envelope = try HostedChatWire.envelope(kind: .recap, requestBodies: prepared.map(\.body))
+        XCTAssertTrue(String(decoding: envelope, as: UTF8.self).contains("Earlier transcript fixture"))
+        let scope = HostedJobScope(origin: sandbox.configuration.origin, accountID: "fixture-account")
+        let stored = try await sandbox.jobs.prepare(scope: scope, target: .init(key: "extract:\(job.target)", version: job.generation),
+                                                    kind: .recap, body: envelope, id: id)
+        _ = try await sandbox.jobs.beginSubmission(stored.id, scope: scope, now: fixture.now)
+        await sandbox.runtime.reconcile()
+        XCTAssertTrue(server.putRequests.isEmpty)
+        XCTAssertEqual(try fixture.desired(after).first?.state, "queued")
+    }
+
     func testSummaryJobForNewConversationsUsesSummaryAllowanceAndApplies() async throws {
         let fixture = try QueueFixture()
         let server = FakeHostedServer()

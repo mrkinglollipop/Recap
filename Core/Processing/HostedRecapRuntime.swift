@@ -82,7 +82,8 @@ actor HostedRecapRuntime {
     static func eligible(_ db: Database, _ job: ProcessingQueue.Job, membership: HostedCloudMembership,
                          queue: ProcessingQueue, onDeviceOnly: Bool) throws -> Bool {
         guard !onDeviceOnly, job.desired, ["extract", "day", "week"].contains(job.kind), job.reason != "ask",
-              try !queue.isKeptPrivate(db, job) else { return false }
+              try !queue.isKeptPrivate(db, job),
+              try ProcessingQueue.storedHostedInputsAreAfter(db, generation: job.generation, cutoff: membership.joinedAt) else { return false }
         if job.kind == "extract" {
             guard let id = Int64(job.target),
                   let conv = try Row.fetchOne(db, sql: "SELECT state,start_time,transcript_rev FROM conversation WHERE id=?", arguments: [id]),
@@ -95,7 +96,13 @@ actor HostedRecapRuntime {
         guard let material = try RollupInputBuilder.collect(db, key: job.target, timeZone: queue.store.timeZone),
               !material.isEmpty else { return false }
         let starts = material.items.map(\.conversationStart) + material.conversations.map(\.startTime)
-        return !starts.isEmpty && starts.allSatisfy { $0 > membership.joinedAt }
+        guard !starts.isEmpty, starts.allSatisfy({ $0 > membership.joinedAt }),
+              material.items.allSatisfy({ $0.sources.allSatisfy { $0[0] > membership.joinedAt } }) else { return false }
+        // A newer recap or item may carry source text from an older conversation.
+        for run in Set(material.items.map(\.runID) + material.conversations.map(\.runID)) {
+            if try !queue.runInputs(db, run: run).isAfter(membership.joinedAt) { return false }
+        }
+        return true
     }
 
     private enum UsageRead { case usage(HostedCloudUsage), signedOut, unavailable }
@@ -161,7 +168,7 @@ actor HostedRecapRuntime {
         let onDevice = onDeviceOnly()
         let prepared: (ProcessingQueue.Job, [ProcessingQueue.Prepared])?
         do {
-            prepared = try queue.prepareHosted(picked, limits: limit, hostedID: hostedID, gate: { db in
+            prepared = try queue.prepareHosted(picked, limits: limit, hostedID: hostedID, joinedAfter: membership.joinedAt, gate: { db in
                 try Self.eligible(db, picked, membership: membership, queue: queue, onDeviceOnly: onDevice)
             })
         } catch {
@@ -211,6 +218,7 @@ actor HostedRecapRuntime {
         let membershipStore = self.membershipStore
         let onDeviceOnly = self.onDeviceOnly
         let queue = self.queue
+        let joinedAfter = currentMembership()?.joinedAt
         let remote = HostedJobClient(configuration: configuration, http: http) { job in
             // Recheck the privacy switch before every hosted network call, including a lost-reply recovery PUT.
             guard !onDeviceOnly(), let membership = (try? membershipStore.read()) ?? nil else { return nil }
@@ -219,14 +227,14 @@ actor HostedRecapRuntime {
         }
         let collector = HostedJobCollector(store: jobStore, remote: remote)
         return try await collector.advance(id: stored.id, scope: scope, now: now(), allowSubmit: allowSubmit, need: { _ in
-            guard let state = try? queue.hostedNeed(forHostedID: stored.id) else { return .obsolete }
+            guard let state = try? queue.hostedNeed(forHostedID: stored.id, joinedAfter: joinedAfter) else { return .obsolete }
             switch state.need {
             case .needed: return .needed
             case .obsolete: return .obsolete
             case .alreadyApplied: return .alreadyApplied
             }
         }, applyIfCurrentOnce: { job, parts in
-            guard let state = try? queue.hostedNeed(forHostedID: job.id) else { return .discarded }
+            guard let state = try? queue.hostedNeed(forHostedID: job.id, joinedAfter: joinedAfter) else { return .discarded }
             switch state.need {
             case .alreadyApplied: return .applied
             case .obsolete: return .discarded
