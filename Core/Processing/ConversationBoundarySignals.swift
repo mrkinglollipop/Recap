@@ -212,7 +212,12 @@ final class ConversationAudioSignals {
         do {
             let file = FileIdentity(url)
             let prior = takeContinuation(path, size: size, file: file)
-            let resumed = prior.flatMap { try? SegmentAudioReader.continuingAppend(url: url, tail: $0.tail, onDecode: onDecodeFrame) }
+            let resumed = prior.flatMap { prior -> SegmentAudioReader? in
+                guard let reader = try? SegmentAudioReader.continuingAppend(url: url, tail: prior.tail, onDecode: onDecodeFrame),
+                      FileIdentity(url) == prior.file else { return nil }
+                // A capture may have closed and been rewritten between the first identity check and opening it.
+                return reader
+            }
             let reader = try resumed ?? SegmentAudioReader(url: url, onDecode: onDecodeFrame)
             var parts: [ConversationBoundarySignals.Activity] = resumed == nil ? [] : prior?.cached.activity ?? []
             while let group = try reader.nextGroup(), let frame = group.last {

@@ -1868,7 +1868,8 @@ private struct RuleAwarePendantChip<Content: View>: View {
 
     var body: some View {
         let request = Request(revision: rules.revision, phase: phase, clock: clock)
-        content(resolved?.request == request ? resolved?.reason : nil)
+        let current = resolved?.request.revision == request.revision && resolved?.request.clock == request.clock
+        content(current ? resolved?.reason : nil)
             .task(id: request) {
                 guard request.phase == .active else { return }
                 let now = UInt64(max(0, Date.now.timeIntervalSince1970 * 1000))
