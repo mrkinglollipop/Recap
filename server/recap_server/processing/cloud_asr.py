@@ -440,7 +440,7 @@ class CloudSpeech:
 
     def _available(self) -> bool:
         if self.relay_only:
-            return self._client is not None
+            return self._client is not None and self.clock() - self.started < JOB_BUDGET_S
         now = self.clock()
         return (self._client is not None and now >= _paused_until[0]
                 and now - self.started < JOB_BUDGET_S)

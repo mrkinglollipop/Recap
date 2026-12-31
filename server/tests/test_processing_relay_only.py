@@ -297,3 +297,44 @@ def test_start_worker_without_relay_is_unchanged(tmp_path):
     result, log = _fake_start_worker(tmp_path, cloud='off', relay_setting='off')
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'deploy/compose.stt-relay.yaml' not in log and 'deploy/compose.cloud-asr.yaml' not in log
+
+
+def test_relay_only_stops_dispatching_to_relays_after_the_job_budget(monkeypatch):
+    no_provider(monkeypatch)
+    from array import array
+    from recap_server.processing import asr as asr_module
+    from recap_server.processing.result import SttStamp
+    now = [1000.0]
+
+    class Local:
+        stamp = SttStamp('parakeet', 'parakeet-tdt-0.6b-v2', 'int8', 'local')
+
+        def transcribe(self, samples):
+            return [asr_module.Token(' local', 0.1, 0.2)]
+
+        def release(self):
+            pass
+
+    class SlowRelay:
+        name = 'slow-mac'
+        calls = 0
+
+        def available(self):
+            return True
+
+        def transcribe(self, audio, seconds):
+            self.calls += 1
+            now[0] += cloud_asr.JOB_BUDGET_S + 1
+            return 'relay', [[0.1, 0.2, 'relay']], 'mlx-community/cohere'
+
+    slow = SlowRelay()
+    monkeypatch.setattr(cloud_asr, 'PARALLEL', 1)
+    speech = cloud_asr.CloudSpeech(Local(), relay=[slow], relay_only=True, prepare=lambda s: b'wav',
+                                   clock=lambda: now[0])
+    samples = array('h', [1] * (16_000 * 2))
+    first, second = speech.transcribe_spans([(samples, False), (samples, False)])
+    assert [t.text.strip() for t in first] == ['relay']
+    assert [t.text.strip() for t in second] == ['local']
+    assert slow.calls == 1
+    speech.release()
+
