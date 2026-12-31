@@ -311,6 +311,34 @@ import XCTest
         XCTAssertTrue(f.remote.ended.isEmpty)
     }
 
+    func testHostedOnlyDeletionKeepsTheOrdinaryAccountsSignInOriginAfterRelaunch() async throws {
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
+        let hosted = FakeAccountTransport()
+        let f = try Fixture(hosted: hosted)
+        let membership = try await f.model.joinHosted(code: "Fixture-Code", anchor: UIWindow(), configuration: configuration)
+        let memberships = HostedCloudMembershipStore(items: f.items)
+        let receipts = HostedDeletionReceiptStore(items: f.items)
+        try receipts.save(HostedDeletionReceipt(secret: String(repeating: "R", count: 43), origin: configuration.origin,
+                                                accountID: membership.session.accountID, firstSubmittedAt: 1))
+        let http = HostedDeletionHTTP()
+        http.replies = [.response(200, "application/json", #"{"state":"deleted","finished_at_ms":3}"#)]
+        let deletion = HostedDeletionModel(membershipStore: memberships, receipts: receipts, apple: f.apple, http: http)
+        await deletion.refresh()
+        XCTAssertNil(try memberships.read())
+        XCTAssertNil(try receipts.read())
+        XCTAssertEqual(f.model.session, membership.session, "Hosted-only deletion preserves the ordinary account.")
+
+        await f.model.signOut()
+        let reopened = AccountCoordinator(database: f.db, sessions: AccountSessionStore(items: f.items),
+                                          profileKeys: KeychainStore(secItems: f.items), transport: f.remote, apple: f.apple,
+                                          defaults: UserDefaults(suiteName: UUID().uuidString)!, hostedTransport: { _ in hosted })
+        await reopened.signIn(anchor: UIWindow())
+        XCTAssertEqual(hosted.bodies.count, 2, "A saved ordinary account still authenticates at its issuer after hosted-only deletion.")
+        XCTAssertTrue(f.remote.bodies.isEmpty)
+        XCTAssertEqual(reopened.session?.issuingOrigin, configuration.origin)
+        XCTAssertNil(try memberships.read(), "Authentication does not re-enroll in hosted processing.")
+    }
+
     func testLegacyHostedSessionSignsOutAtMembershipOrigin() async throws {
         let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
         let items = FakeArchiveSecItems()

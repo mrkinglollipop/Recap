@@ -360,6 +360,7 @@ final class AccountDeletionTests: XCTestCase {
                                      created: false, issuingOrigin: origin)
         let membership = HostedCloudMembershipStore(items: items)
         let receipt = HostedDeletionReceiptStore(items: items)
+        try AccountSessionStore(items: items).retainIssuingOrigin(origin)
         try membership.save(HostedCloudMembership(origin: origin, session: session, joinedAt: 1, active: false))
         try receipt.save(HostedDeletionReceipt(secret: "fixture-receipt", origin: origin, accountID: accountID, firstSubmittedAt: 2))
         return (membership, receipt)
@@ -395,6 +396,7 @@ final class AccountDeletionTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.path)); XCTAssertFalse(FileManager.default.fileExists(atPath: temp.path))
         XCTAssertNil(try membership.read())
         XCTAssertNil(try receipt.read())
+        XCTAssertNil(try AccountSessionStore(items: items).retainedIssuingOrigin())
         XCTAssertNil(try AccountSessionStore(items: items).read()); XCTAssertNil(try store.readProfileID())
         XCTAssertTrue(try store.keys(accountID: "account-a").isEmpty); XCTAssertTrue(try store.candidates(accountID: "account-a").isEmpty)
         XCTAssertEqual(try store.readKey(accountID: otherKey.accountID, keyID: otherKey.keyID)?.bytes, otherKey.bytes)
@@ -449,6 +451,7 @@ final class AccountDeletionTests: XCTestCase {
             XCTAssertNil(try AccountSessionStore(items: items).read())
             XCTAssertNil(try membership.read())
             XCTAssertNil(try receipt.read())
+            XCTAssertNil(try AccountSessionStore(items: items).retainedIssuingOrigin())
         }
     }
     /// The marker tracks data only. A failed credential delete still reports, but once the data is gone the marker
@@ -518,6 +521,7 @@ final class AccountDeletionTests: XCTestCase {
         XCTAssertEqual(try AccountSessionStore(items: items).read()?.token, "new-session")
         XCTAssertEqual(try membership.read()?.session.accountID, "account-b")
         XCTAssertEqual(try receipt.read()?.accountID, "account-b")
+        XCTAssertEqual(try AccountSessionStore(items: items).retainedIssuingOrigin()?.host, "cloud.example.org")
         XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
 
         // Once the obstruction clears, the retry finishes and the new data is still there.

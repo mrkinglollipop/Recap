@@ -29,7 +29,7 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
     var passkeys: PasskeysModel? { canUseBundledPasskeys ? passkeyModel : nil }
     private var canUseBundledPasskeys: Bool {
         guard serverHost == nil, RecapServerChoice.state == .build else { return false }
-        let origin = session?.issuingOrigin ?? (try? hostedMembership.read())?.origin
+        let origin = session?.issuingOrigin ?? (try? hostedSignInOrigin())
         return origin == nil || origin == AccountConfiguration.bundledServerURL
     }
     private var passkeyModel: PasskeysModel?
@@ -229,6 +229,11 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
         } catch ArchiveBackendError.refused(401, _) { try? clearSession() }
         catch { message = "Connect to bring back your Recap account. Your saved session and keys are unchanged." }
     }
+    private func hostedSignInOrigin() throws -> URL? {
+        guard RecapServerChoice.state == .build else { return nil }
+        if let origin = try? hostedMembership.read()?.origin { return origin }
+        return try sessions.retainedIssuingOrigin()
+    }
     func signIn(anchor: UIWindow) async {
         guard !busy else { return }
         busy = true; message = nil; signInFailure = nil
@@ -238,8 +243,7 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
         defer { busy = false }
         do {
             // Leaving pauses hosted processing; it does not change the account's issuing server.
-            let membership = RecapServerChoice.state == .build ? try? hostedMembership.read() : nil
-            let origin = membership?.origin
+            let origin = try hostedSignInOrigin()
             let signInTransport: any AccountTransport = origin.map { hostedTransport?($0) ?? RecapAccountTransport(baseURL: $0) } ?? transport
             let nonce: AppleNonce
             do { nonce = try await signInTransport.nonce() }
@@ -363,7 +367,7 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
                                                    joinedAt: Int64(now().timeIntervalSince1970 * 1000), active: true)
             do { try hostedMembership.save(membership) }
             catch {
-                try? clearSession()
+                try? clearSession(retainIssuer: false)
                 try? await joinTransport.endSession(token: reply.token)
                 throw HostedCloudJoinFailure.unavailable
             }
@@ -590,8 +594,10 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
         keyAdoption?.reset(); generation += 1; session = nil; step = .signIn
         credentialWarning = nil; message = nil; recordingWithoutSetup = false
     }
-    private func clearSession() throws {
-        try sessions.remove() // Exactly recap.session; archive, provider and account-key items are untouched.
+    private func clearSession(retainIssuer: Bool = true) throws {
+        // Persist the origin before dropping the bearer; deleting hosted data does not delete the ordinary account.
+        if retainIssuer, let origin = session?.issuingOrigin { try sessions.retainIssuingOrigin(origin) }
+        try sessions.remove() // Only the bearer item; archive, provider and account keys are untouched.
         keyReads.invalidate()
         keyAdoption?.reset()
         generation += 1; session = nil; step = .signIn; credentialWarning = nil; lastCredentialCheck = nil
