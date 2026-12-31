@@ -13,6 +13,7 @@ struct AccountRegistry: Decodable {
     let keys: [AccountRegistryKey]
     let current: String?
     let objects: [ObjectCount]
+    var hasNoSetup: Bool { keys.isEmpty && objects.allSatisfy { $0.count == 0 } }
 }
 struct AccountKeyRegistration: Encodable {
     let keyId: String

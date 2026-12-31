@@ -246,6 +246,41 @@ import XCTest
         XCTAssertEqual(apple.authorizations, 1)
     }
 
+    func testRetryAfterLostEnrollmentOverviewRecoversOnlyAnEmptyAccount() async throws {
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
+        let nonce = #"{"nonce":"fixture-raw-nonce","expiresAt":9999999999999}"#
+        let overview = #"{"accountId":"fixture-account","writer":true,"deletion":{},"events":[]}"#
+        for objectCount in [0, 1] {
+            let items = FakeArchiveSecItems()
+            let sessions = AccountSessionStore(items: items)
+            let membership = HostedCloudMembershipStore(items: items)
+            let http = FakeAccountHTTP()
+            http.responses = [
+                (200, nonce), (200, #"{"token":"fixture-first","accountId":"fixture-account","created":true}"#),
+                (503, #"{"error":"busy"}"#), (204, ""),
+                (200, nonce), (200, #"{"token":"fixture-retry","accountId":"fixture-account","created":false}"#),
+                (200, overview), (200, #"{"keys":[],"objects":[{"keyId":"fixture","count":\#(objectCount)}]}"#)
+            ]
+            let hosted = RecapAccountTransport(baseURL: configuration.origin, http: http)
+            let model = AccountCoordinator(database: try RecapDatabase(path: ":memory:"), sessions: sessions,
+                                           profileKeys: KeychainStore(secItems: items), transport: FakeAccountTransport(),
+                                           apple: FakeAccountApple(), defaults: UserDefaults(suiteName: UUID().uuidString)!,
+                                           hostedMembership: membership, hostedTransport: { _ in hosted })
+            do {
+                _ = try await model.joinHosted(code: "Fixture-Code", anchor: UIWindow(), configuration: configuration)
+                XCTFail("The failed overview must not complete enrollment.")
+            } catch let failure as HostedCloudJoinFailure {
+                XCTAssertEqual(failure, .unavailable)
+            }
+            XCTAssertNil(try sessions.read())
+            XCTAssertNil(try membership.read())
+            _ = try await model.joinHosted(code: "Fixture-Code", anchor: UIWindow(), configuration: configuration)
+            XCTAssertEqual(model.step, objectCount == 0 ? .profileDetails : .restoreRequired)
+            XCTAssertEqual(http.requests.last?.url?.path, "/v1/me/keys")
+            XCTAssertEqual(http.requests.last?.value(forHTTPHeaderField: "Authorization"), "Bearer fixture-retry")
+        }
+    }
+
     func testSigningOutAHostedSessionRevokesItAtTheHostedOrigin() async throws {
         let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
         let hosted = FakeAccountTransport()

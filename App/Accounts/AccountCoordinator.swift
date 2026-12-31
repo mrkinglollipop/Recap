@@ -223,7 +223,7 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
             let registry = try await restoreKeyTransport.registry(token: captured.token)
             guard session == captured else { return }
             resumeNeeded = false
-            if captured.created, registry.keys.isEmpty, registry.objects.allSatisfy({ $0.count == 0 }) {
+            if captured.created, registry.hasNoSetup {
                 step = .profileDetails
             } else { step = .restoreRequired }
         } catch ArchiveBackendError.refused(401, _) { try? clearSession() }
@@ -338,23 +338,27 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
             catch AccountError.deletionInProgress { throw HostedCloudJoinFailure.deletionInProgress }
             catch { throw HostedCloudJoinFailure.unavailable }
             guard attempt == generation else { try? await joinTransport.endSession(token: reply.token); throw HostedCloudJoinFailure.cancelled }
-            try await accept(reply, appleUser: credential.user, transport: joinTransport, issuingOrigin: configuration.origin)
-            guard let signedIn = session, signedIn.accountID == reply.accountId else { throw HostedCloudJoinFailure.unavailable }
+            let setupReply: AppleSignInReply
             do {
                 try await ensureHostedWriter(transport: joinTransport, token: reply.token, anchor: anchor)
-            } catch let failure as HostedCloudJoinFailure {
-                try? clearSession()
-                try? await joinTransport.endSession(token: reply.token)
-                throw failure
+                // A lost response after the server created the account can make a retry return `created: false`.
+                // Do not treat an existing account as new unless the issuing server confirms it has no backup setup.
+                if !reply.created, let keys = joinTransport as? any AccountKeyTransport,
+                   try await keys.registry(token: reply.token).hasNoSetup {
+                    setupReply = AppleSignInReply(token: reply.token, accountId: reply.accountId, created: true)
+                } else {
+                    setupReply = reply
+                }
             } catch AccountError.cancelled {
-                try? clearSession()
                 try? await joinTransport.endSession(token: reply.token)
                 throw HostedCloudJoinFailure.cancelled
             } catch {
-                try? clearSession()
                 try? await joinTransport.endSession(token: reply.token)
                 throw HostedCloudJoinFailure.unavailable
             }
+            guard attempt == generation else { try? await joinTransport.endSession(token: reply.token); throw HostedCloudJoinFailure.cancelled }
+            try await accept(setupReply, appleUser: credential.user, transport: joinTransport, issuingOrigin: configuration.origin)
+            guard let signedIn = session, signedIn.accountID == reply.accountId else { throw HostedCloudJoinFailure.unavailable }
             let membership = HostedCloudMembership(origin: configuration.origin, session: signedIn,
                                                    joinedAt: Int64(now().timeIntervalSince1970 * 1000), active: true)
             do { try hostedMembership.save(membership) }
