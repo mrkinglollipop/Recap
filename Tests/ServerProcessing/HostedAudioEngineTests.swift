@@ -101,6 +101,22 @@ final class HostedAudioEngineTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: f.url.path))
     }
 
+    func testAudioTooLongIsHeldWithoutPollingTheFinishedJobAgain() async throws {
+        let f = try makeHosted()
+        _ = await f.engine.tick()
+        let job = try f.job()
+        f.server.event(job, "failed", error: "audio-too-long")
+        let busy = await f.engine.tick()
+        XCTAssertFalse(busy)
+        XCTAssertEqual(try f.job(), job)
+        XCTAssertEqual(try f.engine.hostedAudioWait()?.reason, "hosted-audio-too-long")
+        XCTAssertNil(try f.engine.hostedAudioWait()?.resetAt)
+        let polls = f.server.calls.filter { $0 == "jobs" }.count
+        _ = await f.engine.tick()
+        XCTAssertEqual(f.server.calls.filter { $0 == "jobs" }.count, polls)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: f.url.path))
+    }
+
     func testHostedUploadRecoveryReadsPauseFromCompletionEvenWithoutFeedEvent() async throws {
         let f = try makeHosted()
         let reset = f.clock + 60_000

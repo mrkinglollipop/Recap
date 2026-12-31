@@ -54,21 +54,24 @@ enum HostedAudioStorage {
                        CAST(round(end_time*1000) AS INTEGER) AS end
                 FROM segment WHERE id=? AND import_id IS NULL AND kind='audio' AND audio_path IS NOT NULL
                 """, arguments: [segment]),
-              (row["start"] as Int64) > joinedAt,
-              try !RuleProcessingIntervals.segment(db, id: segment).isKeptPrivate else { return false }
+              (row["start"] as Int64) > joinedAt else { return false }
         let start: Int64 = row["start"]
         let end = max(start, fileEnd ?? (row["end"] as Int64?) ?? start)
         if try RuleProcessingIntervals.policy(db, start: start, end: end).isKeptPrivate { return false }
+        // As in Ask, the span of a conversation merged into a private conversation is private too.
         if try Bool.fetchOne(db, sql: """
-            SELECT EXISTS(SELECT 1 FROM conversation c WHERE c.state!='merged'
-              AND c.start_time<? AND c.end_time>=? AND \(RuleProcessingIntervals.privateConversationSQL))
+            WITH RECURSIVE kept(id) AS (
+                SELECT c.id FROM conversation c WHERE \(RuleProcessingIntervals.privateConversationSQL)
+                UNION SELECT c.id FROM conversation c JOIN kept k ON c.merged_into=k.id WHERE c.state='merged'
+            )
+            SELECT EXISTS(SELECT 1 FROM conversation c JOIN kept k ON k.id=c.id
+                          WHERE c.import_id IS NULL AND c.start_time<=? AND c.end_time>=?)
             """, arguments: [end, start]) == true { return false }
         // A file can begin mid-conversation after a rotation. Do not send any part of a conversation
         // that began before joining, or any file touched by a Forget.
         return try Bool.fetchOne(db, sql: """
             SELECT NOT EXISTS(SELECT 1 FROM forgotten_range WHERE segment_id=?)
-               AND NOT EXISTS(SELECT 1 FROM conversation WHERE state!='merged'
-                                AND start_time<=? AND end_time>=?)
+               AND NOT EXISTS(SELECT 1 FROM conversation WHERE import_id IS NULL AND start_time<=? AND end_time>=?)
             """, arguments: [segment, joinedAt, start]) == true
     }
 

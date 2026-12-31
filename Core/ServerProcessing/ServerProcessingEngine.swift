@@ -632,6 +632,7 @@ final class ServerProcessingEngine: @unchecked Sendable {
     }
 
     private struct HostedUploadStopped: Error {}
+    private static let hostedWork = "sp.state IN (\(ServerProcessingSchema.serverOwnedStates)) AND sp.last_error IS NOT 'hosted-audio-too-long'"
 
     private func hostedRound() async throws -> Bool {
         let before = try hostedAudioWait()
@@ -660,7 +661,7 @@ final class ServerProcessingEngine: @unchecked Sendable {
         if active, try !onDeviceOnly(), let hooks = currentHooks(), !(await hooks.claim()) {
             lock.withLock { claimRefused = true }
         }
-        let inFlight = try !rows("sp.state IN (\(ServerProcessingSchema.serverOwnedStates))", hosted: scope).isEmpty
+        let inFlight = try !rows(Self.hostedWork, hosted: scope).isEmpty
         guard inFlight || owes else { return false }
         let api = makeHostedAPI(member)
         let featureReach = ServerReachability(defaults: defaults, account: "hosted-capabilities:" + scope.key)
@@ -677,11 +678,11 @@ final class ServerProcessingEngine: @unchecked Sendable {
         } catch {
             try await hostedUsePhoneWhenUnreachable(scope: scope, feature: featureReach, upload: uploadReach,
                                                    jobs: jobsReach, result: resultReach)
-            if try !rows("sp.state IN (\(ServerProcessingSchema.serverOwnedStates))", hosted: scope).isEmpty { return true }
+            if try !rows(Self.hostedWork, hosted: scope).isEmpty { return true }
             return owes
         }
         guard canUseScope else {
-            let open = try rows("sp.state IN (\(ServerProcessingSchema.serverOwnedStates))", hosted: scope)
+            let open = try rows(Self.hostedWork, hosted: scope)
                 .filter { !Self.isHostedLimit($0.error) }
             if !open.isEmpty { try takeBackLocally(open, reason: "hosted-scope-unavailable"); await hooksReturned() }
             return owes
@@ -755,7 +756,7 @@ final class ServerProcessingEngine: @unchecked Sendable {
                 }
             }
         }
-        let open = try rows("sp.state IN ('queued','running','done') AND sp.job_id IS NOT NULL", hosted: scope)
+        let open = try rows(Self.hostedWork + " AND sp.job_id IS NOT NULL", hosted: scope)
         if !open.isEmpty {
             _ = await step {
                 try await self.poller.poll(api: api, account: "hosted:" + scope.key, mode: .serverFallback,
@@ -770,7 +771,7 @@ final class ServerProcessingEngine: @unchecked Sendable {
         if returnedToPhone { await hooksReturned() }
         try await hostedUsePhoneWhenUnreachable(scope: scope, feature: featureReach, upload: uploadReach,
                                                jobs: jobsReach, result: resultReach)
-        if try !rows("sp.state IN (\(ServerProcessingSchema.serverOwnedStates))", hosted: scope).isEmpty { return true }
+        if try !rows(Self.hostedWork, hosted: scope).isEmpty { return true }
         return try await database.queue.read { try HostedAudioStorage.owesForget($0, target: scope) }
     }
 
@@ -800,7 +801,7 @@ final class ServerProcessingEngine: @unchecked Sendable {
         let allDown = feature.requestsDown(now: stamp) || jobs.requestsDown(now: stamp)
         let uploadsDown = upload.uploadsDown(now: stamp), resultsDown = result.requestsDown(now: stamp)
         guard allDown || uploadsDown || resultsDown else { return }
-        let take = try rows("sp.state IN (\(ServerProcessingSchema.serverOwnedStates))", hosted: scope).filter { row in
+        let take = try rows(Self.hostedWork, hosted: scope).filter { row in
             !Self.isHostedLimit(row.error) &&
                 (allDown || uploadsDown && [.waiting, .uploading].contains(row.state) || resultsDown && row.state == .done)
         }
