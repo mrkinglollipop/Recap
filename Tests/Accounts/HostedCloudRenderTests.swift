@@ -73,6 +73,43 @@ final class HostedCloudRenderTests: XCTestCase {
         }
     }
 
+    @MainActor func testPresentedInvitationSurvivesLiveEnrollmentStateChanges() async throws {
+        let fixture = try AccountTests.Fixture()
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: [
+            "RecapHostedURL": "https://cloud.example.com",
+            "RecapHostedProcessingDisclosure": "Synthetic disclosure for the test.",
+            "RecapSignInWithApple": true
+        ]))
+        let account = AccountCoordinator(database: fixture.db, sessions: AccountSessionStore(items: fixture.items),
+                                         profileKeys: KeychainStore(secItems: fixture.items), transport: fixture.remote,
+                                         apple: fixture.apple, defaults: fixture.defaults, hostedTransport: { _ in fixture.remote })
+        let cloud = HostedCloudModel(configuration: configuration, store: HostedCloudMembershipStore(items: fixture.items),
+                                     account: account)
+        let screen = AccountSetupView(account: account).environment(\.hostedCloudSettings, cloud.context)
+        try await LiveAccessibility.host(screen, size: CGSize(width: 440, height: 900), sizeClass: .compact) { view in
+            let entry = try XCTUnwrap(LiveAccessibility.revealed(in: view) { $0.label.contains("Have an invitation?") && $0.isButton })
+            XCTAssertTrue(entry.object.accessibilityActivate())
+            for _ in 0..<40 {
+                if let shown = view.window?.rootViewController?.presentedViewController?.view,
+                   LiveAccessibility.elements(in: shown).contains(where: { $0.label == "Enter your invitation" }) { break }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            let presenter = try XCTUnwrap(view.window?.rootViewController)
+            let shown = try XCTUnwrap(presenter.presentedViewController?.view)
+            XCTAssertTrue(LiveAccessibility.elements(in: shown).contains { $0.label == "Enter your invitation" })
+
+            _ = try await account.joinHosted(code: "Fixture-Code", anchor: try XCTUnwrap(view.window), configuration: configuration)
+            cloud.reload()
+            XCTAssertNotNil(cloud.membership)
+            try await Task.sleep(for: .milliseconds(350))
+
+            let remaining = try XCTUnwrap(presenter.presentedViewController?.view)
+            // The test drives the enrollment update independently so the open sheet should stay on
+            // the same page; the live Join action advances that same view to its success page.
+            XCTAssertTrue(LiveAccessibility.elements(in: remaining).contains { $0.label == "Enter your invitation" })
+        }
+    }
+
     @MainActor func testFreshHostedInstallShowsInvitationEntryThroughAccountGate() async throws {
         let fixture = try AccountTests.Fixture()
         let configuration = try XCTUnwrap(HostedCloudConfiguration(info: [
