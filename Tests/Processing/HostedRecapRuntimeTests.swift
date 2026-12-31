@@ -547,6 +547,8 @@ import Security
                                                           responseFormatBytes: formatBytes)
         XCTAssertLessThanOrEqual(estimate, 16_384)
         XCTAssertLessThan(content.components(separatedBy: "\n").filter { $0.contains("item ") }.count, items.count)
+        XCTAssertTrue(content.contains("item "), "Trimming should keep some summary items.")
+        XCTAssertFalse(content.contains(long), "Remaining items must retain their shortened fields after trimming.")
         fixture.now += 31_000
         await sandbox.runtime.reconcile()
         let stored = try XCTUnwrap(try fixture.rows("SELECT state FROM job WHERE kind='week' AND target=?", ["2026-W46"]).last)
@@ -581,12 +583,16 @@ import Security
 
     func testPersonalBatchAdmissionSkipsHostedOwnedGeneration() async throws {
         let fixture = try QueueFixture()
+        let sandbox = try Sandbox(fixture: fixture, server: FakeHostedServer())
         let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+        try sandbox.join(joinedAt: t0 - 1_000)
         let job = try XCTUnwrap(try fixture.jobs(conversation).first)
         try fixture.database.queue.write { db in
             try db.execute(sql: "UPDATE job SET route='batch' WHERE id=?", arguments: [job.id])
         }
-        fixture.queue.isHostedOwned = { _ in true }
+        let ownership = HostedOwnership(queue: fixture.queue, configuration: sandbox.configuration,
+                                        membershipStore: sandbox.membership, onDeviceOnly: { false })
+        fixture.queue.isHostedOwned = { ownership.owns($0, $1) }
         let submission: Int64 = try await fixture.database.queue.write { db in
             try db.execute(sql: "INSERT INTO batch_submission(name,state,created_at) VALUES('fixture-batch','creating',?)", arguments: [fixture.now])
             return db.lastInsertedRowID
