@@ -369,3 +369,29 @@ def test_stream_bounds_unterminated_line_before_reading_more(hosted, monkeypatch
         assert not after_called
         assert _receipt(client, owner, exchange, 0).json() == {
             'state': 'failed', 'finish_reason': None, 'error': 'provider-invalid-reply'}
+
+def test_stream_deadline_returns_send_unconfirmed_while_upstream_read_stalls(hosted, monkeypatch):
+    import threading
+    import time
+    from recap_server import hosted_ask, hosted_provider
+
+    h = hosted()
+    owner = _enroll(h)
+    exchange = _exchange()
+    release = threading.Event()
+    response = _stream_response([_chunk({'content': 'first '}), _chunk({}, 'stop'), DONE],
+                                after=lambda: release.wait(5))
+    monkeypatch.setattr(hosted_provider, 'SEND_SECONDS', 0.2)
+    monkeypatch.setattr(hosted_ask, 'TRANSPORT', _transport([response]))
+    started = time.monotonic()
+    try:
+        with h.client() as client:
+            answer = _put(client, owner, exchange, 0)
+            elapsed = time.monotonic() - started
+            assert answer.status_code == 200
+            assert elapsed < 3
+            assert 'first ' in answer.text and 'data: [DONE]' not in answer.text
+            frames, done = _frames(answer)
+            assert not done and frames[-1] == {'error': 'send-unconfirmed'}
+    finally:
+        release.set()

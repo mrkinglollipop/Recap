@@ -5,7 +5,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
-from queue import Empty, Queue
+from queue import Empty, Full, Queue
 from urllib.parse import urlsplit
 
 import httpx
@@ -317,6 +317,66 @@ class StreamError(Exception):
         self.cost = cost
 
 
+def _read_chunks(response, deadline, *, max_bytes=None):
+    """Bounded-chunk reads with an overall deadline even when the transport blocks between chunks."""
+    pieces = Queue(maxsize=8)
+    stop = threading.Event()
+
+    def read():
+        total = 0
+        try:
+            for piece in response.iter_bytes():
+                total += len(piece)
+                if max_bytes is not None and total > max_bytes:
+                    kind, value = 'error', StreamError('provider-invalid-reply')
+                else:
+                    kind, value = 'data', piece
+                while not stop.is_set():
+                    try:
+                        pieces.put((kind, value), timeout=0.05)
+                        break
+                    except Full:
+                        continue
+                if kind == 'error' or stop.is_set():
+                    return
+            while not stop.is_set():
+                try:
+                    pieces.put(('end', None), timeout=0.05)
+                    return
+                except Full:
+                    continue
+        except BaseException as error:  # noqa: BLE001 - handed to the consuming thread
+            while not stop.is_set():
+                try:
+                    pieces.put(('error', error), timeout=0.05)
+                    return
+                except Full:
+                    continue
+
+    threading.Thread(target=read, name='hosted-stream-read', daemon=True).start()
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise StreamError('send-unconfirmed')
+            try:
+                kind, value = pieces.get(timeout=remaining)
+            except Empty:
+                raise StreamError('send-unconfirmed') from None
+            if kind == 'data':
+                yield value
+            elif kind == 'error':
+                if isinstance(value, StreamError):
+                    raise value
+                if isinstance(value, httpx.HTTPError):
+                    raise StreamError('send-unconfirmed') from None
+                raise StreamError('provider-invalid-reply') from None
+            else:
+                return
+    finally:
+        stop.set()
+
+
 class ProviderStream:
     """One bounded upstream SSE response, normalized to assistant frames and usage cost."""
 
@@ -347,40 +407,45 @@ class ProviderStream:
         """Bounded byte chunks split into lines, so an unterminated line cannot grow past the stream bound."""
         pending = bytearray()
         seen = 0
-        for chunk in self.response.iter_bytes():
+        chunks = _read_chunks(self.response, self.deadline, max_bytes=MAX_STREAM_BYTES)
+        try:
+            for chunk in chunks:
+                if time.monotonic() > self.deadline:
+                    raise StreamError('send-unconfirmed', cost=self.cost)
+                seen += len(chunk)
+                if seen > MAX_STREAM_BYTES:
+                    raise StreamError('provider-invalid-reply', cost=self.cost)
+                pending.extend(chunk)
+                while True:
+                    cut = pending.find(b'\n')
+                    if cut < 0:
+                        break
+                    raw = bytes(pending[:cut])
+                    del pending[:cut + 1]
+                    if raw.endswith(b'\r'):
+                        raw = raw[:-1]
+                    try:
+                        yield raw.decode('utf-8')
+                    except UnicodeDecodeError:
+                        raise StreamError('provider-invalid-reply', cost=self.cost) from None
             if time.monotonic() > self.deadline:
                 raise StreamError('send-unconfirmed', cost=self.cost)
-            seen += len(chunk)
-            if seen > MAX_STREAM_BYTES:
-                raise StreamError('provider-invalid-reply', cost=self.cost)
-            pending.extend(chunk)
-            while True:
-                cut = pending.find(b'\n')
-                if cut < 0:
-                    break
-                raw = bytes(pending[:cut])
-                del pending[:cut + 1]
+            if pending:
+                raw = bytes(pending)
                 if raw.endswith(b'\r'):
                     raw = raw[:-1]
                 try:
                     yield raw.decode('utf-8')
                 except UnicodeDecodeError:
                     raise StreamError('provider-invalid-reply', cost=self.cost) from None
-        if time.monotonic() > self.deadline:
-            raise StreamError('send-unconfirmed', cost=self.cost)
-        if pending:
-            raw = bytes(pending)
-            if raw.endswith(b'\r'):
-                raw = raw[:-1]
-            try:
-                yield raw.decode('utf-8')
-            except UnicodeDecodeError:
-                raise StreamError('provider-invalid-reply', cost=self.cost) from None
+        finally:
+            chunks.close()
 
     def events(self):
         saw_done = False
+        lines = self._lines()
         try:
-            for line in self._lines():
+            for line in lines:
                 if time.monotonic() > self.deadline:
                     raise StreamError('send-unconfirmed', cost=self.cost)
                 if not line or line.startswith(':') or not line.startswith('data:'):
@@ -468,8 +533,14 @@ class ProviderStream:
                     yield {'delta': out, 'finish_reason': fr}
             if not saw_done or self.finish_reason is None:
                 raise StreamError('send-unconfirmed', cost=self.cost)
+        except StreamError as error:
+            if error.cost is None:
+                error.cost = self.cost
+            raise
         except httpx.HTTPError:
             raise StreamError('send-unconfirmed', cost=self.cost) from None
+        finally:
+            lines.close()
 
     def close(self):
         try:
@@ -495,10 +566,14 @@ def open_stream(upstream, body, *, transport=None):
         response = client.send(request, stream=True)
         if not 200 <= response.status_code < 300:
             raw = bytearray()
-            for chunk in response.iter_bytes():
-                if time.monotonic() > deadline or len(raw) + len(chunk) > MAX_REPLY:
-                    break
-                raw.extend(chunk)
+            chunks = _read_chunks(response, deadline)
+            try:
+                for chunk in chunks:
+                    if len(raw) + len(chunk) > MAX_REPLY:
+                        break
+                    raw.extend(chunk)
+            finally:
+                chunks.close()
             reply = _reply(upstream, response.status_code, bytes(raw))
             raise StreamError(reply.error or 'provider-refused', cost=reply.cost)
         if response.headers.get('Content-Encoding', 'identity').lower() != 'identity':

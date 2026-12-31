@@ -4,9 +4,11 @@ import hashlib
 import json
 import logging
 import re
+import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from queue import Empty, Full, Queue
 
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -20,6 +22,7 @@ from .objects import sessions_header
 PATH = '/v1/hosted/ask'
 ROUNDS = 12
 STREAMS = 8
+STREAM_BUFFER = 32
 EXCHANGE_MS = 7 * DAY_MS
 SEND_MS = (hosted_provider.SEND_SECONDS + 5 * 60) * 1000
 NO_STORE = {'Cache-Control': 'no-store'}
@@ -382,27 +385,34 @@ def register(app, ctx, *, read_envelope):
         except BaseException:
             streams.release()
             raise
-        queue = asyncio.Queue()
+        queue = Queue(maxsize=STREAM_BUFFER)
+        ready = asyncio.Event()
+        abandoned = threading.Event()
 
-        def put(item):
+        def wake():
             try:
-                loop.call_soon_threadsafe(queue.put_nowait, item)
+                loop.call_soon_threadsafe(ready.set)
             except RuntimeError:
                 pass
+
+        def enqueue(item):
+            while not abandoned.is_set():
+                try:
+                    queue.put(item, timeout=0.05)
+                    wake()
+                    return
+                except Full:
+                    continue
 
         def pump():
             try:
                 for chunk in _body(ctx, dispatch, stream):
-                    put(chunk)
-            except BaseException as error:  # noqa: BLE001 - the producer thread must release its slot
+                    enqueue(chunk)
+            except BaseException as error:  # noqa: BLE001 - the producer thread must settle its round
                 LOG.error('hosted ask stream pump failed: %s', type(error).__name__)
-                put(b'data: ' + hosted_provider.encode({'error': 'send-unconfirmed'}) + b'\n\n')
+                enqueue(b'data: ' + hosted_provider.encode({'error': 'send-unconfirmed'}) + b'\n\n')
             finally:
-                put(_END)
-                try:
-                    loop.call_soon_threadsafe(streams.release)
-                except RuntimeError:
-                    pass
+                enqueue(_END)
 
         future = loop.run_in_executor(stream_executor, pump)
 
@@ -415,11 +425,23 @@ def register(app, ctx, *, read_envelope):
         future.add_done_callback(pumped)
 
         async def deliver():
-            while True:
-                item = await queue.get()
-                if item is _END:
-                    return
-                yield item
+            try:
+                while True:
+                    try:
+                        item = queue.get_nowait()
+                    except Empty:
+                        ready.clear()
+                        try:
+                            item = queue.get_nowait()
+                        except Empty:
+                            await ready.wait()
+                            continue
+                    if item is _END:
+                        return
+                    yield item
+            finally:
+                abandoned.set()
+                streams.release()
 
         return StreamingResponse(deliver(), media_type='text/event-stream', headers=NO_STORE)
 
