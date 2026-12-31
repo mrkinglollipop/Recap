@@ -53,6 +53,10 @@ actor HostedJobCollector {
             return try await need(job) == .obsolete ? discardPending(job) : .pending
         case .failed:
             let reason = receipt.error
+            if reason == "output-runaway", try await need(job) == .needed,
+               let successor = try await store.outputRunawayRetry(for: id, scope: scope, current: job.target) {
+                return .replacement(successor.id)
+            }
             _ = try await close(job)
             return .failed(reason)
         case .acknowledged, .cancelled:

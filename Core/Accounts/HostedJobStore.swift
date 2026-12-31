@@ -21,6 +21,7 @@ struct HostedStoredJob: Codable, Equatable {
     let target: HostedJobTarget
     let kind: HostedJobKind
     let replacesExpiredID: UUID?
+    var retriesOutputRunawayOf: UUID? = nil
     var body: Data?
     var firstAttemptAt: Int64?
     var latestAttemptAt: Int64?
@@ -133,6 +134,29 @@ actor HostedJobStore {
         let result = HostedStoredJob(id: UUID(), scope: scope, target: original.target, kind: original.kind,
                                      replacesExpiredID: id, body: newBody)
         // The successor itself is the durable claim. If killed before closing the original, it is still discoverable.
+        try save(result)
+        try close(id, scope: scope)
+        return result
+    }
+
+    /// A failed output-runaway job may be attempted once more under a fresh ID. The successor
+    /// keeps the same request but is not a replaces_expired_job_id replacement; the marker on
+    /// the stored job makes the one retry durable across a kill.
+    func outputRunawayRetry(for id: UUID, scope: HostedJobScope, current target: HostedJobTarget) throws -> HostedStoredJob? {
+        guard let original = try read(id, scope: scope), original.target == target, original.outcome == nil,
+              original.retriesOutputRunawayOf == nil else { return nil }
+        if let existing = try first(scope: scope, matching: { $0.retriesOutputRunawayOf == id }) {
+            try close(id, scope: scope)
+            return existing
+        }
+        guard !original.closed, let originalBody = original.body,
+              var submission = try JSONSerialization.jsonObject(with: originalBody) as? [String: Any] else { return nil }
+        var retryBody = originalBody
+        if submission.removeValue(forKey: "replaces_expired_job_id") != nil {
+            retryBody = try JSONSerialization.data(withJSONObject: submission, options: [.sortedKeys])
+        }
+        let result = HostedStoredJob(id: UUID(), scope: original.scope, target: original.target, kind: original.kind,
+                                     replacesExpiredID: nil, retriesOutputRunawayOf: id, body: retryBody)
         try save(result)
         try close(id, scope: scope)
         return result
