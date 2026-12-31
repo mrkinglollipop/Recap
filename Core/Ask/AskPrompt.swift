@@ -236,7 +236,10 @@ struct AskPrompt {
         if let start: Int64 = row["scope_start"], let end: Int64 = row["scope_end"], privateSpan(start, end) { return true }
         if let topic: Int64 = row["scope_topic_id"], kept.topicIDs.contains(topic) { return true }
         let id: Int64 = row["id"]
-        for input in try Row.fetchAll(db, sql: "SELECT start_time,end_time,topic_id FROM ask_exchange_input WHERE exchange_id=?", arguments: [id]) {
+        for input in try Row.fetchAll(db, sql: """
+            SELECT start_time,end_time,topic_id FROM ask_exchange_input WHERE exchange_id=?
+            UNION ALL SELECT start_time,end_time,NULL AS topic_id FROM ask_exchange_source WHERE exchange_id=?
+            """, arguments: [id, id]) {
             if let start: Int64 = input["start_time"], let end: Int64 = input["end_time"], privateSpan(start, end) { return true }
             if let topic: Int64 = input["topic_id"], kept.topicIDs.contains(topic) { return true }
         }

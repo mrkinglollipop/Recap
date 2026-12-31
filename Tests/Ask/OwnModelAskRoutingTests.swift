@@ -11,6 +11,31 @@ final class OwnModelAskRoutingTests: XCTestCase {
         }
     }
 
+    func testOlderHostedAndDeviceRowsKeepTheirEngineWhenPersonalMarkIsAdded() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let path = folder.appendingPathComponent("fixture.sqlite").path
+        do {
+            let old = try RecapDatabase(path: path, stopAfter: "own-model-run-provider")
+            try old.queue.write { db in
+                try db.execute(sql: """
+                    INSERT INTO ask_thread(id,title,created_at,updated_at) VALUES(1,'Fixture',1,1);
+                    INSERT INTO ask_exchange(uid,thread_id,scope_kind,question,answer,state,engine,hosted,asked_at)
+                    VALUES ('fixture-cloud',1,'everything','Cloud?','Hosted answer','answered','cloud',1,1),
+                           ('fixture-device',1,'everything','Device?','Device answer','answered','device',0,2);
+                    """)
+            }
+        }
+        let upgraded = try RecapDatabase(path: path)
+        let asks = AskStore(database: upgraded)
+        let prior = try asks.exchanges(threadID: 1)
+        XCTAssertEqual(prior.map(\.engine), ["cloud", "device"])
+        XCTAssertEqual(prior.map(\.answer), ["Hosted answer", "Device answer"])
+        XCTAssertEqual(prior.map(\.hosted), [true, false])
+        XCTAssertTrue(prior.allSatisfy { $0.ownModelSelection == nil })
+        XCTAssertTrue(try upgraded.queue.read { try Row.fetchAll($0, sql: "PRAGMA foreign_key_check").isEmpty })
+    }
     func testPersonalChoiceTakesPrecedenceOverHostedAndPreservesUnsupportedQuestion() async throws {
         let fixture = try QueueFixture()
         let defaults = try AccountSettings(database: fixture.database)
@@ -94,6 +119,7 @@ final class OwnModelAskRoutingTests: XCTestCase {
         let fixture = try QueueFixture()
         let asks = AskStore(database: fixture.database)
         let personal = UUID(), other = UUID()
+        _ = try fixture.conversation([("Cited fixture line", t0, t0 + 1_000)])
         let (threadID, id) = try fixture.database.queue.write { db in
             let initial = try asks.beginExchange(db, threadID: nil, question: "Legacy question fixture.",
                                                  scope: .everything, scopeLabel: "", engine: "cloud")
@@ -109,6 +135,12 @@ final class OwnModelAskRoutingTests: XCTestCase {
                 _ = try asks.finishExchange(db, exchangeID: row.exchangeID, exchangeUID: row.exchangeUID,
                                             answer: "Answer: " + marker, sources: [], engine: "cloud")
             }
+            let cited = try asks.beginExchange(db, threadID: initial.threadID, question: "Cited fixture history",
+                                               scope: .everything, scopeLabel: "", engine: "cloud", ownModelSelection: personal)
+            let segment = try XCTUnwrap(Int64.fetchOne(db, sql: "SELECT id FROM segment"))
+            _ = try asks.finishExchange(db, exchangeID: cited.exchangeID, exchangeUID: cited.exchangeUID, answer: "Cited fixture history [a1]",
+                                        sources: [.init(segmentID: segment, startTime: t0, endTime: t0 + 1000, quote: "Cited fixture line")],
+                                        engine: "cloud")
             try db.execute(sql: "INSERT INTO rule_processing_interval(rule_id,start_time,end_time,private_level,priority) VALUES(?,?,?,?,?)",
                            arguments: [UUID().uuidString, t0, t0 + 1500, RulePrivateLevel.noCloudAI.rawValue, 0])
             let current = try asks.beginExchange(db, threadID: initial.threadID, question: "New fixture?", scope: .everything,
@@ -118,7 +150,7 @@ final class OwnModelAskRoutingTests: XCTestCase {
         let prompt = AskPrompt(database: fixture.database)
         let own = try prompt.request(question: "New fixture?", scope: .everything, threadID: threadID, excluding: id, ownModelSelection: personal)
         XCTAssertTrue(own.input.contains("Answer: Same endpoint fixture"))
-        for marker in ["Legacy question fixture.", "Other endpoint fixture", "Hosted fixture", "Kept-private fixture"] {
+        for marker in ["Legacy question fixture.", "Other endpoint fixture", "Hosted fixture", "Kept-private fixture", "Cited fixture history"] {
             XCTAssertFalse(own.input.contains(marker), marker)
         }
         let ordinary = try prompt.request(question: "New fixture?", scope: .everything, threadID: threadID)
