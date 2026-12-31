@@ -12,6 +12,8 @@ struct AISettingsScreen: View {
     @StateObject private var spending: SpendingModel
     @ObservedObject private var balance: OpenRouterBalance
     @State private var dictationService = ""
+    @State private var ownModelTitle: String?
+    private var ownModel: OwnModelSelection { OwnModelSelection(defaults: provider.defaults) }
     init() { self.init(provider: .shared) }
     init(provider: ProviderSettings, claude: ClaudeSettings? = nil, openAI: ClaudeSettings? = nil, google: ClaudeSettings? = nil,
          spending: SpendingModel? = nil, balance: OpenRouterBalance? = nil) {
@@ -32,20 +34,36 @@ struct AISettingsScreen: View {
             }
             // First Recap and Improve With each have their own model and effort.
             Section {
-                NavigationLink { AIModelScreen(claude: claude, questions: false, firstRecap: true) } label: {
-                    LabeledContent("First Recap", value: AIModels.title(model: claude.firstRecapModel))
+                NavigationLink { AIModelScreen(claude: claude, questions: false, firstRecap: true, provider: provider) } label: {
+                    LabeledContent("First Recap", value: ownModelTitle ?? AIModels.title(model: claude.firstRecapModel))
                 }.accessibilityIdentifier("ai.firstRecap")
                 AIEffortPicker("First Recap Effort",
                                selection: Binding(get: { claude.firstRecapEffort }, set: { claude.chooseFirstRecap(effort: $0) }),
                                model: claude.firstRecapModel)
-                NavigationLink { AIModelScreen(claude: claude, questions: false) } label: {
-                    LabeledContent("Improve With", value: AIModels.title(model: claude.model))
+                NavigationLink { AIModelScreen(claude: claude, questions: false, provider: provider) } label: {
+                    LabeledContent("Improve With", value: ownModelTitle ?? AIModels.title(model: claude.model))
                 }.accessibilityIdentifier("ai.improveWith")
                 AIEffortPicker("Improve Effort", selection: $claude.summaryEffort, model: claude.model)
             } header: { Text("Recaps").textCase(nil) } footer: {
                 Text("The wand rewrites a recap with Improve With and keeps the first version.")
             }
                 .disabled(provider.manualOnDeviceOnly)
+            Section {
+                NavigationLink {
+                    OwnModelSetupScreen(provider: provider, selection: ownModel)
+                } label: {
+                    if let ownModelTitle {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Label("Your Own Model", systemImage: "server.rack")
+                            Text(ownModelTitle).font(.subheadline).foregroundStyle(.secondary).privacySensitive()
+                        }
+                        .accessibilityElement(children: .combine)
+                    } else {
+                        Label("Add Your Own Model", systemImage: "server.rack")
+                    }
+                }
+                .accessibilityIdentifier("ai.ownModel")
+            }
             AIAccountsSection(claude: claude, openAI: openAI, google: google, onDeviceOnly: provider.onDeviceOnly)
             Section {
                 NavigationLink { ImproveView(model: spending) } label: {
@@ -60,7 +78,7 @@ struct AISettingsScreen: View {
             // The single-row pages share one section, each with its current value and no footer.
             // Each other AI step has its own model, one row in.
             Section {
-                NavigationLink { AIOtherUsesScreen(claude: claude) } label: { Text("Other Uses") }
+                NavigationLink { AIOtherUsesScreen(claude: claude, provider: provider) } label: { Text("Other Uses") }
                     .accessibilityIdentifier("ai.otherUses")
                     .disabled(provider.manualOnDeviceOnly)
                 NavigationLink { DictationSettingsScreen() } label: {
@@ -74,8 +92,16 @@ struct AISettingsScreen: View {
         .listStyle(.insetGrouped)
         .navigationTitle("AI")
         .onAppear { claude.refresh(); openAI.refresh(); google.refresh(); spending.refresh()
-            dictationService = DictationChoice(defaults: provider.defaults).service.title }
+            dictationService = DictationChoice(defaults: provider.defaults).service.title
+            refreshOwnModel()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: OwnModelSelection.changed)) { _ in refreshOwnModel() }
+        .onChange(of: provider.onDeviceOnly) { refreshOwnModel() }
         .onReceive(NotificationCenter.default.publisher(for: .claudeProviderNotice)) { _ in claude.refresh(); openAI.refresh(); google.refresh() }
+    }
+    private func refreshOwnModel() {
+        guard !provider.onDeviceOnly, ownModel.id != nil else { ownModelTitle = nil; return }
+        ownModelTitle = (try? ownModel.profile())?.model.id ?? "Your Own Model"
     }
 }
 
@@ -281,6 +307,9 @@ struct AIModelScreen: View {
     let questions: Bool
     /// AI › First Recap: the cloud model chooser leaves out On This iPhone.
     var firstRecap = false
+    var provider: ProviderSettings?
+    @State private var ownModelActive = false
+    @State private var ownModelTitle: String?
     var body: some View {
         // GEM2: every vendor's models, questions included.
         AIModelList(claude: claude, vendors: AIModels.vendors, selected: isSelected,
@@ -288,17 +317,36 @@ struct AIModelScreen: View {
                     footer: (claude.estimates.isEmpty ? "Costs appear after your first recaps." : "Costs are from your own recent recaps.")
                         + " Each company’s models use its own accounts."
                         + (firstRecap ? " Other AI steps have their own models in Other Uses." : "")) {
+            if let provider {
+                Section {
+                    NavigationLink {
+                        OwnModelSetupScreen(provider: provider, selection: OwnModelSelection(defaults: claude.defaults))
+                    } label: {
+                        Label(ownModelTitle ?? "Your Own Model", systemImage: "server.rack")
+                            .privacySensitive(ownModelTitle != nil)
+                    }
+                } footer: {
+                    Text("Apple’s model stays on this iPhone and is still available through On-Device Only.")
+                }
+            }
             if questions {
                 Section {
-                    AIModelChoiceRow(title: "Same as Recaps", detail: AIModels.title(model: claude.defaultAskModel),
-                                     selected: claude.askModelChoice == nil) { claude.askModelChoice = nil }
+                    AIModelChoiceRow(title: "Same as Recaps", detail: ownModelTitle ?? AIModels.title(model: claude.defaultAskModel),
+                                     selected: ownModelActive || claude.askModelChoice == nil) { claude.askModelChoice = nil }
                 }
             }
         }
         .navigationTitle(firstRecap ? "First Recap" : questions ? "Model" : "Improve With").navigationBarTitleDisplayMode(.inline)
-        .onAppear { claude.refresh() }
+        .onAppear { claude.refresh(); refreshOwnModel() }
+        .onReceive(NotificationCenter.default.publisher(for: OwnModelSelection.changed)) { _ in refreshOwnModel() }
+    }
+    private func refreshOwnModel() {
+        let choice = OwnModelSelection(defaults: claude.defaults)
+        ownModelActive = provider?.onDeviceOnly == false && choice.id != nil
+        ownModelTitle = ownModelActive ? (try? choice.profile())?.model.id : nil
     }
     private func isSelected(_ id: String) -> Bool {
+        guard !ownModelActive else { return false }
         if firstRecap { return claude.firstRecapModel == id }
         return questions ? claude.askModelChoice == id : claude.model == id
     }
@@ -312,11 +360,13 @@ struct AIModelScreen: View {
 /// AI › Other Uses: one row into the model list for every AI step that is not a recap, including Questions.
 struct AIOtherUsesScreen: View {
     @ObservedObject var claude: ClaudeSettings
+    var provider: ProviderSettings?
+    @State private var ownModelTitle: String?
     var body: some View {
         List { RecapRows {
             Section {
-                NavigationLink { AIModelScreen(claude: claude, questions: true) } label: {
-                    LabeledContent("Model", value: claude.askModelChoice.map(AIModels.title(model:)) ?? "Same as Recaps")
+                NavigationLink { AIModelScreen(claude: claude, questions: true, provider: provider) } label: {
+                    LabeledContent("Model", value: ownModelTitle ?? claude.askModelChoice.map(AIModels.title(model:)) ?? "Same as Recaps")
                 }
                 AIEffortPicker(selection: $claude.askEffort, model: claude.askModel)
             } header: { Text("Questions").textCase(nil) } footer: { Text("Higher effort thinks longer and costs more.") }
@@ -330,7 +380,13 @@ struct AIOtherUsesScreen: View {
         } }.recapGroupedList()
         .listStyle(.insetGrouped)
         .navigationTitle("Other Uses").navigationBarTitleDisplayMode(.inline)
-        .onAppear { claude.refresh() }
+        .onAppear { claude.refresh(); refreshOwnModel() }
+        .onReceive(NotificationCenter.default.publisher(for: OwnModelSelection.changed)) { _ in refreshOwnModel() }
+    }
+    private func refreshOwnModel() {
+        guard provider?.onDeviceOnly == false else { ownModelTitle = nil; return }
+        let choice = OwnModelSelection(defaults: claude.defaults)
+        ownModelTitle = choice.id == nil ? nil : (try? choice.profile())?.model.id ?? "Your Own Model"
     }
 }
 
