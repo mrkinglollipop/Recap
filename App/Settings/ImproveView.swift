@@ -116,8 +116,13 @@ struct ImproveConfirmSheet: View {
                         LabeledContent("Cost", value: plan.settings.provider == ProcessingProvider.ownModel.rawValue ? "No paid key" :
                                        plan.estimateMicroUSD.map { "about \(SpendOverview.dollars($0))" } ?? "Not known")
                         if !plan.needsExtraConfirmation {
-                            if plan.route == "batch" && model.context.batchUsable { LabeledContent("Ready In", value: "About a Day") }
-                            else { LabeledContent { Text("Right away") } label: { SpendRowTitle(title: "Starts", subtitle: model.routeReason) } }
+                            if plan.settings.provider == ProcessingProvider.ownModel.rawValue {
+                                LabeledContent("Starts", value: "When your computer answers")
+                            } else if plan.route == "batch" && model.context.batchUsable {
+                                LabeledContent("Ready In", value: "About a Day")
+                            } else {
+                                LabeledContent { Text("Right away") } label: { SpendRowTitle(title: "Starts", subtitle: model.routeReason) }
+                            }
                         }
                     }
                     if plan.needsExtraConfirmation { Label("You’re over your \(SpendUI.limit(model.threshold.microUSD)) limit.", systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }
