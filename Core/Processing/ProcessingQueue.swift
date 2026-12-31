@@ -615,6 +615,7 @@ final class ProcessingQueue {
                                arguments: ["hosted.id." + hosted, job.generation])
                 try db.execute(sql: "INSERT INTO setting(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                                arguments: ["hosted.current." + job.generation, hosted])
+                try db.execute(sql: "DELETE FROM setting WHERE key=?", arguments: ["hosted.wait." + job.generation])
                 for part in parts { try Self.markStaging(db, attempt: part.attemptID) }
                 result = (job, parts)
                 return .commit
@@ -1006,9 +1007,10 @@ final class ProcessingQueue {
                 let open = try Int64.fetchAll(db, sql: "SELECT id FROM job_attempt WHERE job_id=? AND ended_at IS NULL", arguments: [job.id])
                 try db.execute(sql: "UPDATE job_attempt SET ended_at=?, outcome='error', cost_source='unknown' WHERE job_id=? AND ended_at IS NULL", arguments: [stamp, job.id])
                 for attempt in open { try Self.clearStaging(db, attempt: attempt) }
-                try db.execute(sql: "UPDATE job SET state='failed', error=?, response_body=NULL, updated_at=? WHERE id=? AND state IN ('sending','queued','received','held','failed')",
+                try db.execute(sql: "UPDATE job SET state='failed', error=?, response_body=NULL, request_body=NULL, source_map=NULL, output_cap=NULL, updated_at=? WHERE id=? AND state IN ('sending','queued','received','held','failed')",
                                arguments: [reason, stamp, job.id])
             }
+            try db.execute(sql: "DELETE FROM setting WHERE key=?", arguments: ["hosted.wait." + generation])
         }
     }
 
@@ -1027,6 +1029,72 @@ final class ProcessingQueue {
         try store.database.queue.write { db in
             try db.execute(sql: "UPDATE job SET next_attempt_at=MAX(next_attempt_at,?), updated_at=? WHERE generation=? AND state='queued' AND desired=1",
                            arguments: [until, stamp, generation])
+            try db.execute(sql: "INSERT INTO setting(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                           arguments: ["hosted.wait." + generation, String(until)])
+        }
+    }
+
+    /// Leaving, deletion or On-Device Only clears hosted delay markers so queued work can run again.
+    func clearHostedWaits() throws {
+        let stamp = now()
+        try store.database.queue.write { db in
+            let keys = try String.fetchAll(db, sql: "SELECT key FROM setting WHERE key LIKE 'hosted.wait.%'")
+            for key in keys {
+                let generation = String(key.dropFirst("hosted.wait.".count))
+                try db.execute(sql: "UPDATE job SET next_attempt_at=MIN(next_attempt_at,?), updated_at=? WHERE generation=? AND state='queued' AND desired=1",
+                               arguments: [stamp, stamp, generation])
+            }
+            try db.execute(sql: "DELETE FROM setting WHERE key LIKE 'hosted.wait.%'")
+        }
+    }
+
+    /// A stored job closed after expiry, privacy or changed input: retire outdated rows or requeue
+    /// still-needed rows for a fresh hosted attempt, never leaving them in sending.
+    func settleClosedHosted(generation: String) throws {
+        let stamp = now()
+        try store.database.queue.write { db in
+            let jobs = try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? AND part<=parts ORDER BY part", arguments: [generation]).map(Job.init)
+            guard let first = jobs.first, !jobs.allSatisfy({ $0.state == "done" }) else {
+                try db.execute(sql: "DELETE FROM setting WHERE key=?", arguments: ["hosted.wait." + generation])
+                return
+            }
+            var obsolete = !first.desired || jobs.contains(where: { $0.state == "failed" || $0.state == "superseded" })
+            if !obsolete { obsolete = try isKeptPrivate(db, first) }
+            if !obsolete {
+                for job in jobs {
+                    if try isObsolete(db, job) { obsolete = true; break }
+                }
+            }
+            if obsolete {
+                try retire(db, generation: generation, at: stamp)
+                for job in jobs where job.state == "sending" {
+                    try closeOpenHostedAttempts(db, jobID: job.id, at: stamp)
+                    try db.execute(sql: "DELETE FROM job_input WHERE job_id=?", arguments: [job.id])
+                    try db.execute(sql: """
+                        UPDATE job SET state='superseded', desired=0, request_body=NULL, source_map=NULL,
+                          response_body=NULL, output_cap=NULL, inputs_unknown=0, updated_at=?
+                        WHERE id=? AND state='sending'
+                        """, arguments: [stamp, job.id])
+                }
+            } else {
+                for job in jobs where job.state != "done" && job.state != "superseded" {
+                    try closeOpenHostedAttempts(db, jobID: job.id, at: stamp)
+                    try db.execute(sql: """
+                        UPDATE job SET state='queued', error=NULL, request_body=NULL, source_map=NULL,
+                          response_body=NULL, output_cap=NULL, next_attempt_at=?, updated_at=?
+                        WHERE id=? AND state!='done' AND state!='superseded'
+                        """, arguments: [stamp, stamp, job.id])
+                }
+            }
+            try db.execute(sql: "DELETE FROM setting WHERE key=?", arguments: ["hosted.wait." + generation])
+        }
+    }
+
+    private func closeOpenHostedAttempts(_ db: Database, jobID: Int64, at stamp: Int64) throws {
+        let open = try Int64.fetchAll(db, sql: "SELECT id FROM job_attempt WHERE job_id=? AND ended_at IS NULL", arguments: [jobID])
+        for attempt in open {
+            try close(db, attempt, outcome: nil, fallback: "error", at: stamp)
+            try Self.clearStaging(db, attempt: attempt)
         }
     }
 
@@ -1043,10 +1111,10 @@ final class ProcessingQueue {
                     try Self.closedUnsent(db, attempt)
                 }
                 try unsentPurchase(db, job: job)
-                try db.execute(sql: "UPDATE job SET state='queued', error=NULL, next_attempt_at=?, updated_at=? WHERE id=? AND state='sending'",
+                try db.execute(sql: "UPDATE job SET state='queued', error=NULL, request_body=NULL, source_map=NULL, output_cap=NULL, next_attempt_at=?, updated_at=? WHERE id=? AND state='sending'",
                                arguments: [stamp, stamp, job.id])
             }
-            try db.execute(sql: "DELETE FROM setting WHERE key IN (?,?)", arguments: ["hosted.current." + generation, "hosted.id." + hosted])
+            try db.execute(sql: "DELETE FROM setting WHERE key IN (?,?,?)", arguments: ["hosted.current." + generation, "hosted.id." + hosted, "hosted.wait." + generation])
         }
     }
 

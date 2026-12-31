@@ -4,7 +4,7 @@ import Foundation
 /// applies validated results with a durable job-ID marker in its own transaction.
 actor HostedJobCollector {
     enum Need { case needed, obsolete, alreadyApplied }
-    enum Progress: Equatable { case pending, replacement(UUID), closed, notFound, failed(String?) }
+    enum Progress: Equatable { case pending, replacement(UUID), closed, notFound, failed(String?), refused(status: Int, code: String?) }
     private let store: HostedJobStore
     private let remote: any HostedJobRemote
     private var advancing: Set<UUID> = []
@@ -26,7 +26,9 @@ actor HostedJobCollector {
             guard try await need(job) == .needed else { return try await close(job) }
             guard allowSubmit else { return .notFound }
             switch try await store.beginSubmission(id, scope: scope, now: now) {
-            case .started(let marked): receipt = try await remote.submit(marked)
+            case .started(let marked):
+                do { receipt = try await remote.submit(marked) }
+                catch HostedJobClient.Failure.refused(let status, let code) { return .refused(status: status, code: code) }
             case .backoff: return .pending
             case .exhausted:
                 try await store.close(id, scope: scope)
@@ -39,7 +41,9 @@ actor HostedJobCollector {
                 guard try await need(job) == .needed else { return try await close(job) }
                 guard allowSubmit else { return .notFound }
                 switch try await store.beginSubmission(id, scope: scope, now: now, after: .unknownHostedJob) {
-                case .started(let marked): receipt = try await remote.submit(marked)
+                case .started(let marked):
+                    do { receipt = try await remote.submit(marked) }
+                    catch HostedJobClient.Failure.refused(let status, let code) { return .refused(status: status, code: code) }
                 case .backoff: return .pending
                 case .exhausted:
                     try await store.close(id, scope: scope)

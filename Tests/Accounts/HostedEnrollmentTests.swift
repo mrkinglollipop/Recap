@@ -78,6 +78,38 @@ import XCTest
         XCTAssertFalse(refreshed.active, "Signing in does not rejoin after leaving.")
     }
 
+    func testOrdinarySignInAndSignOutStayOnTheOrdinaryServerWhileJoinUsesTheHostedOrigin() async throws {
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
+        let hosted = FakeAccountTransport()
+        let f = try Fixture(hosted: hosted)
+        await f.model.signIn(anchor: UIWindow())
+        XCTAssertEqual(f.remote.bodies.count, 1)
+        XCTAssertEqual(hosted.bodies.count, 0)
+        await f.model.signOut()
+        XCTAssertEqual(f.remote.ended, ["fixture-session"])
+        XCTAssertTrue(hosted.ended.isEmpty)
+        _ = try await f.model.joinHosted(code: "Fixture-Code", anchor: UIWindow(), configuration: configuration)
+        XCTAssertEqual(hosted.bodies.count, 1)
+        XCTAssertEqual(hosted.bodies.last?.inviteCode, "Fixture-Code")
+        XCTAssertEqual(f.remote.bodies.count, 1, "Joining hosted must not use the ordinary account transport.")
+    }
+
+    func testJoiningLiftsAutomaticOnDeviceOnlyButKeepsAManualChoice() async throws {
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
+        for (stored, manual) in [(NSNumber(value: 2), false), (NSNumber(value: true), true)] {
+            let f = try Fixture()
+            let settings = try AccountSettings(database: f.db)
+            XCTAssertTrue(settings.set(stored, forKey: ServerProcessingMode.onDeviceOnlyKey))
+            let provider = ProviderSettings(defaults: settings, keys: KeyStore(secItems: f.items))
+            XCTAssertTrue(provider.onDeviceOnly)
+            XCTAssertEqual(provider.automaticOnDeviceOnly, !manual)
+            f.model.hostedSetupSaved = { ProviderSettings.cloudSetupSaved(settings) }
+            _ = try await f.model.joinHosted(code: "Fixture-Code", anchor: UIWindow(), configuration: configuration)
+            XCTAssertEqual(provider.onDeviceOnly, manual)
+            XCTAssertEqual(HostedInvitationView.successDetail(onDeviceOnly: provider.onDeviceOnly).contains("On-Device Only is on"), manual)
+        }
+    }
+
     func testInviteWireIsOnlyAddedWhenPresentAndInvitationErrorsAreDistinct() async throws {
         let http = FakeAccountHTTP()
         http.responses = [(200, #"{"token":"fixture","accountId":"fixture","created":true}"#),
@@ -105,13 +137,17 @@ import XCTest
         let db: RecapDatabase
         let items = FakeArchiveSecItems()
         let remote = FakeAccountTransport()
+        let hosted: FakeAccountTransport
         let apple = FakeAccountApple()
         let model: AccountCoordinator
-        init() throws {
+        init(hosted: FakeAccountTransport? = nil) throws {
             db = try RecapDatabase(path: ":memory:")
             let defaults = UserDefaults(suiteName: "hosted-" + UUID().uuidString)!
+            let hostedRemote = hosted ?? remote
+            self.hosted = hostedRemote
             model = AccountCoordinator(database: db, sessions: AccountSessionStore(items: items), profileKeys: KeychainStore(secItems: items),
-                                       transport: remote, apple: apple, defaults: defaults, hostedMembership: HostedCloudMembershipStore(items: items))
+                                       transport: remote, apple: apple, defaults: defaults, hostedMembership: HostedCloudMembershipStore(items: items),
+                                       hostedTransport: { _ in hostedRemote })
         }
     }
 }
