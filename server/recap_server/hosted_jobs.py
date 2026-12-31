@@ -305,9 +305,7 @@ def _claim(conn, ctx, upstream):
     _sweep(conn, now)
     if upstream is None or not ctx.config.hosted_enabled:
         return None
-    spent, held = conn.execute('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total WHERE one=1').fetchone()
-    # Equality is safe: every admitted part already has a hold. A lowered ceiling pauses dispatch too.
-    if spent + held > ctx.config.hosted_budget_microusd:
+    if hosted_meter.spending_paused(conn, ctx.config, dispatch=True):
         return None
     rows = conn.execute(
         'SELECT j.account_id,j.id,j.scope_id,p.part,s.ceiling_microusd,j.kind FROM hosted_job j '

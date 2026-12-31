@@ -449,7 +449,7 @@ def requeue(conn, account_id, job_id, now_ms):
 
 # -- What the phone reads (2.5). -----------------------------------------------------------------------------------
 
-def events(conn, account_id, after, limit, *, fallback_account=None):
+def events(conn, account_id, after, limit):
     """`(jobs, cursor, more)`: the account's jobs that changed after `after`, one entry per job at its last change in
     this page, with its current state. `cursor` is the last `seq` read."""
     rows = conn.execute('SELECT seq, job_id FROM processing_job_event WHERE account_id = ? AND seq > ? '
@@ -462,8 +462,6 @@ def events(conn, account_id, after, limit, *, fallback_account=None):
     jobs = []
     for job_id, seq in sorted(last_seq.items(), key=lambda item: item[1]):
         job = get(conn, account_id, job_id)
-        if job is None and fallback_account is not None:
-            job = get(conn, fallback_account, job_id)
         if job is not None:
             jobs.append({**view(job), 'seq': seq})
     return jobs, (rows[-1][0] if rows else after), more

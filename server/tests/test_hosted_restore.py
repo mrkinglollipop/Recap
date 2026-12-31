@@ -216,6 +216,7 @@ c=sqlite3.connect(sys.argv[1])
 c.execute('PRAGMA journal_mode=WAL')
 c.execute('PRAGMA wal_autocheckpoint=0')
 c.execute('INSERT INTO account(id,created_at) VALUES (?,1)',(sys.argv[2],))
+c.execute('UPDATE hosted_spend_total SET spent_microusd=975 WHERE one=1')
 c.commit()
 os._exit(0)"""
     subprocess.run([sys.executable, '-c', script, str(live), marker], check=True)
@@ -228,6 +229,7 @@ os._exit(0)"""
     with sqlite3.connect(previous) as old:
         assert old.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
         assert old.execute('SELECT count(*) FROM account WHERE id=?', (marker,)).fetchone() == (1,)
+    assert h.rows('SELECT spent_microusd FROM hosted_spend_total') == [(975,)]
 
 
 def test_restore_refuses_a_busy_checkpoint_and_leaves_the_live_database_intact(
@@ -306,3 +308,107 @@ def test_restore_rolls_back_a_sidecar_move_failure(hosted_harness, monkeypatch):
     assert shm.read_bytes() == b'leftover shm bytes'
     assert not list(h.data_dir.glob(live.name + '.before-*'))
     assert not list(h.data_dir.glob('.restore-*'))
+
+
+@pytest.mark.parametrize('live_spent,expected_spent', [(600, 830), (900, 930)])
+def test_restore_preserves_spending_and_uncertain_sends_but_not_unsent_holds(
+        hosted_harness, live_spent, expected_spent):
+    from recap_server import hosted_meter, hosted_provider
+
+    h = hosted_harness
+    person = h.account()
+    with db.transaction(h.config.database_path) as conn:
+        hosted_invites.enroll(conn, person.account_id, now_ms=h.clock.now_ms())
+        conn.execute('UPDATE hosted_spend_total SET spent_microusd=800 WHERE one=1')
+    backup = _backup(h.config.database_path)
+    body = json.dumps({'kind': 'recap', 'requests': [
+        {'messages': [{'role': 'user', 'content': 'synthetic text'}]}]}).encode()
+    with h.client() as client:
+        for kind in ('recap', 'summary'):
+            request = json.dumps({**json.loads(body), 'kind': kind}).encode()
+            assert client.put(f'/v1/hosted/jobs/{_job_id()}', headers=person.headers, content=request).status_code == 202
+    ctx = h.app.state.context
+    with db.transaction(h.config.database_path) as conn:
+        # This part may have sent. The other queued job still has its request and never left.
+        dispatch = hosted_jobs._claim(conn, ctx, hosted_provider.configured(h.config))
+        conn.execute('UPDATE hosted_spend_total SET spent_microusd=? WHERE one=1', (live_spent,))
+        # Normalize its unsettled hold to 30 without changing the queued job's larger reservation.
+        ceiling = conn.execute('SELECT ceiling FROM hosted_job_charge WHERE id=?', (dispatch.send_id,)).fetchone()[0]
+        conn.execute('UPDATE hosted_spend_reservation SET ceiling_microusd=30 WHERE operation_id=?', (dispatch.job,))
+        conn.execute('UPDATE hosted_spend_total SET reserved_microusd=reserved_microusd-?+30 WHERE one=1', (ceiling,))
+        assert hosted_meter._spend(conn)[1] > 30
+
+    hosted_restore.restore_backup(h.config, backup)
+    assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(expected_spent, 0)]
+
+
+def test_staged_restore_uses_live_spending(hosted_harness, tmp_path):
+    h = hosted_harness
+    h.account()
+    with db.transaction(h.config.database_path) as conn:
+        conn.execute('UPDATE hosted_spend_total SET spent_microusd=80 WHERE one=1')
+    staged = tmp_path / 'staged'
+    staged.mkdir()
+    _backup(h.config.database_path).rename(staged / h.config.database_path.name)
+    with db.transaction(h.config.database_path) as conn:
+        # Anonymous holds left by an erased account may still be billed.
+        conn.execute('UPDATE hosted_spend_total SET spent_microusd=150,reserved_microusd=20 WHERE one=1')
+
+    hosted_restore.discard_staged(staged, live_database=h.config.database_path)
+    with sqlite3.connect(staged / h.config.database_path.name) as conn:
+        assert conn.execute('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total').fetchone() == (170, 0)
+
+
+def test_restore_with_unreadable_live_ledger_requires_explicit_spending_confirmation(
+        hosted_harness, monkeypatch):
+    h = hosted_harness
+    person = h.account()
+    live = h.config.database_path
+    with db.transaction(live) as conn:
+        conn.execute('UPDATE hosted_spend_total SET spent_microusd=50 WHERE one=1')
+    backup = _backup(live)
+    live.write_bytes(b'not a sqlite database')
+    hosted_restore.restore_backup(h.config, backup)
+    # A second restore with an older, healthy snapshot must not silently clear the pause.
+    hosted_restore.restore_backup(h.config, backup)
+    with db.transaction(live) as conn:
+        hosted_invites.enroll(conn, person.account_id, now_ms=h.clock.now_ms())
+    job = _job_id()
+    body = json.dumps({'kind': 'recap', 'requests': [
+        {'messages': [{'role': 'user', 'content': 'synthetic text'}]}]}).encode()
+    with h.client() as client:
+        assert client.get('/v1/me', headers=person.headers).status_code == 200
+        usage = client.get('/v1/hosted/usage', headers=person.headers)
+        assert usage.json()['stop_reason'] == 'spending-paused'
+        refused = client.put(f'/v1/hosted/jobs/{job}', headers=person.headers, content=body)
+        assert (refused.status_code, refused.json()) == (503, {'error': 'spending-paused'})
+
+    monkeypatch.setenv('RECAP_DATA_DIR', str(h.data_dir))
+    with pytest.raises(SystemExit):
+        main(['hosted-spending-confirm', '49'])
+    main(['hosted-spending-confirm', '100'])
+    with h.client() as client:
+        usage = client.get('/v1/hosted/usage', headers=person.headers)
+        assert usage.json()['stop_reason'] is None
+        assert client.put(f'/v1/hosted/jobs/{job}', headers=person.headers, content=body).status_code == 202
+    assert h.rows('SELECT spent_microusd FROM hosted_spend_total') == [(100,)]
+
+
+def test_pre_hosted_backup_can_restore_current_spending(hosted_harness, tmp_path):
+    from recap_server import migrate
+
+    h = hosted_harness
+    h.account()
+    # Build the old snapshot with the actual migrations, not a hand-written schema.
+    old_migrations = tmp_path / 'old-migrations'
+    old_migrations.mkdir()
+    for path in migrate.migration_files()[:53]:
+        (old_migrations / path.name).symlink_to(path)
+    backup = tmp_path / 'old.sqlite'
+    migrate.migrate(backup, directory=old_migrations, clock=h.clock)
+    with db.transaction(h.config.database_path) as conn:
+        conn.execute('UPDATE hosted_spend_total SET spent_microusd=501 WHERE one=1')
+
+    hosted_restore.restore_backup(h.config, backup)
+    assert h.rows('SELECT spent_microusd,reserved_microusd,restore_confirmation_required '
+                  'FROM hosted_spend_total') == [(501, 0, 0)]

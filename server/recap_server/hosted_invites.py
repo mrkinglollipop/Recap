@@ -40,10 +40,7 @@ def enrolled_at(conn, account_id):
 
 
 def owner_for_storage(conn, account_id):
-    """The enrolled account id for a sign-in account or its hosted processing scope, or None."""
-    row = conn.execute('SELECT account_id FROM hosted_enrollment WHERE account_id=?', (account_id,)).fetchone()
-    if row is not None:
-        return row[0]
+    """The owning sign-in account for an isolated hosted storage scope, never for ordinary storage."""
     row = conn.execute('SELECT account_id FROM hosted_enrollment WHERE storage_account_id=?', (account_id,)).fetchone()
     return None if row is None else row[0]
 

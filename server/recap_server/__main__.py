@@ -28,6 +28,8 @@ def main(argv=None):
     revoke = commands.add_parser('hosted-invite-revoke', help='revoke an unused hosted invitation')
     revoke.add_argument('id', help='operator invitation ID, not the code')
     commands.add_parser('hosted-usage-report', help='show hosted account counts and costs, without content')
+    confirm = commands.add_parser('hosted-spending-confirm', help='confirm cumulative hosted spending after an uncertain restore')
+    confirm.add_argument('microusd', type=int, help='total spent or possibly spent, in whole microusd')
     commands.add_parser('export-deletions', help='export records for the separate deletion backup')
     reconcile = commands.add_parser('reconcile-deletions', help='replay separately backed-up deletion records while stopped')
     reconcile.add_argument('records', help='JSON file exported with export-deletions')
@@ -63,6 +65,18 @@ def main(argv=None):
             if not revoked:
                 sys.exit('No unused, unexpired invitation with that ID.')
             print('Invitation revoked.')
+        return
+
+    if args.command == 'hosted-spending-confirm':
+        from . import db, hosted_meter
+        if not config.database_path.is_file():
+            sys.exit('No database. Run `recap-server migrate` first.')
+        try:
+            with db.transaction(config.database_path) as conn:
+                hosted_meter.confirm_restored_spending(conn, args.microusd)
+        except ValueError as error:
+            sys.exit(str(error))
+        print('Restored hosted spending confirmed; the configured budget still applies.')
         return
 
     if args.command == 'hosted-usage-report':
