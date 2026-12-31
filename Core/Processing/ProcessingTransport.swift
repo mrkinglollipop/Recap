@@ -42,10 +42,11 @@ enum ProcessingWire {
         case .google: return GeminiAPI.endpoint
         case .xai: return URL(string: "https://api.x.ai/v1/responses")!
         case .openrouter: return URL(string: "https://openrouter.ai/api/v1/chat/completions")!
+        case .ownModel: return URL(string: "about:blank")! // This route has no cloud endpoint.
         }
     }
     static func request(provider: ProcessingProvider, key: String) throws -> URLRequest {
-        guard let normalized = try? ProviderKeyValidation.normalized(key), normalized == key else { throw ProviderError.authentication }
+        guard provider != .ownModel, let normalized = try? ProviderKeyValidation.normalized(key), normalized == key else { throw ProviderError.authentication }
         var request = URLRequest(url: endpoint(provider), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 900)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -163,6 +164,9 @@ actor ProcessingTransport {
     private let batch: BatchWorker?
     private let serverRecaps: ServerFirstRecapRuntime?
     private let hostedRecaps: HostedRecapRuntime?
+    private let ownModel: OwnModelSelection
+    private let ownModelClient: OwnModelClient
+    private var ownModelCalls: [Int64: Task<Void, Error>] = [:]
 
     init(queue: ProcessingQueue, http: ProcessingHTTP, keys: ProviderKeyStoring, pauses: ProcessingPausing,
          isOnDeviceOnly: @escaping @Sendable () -> Bool, maxLive: Int = 4,
@@ -171,7 +175,8 @@ actor ProcessingTransport {
          sleep: @escaping @Sendable (UInt64) async -> Void = { try? await Task.sleep(nanoseconds: $0) },
          defaults: AccountSettings = .standard, isActive: (@Sendable () async -> Bool)? = nil,
          serverRecaps: ServerFirstRecapRuntime? = nil, sendWindow: (@Sendable () async -> TimeInterval)? = nil,
-         hostedRecaps: HostedRecapRuntime? = nil) {
+         hostedRecaps: HostedRecapRuntime? = nil, ownModel: OwnModelSelection? = nil,
+         ownModelClient: OwnModelClient = OwnModelClient()) {
         self.isActive = isActive
         self.sendWindow = sendWindow
         self.defaults = defaults
@@ -186,6 +191,8 @@ actor ProcessingTransport {
         self.pushes = ProcessingWork(admission: admission)
         self.serverRecaps = serverRecaps
         self.hostedRecaps = hostedRecaps
+        self.ownModel = ownModel ?? OwnModelSelection(defaults: defaults)
+        self.ownModelClient = ownModelClient
     }
 
     func setHook(_ hook: @escaping (ProcessingStep) throws -> Void) {
@@ -227,6 +234,7 @@ actor ProcessingTransport {
         let pass = activePass
         pass?.cancel()
         for task in inFlight.values { task.cancel() }
+        for task in ownModelCalls.values { task.cancel() }
         for task in probing.values { task.cancel() }
         let pending = await pushes.close()
         await batch?.beginAccountDeletion()
@@ -350,6 +358,7 @@ actor ProcessingTransport {
         guard running else { return }
         stopRequested = true
         for task in inFlight.values { task.cancel() }
+        for task in ownModelCalls.values { task.cancel() }
         for task in probing.values { task.cancel() }
     }
 
@@ -383,8 +392,9 @@ actor ProcessingTransport {
     func onDeviceOnlyChanged() async {
         guard !deleted else { return }
         if isOnDeviceOnly() {
-            let hadLiveCalls = preparedLiveSends > 0
+            let hadLiveCalls = preparedLiveSends > 0 || !ownModelCalls.isEmpty
             for task in inFlight.values { task.cancel() }
+            for task in ownModelCalls.values { task.cancel() }
             for task in probing.values { task.cancel() }
             await batch?.cancelInFlight()
             await batch?.serverCreateWake()
@@ -410,7 +420,7 @@ actor ProcessingTransport {
     private func cancelMarked() {
         guard !deleted, !inFlight.isEmpty,
               let marked = try? queue.store.database.queue.read({ try Int64.fetchAll($0, sql: "SELECT id FROM job WHERE purge_files=1") }) else { return }
-        for id in marked { inFlight[id]?.cancel() }
+        for id in marked { inFlight[id]?.cancel(); ownModelCalls[id]?.cancel() }
     }
 
     /// P7: the network path became satisfied. The redo sweep (only with the switch off and
@@ -438,11 +448,18 @@ actor ProcessingTransport {
 
     private func pick(excluding sends: [Int64: Int]) async throws -> [ProcessingQueue.Job] {
         var batchRoute = 0
+        var pickedOwnModel = false
         var picked: [ProcessingQueue.Job] = []
         // Every provider, not only those with a due job: Improve-only and batch-only work must not stay paused.
         for provider in ProcessingProvider.allCases { liftMissingKeyPause(provider) }
         for job in try queue.due(includeBatch: hostedRecaps != nil) where inFlight[job.id] == nil && (sends[job.id] ?? 0) < 3 {
             guard picked.count + inFlight.count < maxLive, let provider = ProcessingProvider(rawValue: job.provider) else { continue }
+            if provider == .ownModel {
+                guard !pickedOwnModel, ownModelCalls.isEmpty else { continue }
+                pickedOwnModel = true
+                picked.append(job)
+                continue
+            }
             // Hosted eligibility comes before the personal batch/live split and before personal provider pauses.
             let hosted = if let hostedRecaps { await hostedRecaps.owns(job) } else { false }
             if !hosted, job.route == "batch", !queue.batchRouteLive(provider) { continue }
@@ -478,6 +495,10 @@ actor ProcessingTransport {
         // (the probe's included), with no suspension until the request exists. A switch turned
         // on between `pick` and here leaves the job untouched: no key read, no `URLRequest`.
         guard !deleted, !isOnDeviceOnly() else { return }
+        if job.provider == ProcessingProvider.ownModel.rawValue {
+            try await processOwnModel(job)
+            return
+        }
         if let hostedRecaps, await hostedRecaps.owns(job) {
             guard !stopping else { return }
             _ = await hostedRecaps.submit(job, settings: settings)
@@ -579,6 +600,78 @@ actor ProcessingTransport {
         let receipt = try queue.receive(prepared, outcome, pauses: pauses)
         try hook(.received(job.id))
         if !deleted, receipt == .probe, let probing = try queue.job(id: job.id) { try await probe(probing, provider: provider) }
+    }
+
+    private func processOwnModel(_ job: ProcessingQueue.Job) async throws {
+        // A phone-sized background wake isn't long enough for an on-demand local model.
+        // Do not even probe the address unless the app can finish or the user opens it.
+        if let isActive, !(await isActive()) { return }
+        guard !stopping, !isOnDeviceOnly(), ownModel.id.map(OwnModelSelection.modelID) == job.model else { return }
+        if try queue.isKeptPrivate(job) {
+            _ = try queue.prepare(jobID: job.id, gate: { true })
+            return
+        }
+        guard let profile = try? ownModel.profile(), OwnModelSelection.modelID(profile.id) == job.model else {
+            try queue.failUnconfiguredOwnModel(job)
+            return
+        }
+        let queue = self.queue, ownModel = self.ownModel, client = self.ownModelClient, isOnDeviceOnly = self.isOnDeviceOnly
+        let task = Task { [admission] in
+            guard !Task.isCancelled, !admission.isClosed, !isOnDeviceOnly(), ownModel.id == profile.id else { return }
+            let model: OwnModelDescription
+            do {
+                model = try await client.metadata(profile.model, endpoint: profile.endpoint, key: profile.key)
+            } catch OwnModelError.unreachable {
+                try queue.deferOwnModel(job)
+                return
+            } catch let error as OwnModelError {
+                switch error {
+                case .localNetworkDenied, .secureConnection, .publicHTTP:
+                    try queue.failUnconfiguredOwnModel(job, code: OwnModelRecapRetry.connection)
+                default: try queue.failUnconfiguredOwnModel(job)
+                }
+                return
+            }
+            guard !Task.isCancelled, !admission.isClosed, !isOnDeviceOnly(), ownModel.id == profile.id else { return }
+            guard let prepared = try queue.prepare(jobID: job.id, ownContext: model.context, gate: {
+                !isOnDeviceOnly() && !admission.isClosed && ownModel.id == profile.id
+            }) else { return }
+            guard !Task.isCancelled, !admission.isClosed, !isOnDeviceOnly(), ownModel.id == profile.id,
+                  try !queue.isKeptPrivate(job), try queue.calendarPermits(prepared.body),
+                  try queue.job(id: job.id)?.desired == true else {
+                _ = try queue.receiveOwnModel(prepared, .failure(.unreachable), cancelled: true)
+                return
+            }
+            let result: Result<Data, OwnModelError>
+            do {
+                let wire = try JSONDecoder().decode(OwnModelRecapWire.self, from: prepared.body)
+                let active = OwnModelProfile(id: profile.id, endpoint: profile.endpoint, model: model, key: profile.key)
+                result = .success(try await wire.result(prepared.kind, client: client, profile: active, cap: prepared.outputCap))
+            } catch let error as OwnModelError {
+                result = .failure(error)
+            } catch {
+                result = .failure(.invalidReply)
+            }
+            _ = try queue.receiveOwnModel(prepared, result, cancelled: Task.isCancelled || isOnDeviceOnly() || ownModel.id != profile.id)
+        }
+        ownModelCalls[job.id] = task
+        defer { ownModelCalls[job.id] = nil }
+        do {
+            try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+        } catch is CancellationError {
+            return
+        }
+    }
+
+    func ownModelSelectionChanged() async {
+        for task in ownModelCalls.values { task.cancel() }
+        if !isOnDeviceOnly() { try? await run() }
+    }
+
+    func ownModelForegrounded() async {
+        guard ownModel.id != nil, !isOnDeviceOnly(), !deleted else { return }
+        try? queue.wakeOwnModel()
+        try? await run()
     }
 
     /// After two routing-miss retries (R78): read the model's endpoint list, never resend. A

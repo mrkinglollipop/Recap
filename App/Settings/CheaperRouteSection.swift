@@ -34,7 +34,7 @@ import SwiftUI
         switch settings.provider {
         case .anthropic: return (try? settings.keys.containsClaude(account: ClaudeBatchAccounts.current(defaults: settings.defaults, keys: settings.keys))) == true
         case .xai: return settings.keySaved
-        case .openrouter, .openai, .google: return false
+        case .openrouter, .openai, .google, .ownModel: return false
         }
     }
 

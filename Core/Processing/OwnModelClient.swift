@@ -59,6 +59,8 @@ struct OwnModelClient: Sendable {
             return status == 200 ? try? decoder.decode(T.self, from: data) : nil
         } catch is CancellationError {
             throw CancellationError()
+        } catch let error as OwnModelError where [.unreachable, .localNetworkDenied, .secureConnection, .publicHTTP].contains(error) {
+            throw error
         } catch {
             return nil
         }
@@ -69,22 +71,35 @@ struct OwnModelClient: Sendable {
     /// The caller must still run Recap's usual schema and transcript validation before applying it.
     func recap(_ endpoint: OwnModelEndpoint, key: String?, model: String, context: Int?, system: String,
                input: String, schema: String, outputCap: Int) async throws -> Data {
-        let instructions = system + "\n\nReturn one JSON object only, with no commentary. Follow this JSON schema:\n" + schema
+        let instructions = Self.recapInstructions(system: system, schema: schema)
         let messages = [["role": "system", "content": instructions], ["role": "user", "content": input]]
         let cap = try Self.outputBudget(context: context, requested: outputCap,
-                                        inputBytes: instructions.utf8.count + input.utf8.count)
+                                        inputTokens: Self.tokenEstimate(instructions) + Self.tokenEstimate(input))
         let body: [String: Any] = ["model": model, "messages": messages, "max_tokens": cap, "stream": false]
         let reply = try await chat(endpoint, key: key, body: body)
+        if reply.finishReason == "length" { throw OwnModelError.outputLimit }
         guard reply.finishReason == "stop", let content = reply.message.content else { throw OwnModelError.invalidReply }
         return try Self.recapObject(content)
     }
 
-    // Estimate from UTF-8 bytes, not character counts: an emoji or a word with accents can cost
-    // more than one token. Leave separate space for the chat template and the model's reply.
-    static func outputBudget(context: Int?, requested: Int, inputBytes: Int) throws -> Int {
-        let window = validContext(context) ?? 4096
+    static func recapInstructions(system: String, schema: String) -> String {
+        system + "\n\nReturn one JSON object only, with no commentary. Follow this JSON schema:\n" + schema
+    }
+
+    static let defaultContext = 4096
+    static let framingReserve = 256
+
+    /// A conservative estimate, not a tokenizer. Treat every high byte as one token so that
+    /// languages without word spaces and emoji aren't budgeted like English prose.
+    static func tokenEstimate(_ text: String) -> Int {
+        let high = text.utf8.reduce(0) { $0 + ($1 >= 128 ? 1 : 0) }
+        return (text.utf8.count - high + 2) / 3 + high
+    }
+
+    static func outputBudget(context: Int?, requested: Int, inputTokens: Int) throws -> Int {
+        let window = validContext(context) ?? defaultContext
         let cap = min(requested, window / 3)
-        guard cap > 0, inputBytes <= window - cap - 256 else { throw OwnModelError.contextLimit }
+        guard cap > 0, inputTokens <= window - cap - framingReserve else { throw OwnModelError.contextLimit }
         return cap
     }
 

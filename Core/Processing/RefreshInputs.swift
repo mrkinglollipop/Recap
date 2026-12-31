@@ -11,6 +11,7 @@ enum RefreshInputs {
 
     /// All three adapters use user messages. Claude can encode content as text blocks.
     static func userInput(_ body: Data) -> String? {
+        if let own = try? JSONDecoder().decode(OwnModelRecapWire.self, from: body) { return own.input }
         guard let root = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
               let messages = (root["messages"] ?? root["input"]) as? [[String: Any]] else { return nil }
         let users = messages.filter { $0["role"] as? String == "user" }.compactMap { message -> String? in

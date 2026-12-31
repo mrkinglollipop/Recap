@@ -59,7 +59,7 @@ final class OwnModelClientTests: XCTestCase {
             XCTAssertEqual(messages.last?["content"], "Entire fixture conversation")
             return (200, Data(#"{"choices":[{"finish_reason":"length","message":{"content":"{\"name\":\"Fixture\"}"}}]}"#.utf8))
         }
-        await expect(.invalidReply) {
+        await expect(.outputLimit) {
             _ = try await client.recap(endpoint, key: nil, model: "model-a", context: nil, system: "Summarize",
                                        input: "Entire fixture conversation", schema: #"{"type":"object"}"#, outputCap: 512)
         }

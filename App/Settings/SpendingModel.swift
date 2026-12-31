@@ -153,6 +153,7 @@ import GRDB
         case .google: return month.googleMicroUSD
         case .xai: return month.xaiMicroUSD
         case .openrouter: return month.openRouterMicroUSD
+        case .ownModel: return 0
         }
     }
 }

@@ -54,6 +54,7 @@ struct RecapConversation: Identifiable, Equatable {
     /// so instead of "Writing recap…", and the wand on its page writes it again.
     var recapFailed = false
     var waitingOnRecapServer = false
+    var waitingOnOwnModel = false
     /// Set when nothing can write the first recap right now (`RecapWait`): shown instead of "Writing recap…", with no spinner.
     var recapWait: String? = nil
     /// VF1: the person glyph on the row while the phone works out who spoke; nil when done.
@@ -111,7 +112,7 @@ struct RecapConversation: Identifiable, Equatable {
         if bookmarked { parts.append(markedOnPendant ? "Marked on pendant" : "Bookmarked") }
         if importID != nil { parts.append(importLabel) }
         parts.append(isTranscribing ? "Transcribing" : noSpeech ? "No speech found" : hasFinalRecap ? preview : isOngoing ? ""
-                     : recapFailed ? Self.recapFailedNote : waitingOnRecapServer ? Self.waitingForServerNote : recapWait ?? "Writing recap")
+                     : recapFailed ? Self.recapFailedNote : waitingOnOwnModel ? Self.waitingForComputerNote : waitingOnRecapServer ? Self.waitingForServerNote : recapWait ?? "Writing recap")
         if let draftNote { parts.append(draftNote.replacingOccurrences(of: " · ", with: ", ").replacingOccurrences(of: "–", with: " to ")) }
         return parts.filter { !$0.isEmpty }.joined(separator: ", ")
     }
@@ -179,6 +180,7 @@ extension RecapConversation {
         guard !hasFinalRecap else { return title }
         return isOngoing ? "In progress" : "New conversation"
     }
+    static let waitingForComputerNote = "Waiting for your computer"
     static let writingRecapNote = "Writing recap…"
     static let waitingForServerNote = "Waiting for Recap server"
     /// A row's gist slot for a first recap that failed for good; the page says which model and why.
@@ -190,12 +192,13 @@ extension RecapConversation {
         if isUpdating { return Self.writingRecapNote }
         guard !hasFinalRecap, !isOngoing, !isTranscribing, !noSpeech else { return nil }
         if recapFailed { return Self.recapFailedNote }
+        if waitingOnOwnModel { return Self.waitingForComputerNote }
         return waitingOnRecapServer ? Self.waitingForServerNote : recapWait ?? Self.writingRecapNote
     }
     /// A first recap that would otherwise read as being written.
     var needsFirstRecap: Bool {
         !hasFinalRecap && !isOngoing && !isTranscribing && !noSpeech && !isAmbient && !isUpdating && !isRewriting
-            && !recapFailed && !waitingOnRecapServer
+            && !recapFailed && !waitingOnRecapServer && !waitingOnOwnModel
     }
     mutating func wait(for reason: String?) { recapWait = needsFirstRecap ? reason : nil }
     /// A row's third line (home refinement: title, time · length, gist): the gist, or while the recap is written, the

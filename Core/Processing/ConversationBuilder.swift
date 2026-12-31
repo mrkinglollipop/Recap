@@ -82,6 +82,14 @@ final class ConversationBuilder {
             let rollup = Model(provider: (AIModels.vendor(of: rollupModel) ?? .anthropic).rawValue, model: rollupModel,
                                effort: AIPreferences.effort(for: .summaries, defaults).rawValue)
             if rollup != Model(provider: settings.provider, model: settings.model, effort: settings.effort) { settings.rollup = rollup }
+            if let choice = OwnModelSelection(defaults: defaults).id {
+                // The local model is scoped to recaps and Ask. Rollups keep their independently selected route.
+                settings.rollup = rollup
+                settings.provider = ProcessingProvider.ownModel.rawValue
+                settings.model = OwnModelSelection.modelID(choice)
+                settings.effort = ProcessingEffort.none.rawValue
+                settings.firstRecap = nil
+            }
             return settings
         }
 
@@ -103,6 +111,7 @@ final class ConversationBuilder {
         /// The wand: the selected model from either vendor, at the improve effort
         /// (or `medium` when that vendor has no such level). Never a first recap.
         func picking(_ model: String) -> JobSettings {
+            if provider == ProcessingProvider.ownModel.rawValue, self.model == model { return withoutFirstRecap }
             let vendor = AIModels.vendor(of: model) ?? .anthropic
             // LIVE1: an effort the model does not take goes to its nearest lower level (Extra High is High on Gemini).
             let wanted = ProcessingEffort(rawValue: effort).map { AIModels.effort($0, for: model) } ?? .medium

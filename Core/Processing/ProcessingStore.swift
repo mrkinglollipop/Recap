@@ -213,6 +213,8 @@ final class ProcessingStore {
         /// That extraction's model was picked by the owner (Improve, the wand, an Ask redo).
         var workingPicked = false
         var waitingOnRecapServer = false
+        var waitingOnOwnModel = false
+        var ownModelFailed = false
         var serverRecapFailed = false
         var serverRecapPurchaseHeld = false
         /// The newest request failed: one plain line saying why.
@@ -238,7 +240,7 @@ final class ProcessingStore {
             """, arguments: [id]) {
             let origin: String = run["origin"], model: String = run["model"]
             detail.writerModel = origin == "device" ? "device" : model
-            detail.writtenBy = RecapWriter.writtenBy(origin: origin, model: model)
+            detail.writtenBy = OwnModelSelection.isModelID(model) ? "Written on your computer" : RecapWriter.writtenBy(origin: origin, model: model)
         }
         if hasRecap, let row = try Row.fetchOne(db, sql: "SELECT template_name,template_outline FROM conversation WHERE id=?", arguments: [id]),
            let name = row["template_name"] as String?, !RecapTemplates.isAuto(row["template_outline"] as String?) {
@@ -255,6 +257,9 @@ final class ProcessingStore {
         if failed.isEmpty {
             guard let working = parts.first(where: { ["queued", "held", "sending", "batched", "received"].contains($0["state"] as String) }) else { return }
             detail.workingModel = working["model"]
+            detail.waitingOnOwnModel = !detail.keptPrivate && parts.contains {
+                RecapWriter.code($0["error"]) == OwnModelRecapRetry.waiting
+            }
             detail.workingPicked = ConversationBuilder.JobSettings.pickedModelReasons.contains(working["reason"] as String)
             if !hasRecap, !detail.keptPrivate {
                 detail.waitingOnRecapServer = try Bool.fetchOne(db, sql: """
@@ -290,7 +295,8 @@ final class ProcessingStore {
             }
             return
         }
-        guard !hasRecap, !detail.keptPrivate else { return }
+        detail.ownModelFailed = !detail.keptPrivate && OwnModelSelection.isModelID(root["model"])
+        guard (!hasRecap || detail.ownModelFailed), !detail.keptPrivate else { return }
         detail.serverRecapFailed = error.flatMap(ServerFirstRecapHandoff.Failure.init(rawValue:)) != nil
         detail.serverRecapPurchaseHeld = error.flatMap(ServerFirstRecapHandoff.Failure.init(rawValue:))?.mayHaveBeenCharged == true
         detail.failure = RecapWriter.failure(model: root["model"], attempts: root["attempts"], error: error)
@@ -306,7 +312,7 @@ final class ProcessingStore {
         let swept = try Bool.fetchOne(db, sql: """
             SELECT c.run_id IS NULL OR r.origin='device' FROM conversation c LEFT JOIN run r ON r.id=c.run_id WHERE c.id=?
             """, arguments: [id]) == true
-        detail.failureNextStep = RecapWriter.nextStep(stepError, laterRetryLeft: laterLeft, swept: swept)
+        detail.failureNextStep = detail.ownModelFailed ? RecapWriter.ownModelStep(error) : RecapWriter.nextStep(stepError, laterRetryLeft: laterLeft, swept: swept)
     }
     struct OwnerCorrectionNote: Equatable {
         let count: Int

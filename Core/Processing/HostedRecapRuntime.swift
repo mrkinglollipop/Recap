@@ -9,7 +9,7 @@ struct HostedOwnership {
     let onDeviceOnly: @Sendable () -> Bool
 
     func owns(_ db: Database, _ job: ProcessingQueue.Job) -> Bool {
-        guard !onDeviceOnly(), job.desired, job.state == "queued",
+        guard !onDeviceOnly(), job.provider != ProcessingProvider.ownModel.rawValue, job.desired, job.state == "queued",
               ["extract", "day", "week"].contains(job.kind), job.reason != "ask" else { return false }
         do {
             guard let membership = try membershipStore.read(), membership.origin == configuration.origin,
@@ -60,7 +60,7 @@ actor HostedRecapRuntime {
     /// True when hosted routing is responsible for this queued job. It must not fall back to a personal key
     /// while membership is active, even if the relay is offline or a limit is currently paused.
     func owns(_ job: ProcessingQueue.Job) -> Bool {
-        guard !onDeviceOnly(), job.desired, job.state == "queued",
+        guard !onDeviceOnly(), job.provider != ProcessingProvider.ownModel.rawValue, job.desired, job.state == "queued",
               ["extract", "day", "week"].contains(job.kind), job.reason != "ask" else { return false }
         switch membershipState() {
         case .failed:
@@ -81,7 +81,7 @@ actor HostedRecapRuntime {
 
     static func eligible(_ db: Database, _ job: ProcessingQueue.Job, membership: HostedCloudMembership,
                          queue: ProcessingQueue, onDeviceOnly: Bool) throws -> Bool {
-        guard !onDeviceOnly, job.desired, ["extract", "day", "week"].contains(job.kind), job.reason != "ask",
+        guard !onDeviceOnly, job.provider != ProcessingProvider.ownModel.rawValue, job.desired, ["extract", "day", "week"].contains(job.kind), job.reason != "ask",
               try !queue.isKeptPrivate(db, job),
               try ProcessingQueue.storedHostedInputsAreAfter(db, generation: job.generation, cutoff: membership.joinedAt) else { return false }
         let eligibility = HostedConversationEligibility(joinedAt: membership.joinedAt)

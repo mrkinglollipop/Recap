@@ -29,6 +29,12 @@ struct OwnModelSelection: @unchecked Sendable {
         self.items = items
     }
 
+    static let modelPrefix = "own-model:"
+    static func modelID(_ id: UUID) -> String { modelPrefix + id.uuidString }
+    static func isModelID(_ model: String) -> Bool {
+        model.hasPrefix(modelPrefix) && UUID(uuidString: String(model.dropFirst(modelPrefix.count))) != nil
+    }
+
     var id: UUID? { defaults.string(forKey: Self.settingKey).flatMap(UUID.init(uuidString:)) }
 
     @discardableResult

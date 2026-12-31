@@ -1351,6 +1351,19 @@ final class RecapDatabase {
         migrator.registerMigration(CustodyRecordingIdentity.migration, foreignKeyChecks: .immediate) {
             try CustodyRecordingIdentity.migrate($0)
         }
+        // Keep personal-model runs distinct from Apple, paid, and hosted work.
+        migrator.registerMigration("own-model-run-provider", foreignKeyChecks: .deferred) { db in
+            let objects = try String.fetchAll(db, sql: "SELECT sql FROM sqlite_master WHERE tbl_name='run' AND type IN ('index','trigger') AND sql IS NOT NULL ORDER BY type,name")
+            guard let sql = try String.fetchOne(db, sql: "SELECT sql FROM sqlite_master WHERE type='table' AND name='run'"),
+                  let open = sql.firstIndex(of: "(") else { throw DatabaseError(message: "Own model: run table definition not found") }
+            guard !sql.contains("'own_model'") else { return }
+            let expanded = ("CREATE TABLE own_model_run" + sql[open...])
+                .replacingOccurrences(of: "'google',", with: "'google','own_model',")
+            guard expanded.contains("'own_model'") else { throw DatabaseError(message: "Own model: run provider constraint not found") }
+            try db.execute(sql: expanded)
+            try db.execute(sql: "INSERT INTO own_model_run SELECT * FROM run; DROP TABLE run; ALTER TABLE own_model_run RENAME TO run")
+            for object in objects { try db.execute(sql: object) }
+        }
         if let migration { try migrator.migrate(opened, upTo: migration) } else { try migrator.migrate(opened) }
         // R38 (P10): before anything else touches the database. Never fails the open.
         openReport = Self.overwriteDeletedText(opened)

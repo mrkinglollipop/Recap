@@ -17,6 +17,9 @@ enum RecapWriter {
         if code(error) == "hosted_too_large" {
             return "Recap Cloud couldn’t write this recap: the conversation is too long to send."
         }
+        if OwnModelSelection.isModelID(model) {
+            return "This model can’t write this recap."
+        }
         let name = AIModels.vendor(of: model) == nil ? "The recap model" : AIModels.fullTitle(model: model)
         let tries = attempts > 1 ? " after \(attempts) tries" : ""
         return name + " couldn’t write this recap" + tries + (reason(error).map { ": " + $0 } ?? "") + "."
@@ -42,6 +45,21 @@ enum RecapWriter {
         case "authentication": return "Check the key in Settings, or tap the wand to pick another model."
         case "input_too_large": return "Tap the wand to pick a model that takes longer conversations."
         default: return "Tap the wand to try again."
+        }
+    }
+
+    static func ownModelStep(_ error: String?) -> String {
+        switch code(error) {
+        case OwnModelRecapRetry.context:
+            "Your transcript is saved. Choose a model with a larger context window."
+        case OwnModelRecapRetry.connection:
+            "Your transcript is saved. Check the connection in AI Settings and try again."
+        case OwnModelRecapRetry.settings:
+            "Your transcript is saved. Check that the model is available, or choose another one."
+        case "incomplete":
+            "Your transcript is saved. The answer was cut short. Try another model."
+        default:
+            "Your transcript is saved. The model returned a reply Recap couldn’t use. Try another model."
         }
     }
 
