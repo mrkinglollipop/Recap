@@ -65,6 +65,12 @@ enum HomeEmptyStart {
 
     /// Reads the true state for an unsigned phone with no key and no Apple model ready or downloading.
     nonisolated static func readShowsRecapHelp() async -> Bool {
+        #if DEBUG
+        // UI-test fixture for a phone where Apple's model is not ready, so the empty-Home AI Settings link is shown.
+        if ProcessInfo.processInfo.arguments.contains("-RecapTourNoAppleModel") {
+            return (try? showsRecapHelp(apple: .unavailable(.deviceNotEligible))) ?? false
+        }
+        #endif
         do {
             return try await PriorityWork.run(.utility) {
                 let apple = SystemLanguageModel.default.availability

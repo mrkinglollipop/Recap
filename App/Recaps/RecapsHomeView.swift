@@ -169,6 +169,12 @@ private struct HomeStatusSessionRefresh: ViewModifier {
     }
 }
 
+/// Settings' presentation and its requested page travel as one value, so a cover's first build cannot see an old target.
+private struct SettingsPresentation: Identifiable {
+    let id = UUID()
+    var target: SettingsTarget?
+}
+
 struct RecapsList: View {
     let conversations: [RecapConversation]
     let updatedAt: Date?
@@ -258,9 +264,8 @@ struct RecapsList: View {
     @State private var pendant = false
     /// PAUSE1: the pendant button's menu chose Until… or Change End Time…, so the sheet opens on the picker.
     @State private var pendantPicker = false
-    @State private var settings = false
-    /// Siri's Open Screen lands Settings on a page; an open Settings view follows the target without being rebuilt.
-    @State private var settingsTarget: SettingsTarget?
+    /// One item drives both Settings' presentation and the page it opens, so a tap cannot present an old target.
+    @State private var settingsPresentation: SettingsPresentation?
     @State private var settingsRequest = 0
     @ObservedObject var siriOpening = SiriOpening.shared
     @ObservedObject private var homeTabReselect = HomeTabReselect.shared
@@ -407,8 +412,11 @@ struct RecapsList: View {
             .sheet(isPresented: $pendant, onDismiss: { pendantPicker = false }) {
                 PendantSheet(sample: sample, previewModel: pendantPreview, startOnPicker: pendantPicker)
             }
-            .fullScreenCover(isPresented: $settings, onDismiss: { settingsTarget = nil; sidebarState.wrappedValue.closedSettings(regular: sizeClass == .regular) }) {
-                ProviderSettingsView(initialPage: settingsTarget?.page, target: settingsTarget)
+            .fullScreenCover(item: $settingsPresentation, onDismiss: {
+                settingsPresentation = nil
+                sidebarState.wrappedValue.closedSettings(regular: sizeClass == .regular)
+            }) { presentation in
+                ProviderSettingsView(initialPage: presentation.target?.page, target: presentation.target)
             }
             .alert(deleteTarget?.isText == true ? "Delete transcript?" : "Delete recording?", isPresented: Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } }), presenting: deleteTarget) { target in
                 Button("Delete", role: .destructive) { deleteRecording(target) }
@@ -440,7 +448,7 @@ struct RecapsList: View {
             }
             .onChange(of: importRouter.request) { _, _ in openIncomingImport() }
             .onChange(of: sizeClass, initial: true) { _, new in
-                if new == .regular { sidebarState.wrappedValue.expanded(settingsPresented: settings) }
+                if new == .regular { sidebarState.wrappedValue.expanded(settingsPresented: settingsPresentation != nil) }
                 // Folding with a recap open shows that recap, the last screen on the path.
                 syncSelection()
                 if new == .compact, selection != nil || dayOpen != nil { compactColumn = .detail }
@@ -480,21 +488,27 @@ struct RecapsList: View {
             #endif
     }
     private var sidebarState: Binding<RecapSidebarState> { sharedSidebarState ?? $localSidebarState }
-    private func openSettings() {
+    private func openSettings() { presentSettings() }
+    /// Settings without a target opens its list; a target while Settings is already open moves the open page.
+    private func presentSettings(_ target: SettingsTarget? = nil) {
         sidebarState.wrappedValue.openingSettings()
-        settings = true
+        if var open = settingsPresentation {
+            guard let target else { return }
+            open.target = target
+            settingsPresentation = open
+        } else {
+            settingsPresentation = SettingsPresentation(target: target)
+        }
     }
     /// Settings redo, part 2: Home's menu opens the Imports page, which Siri and files from other apps also open.
     private func openImports() {
         settingsRequest += 1
-        settingsTarget = SettingsTarget(page: .imports, request: settingsRequest)
-        openSettings()
+        presentSettings(SettingsTarget(page: .imports, request: settingsRequest))
     }
     /// Empty Home's link opens AI Settings directly.
     private func openAISettings() {
         settingsRequest += 1
-        settingsTarget = SettingsTarget(page: .ai, request: settingsRequest)
-        openSettings()
+        presentSettings(SettingsTarget(page: .ai, request: settingsRequest))
     }
     private func openIncomingImport() {
         guard !sample, library == nil, sidebarState.wrappedValue.consumeImportRequest(importRouter.request) else { return }
@@ -516,29 +530,28 @@ struct RecapsList: View {
             var focus = target.focus
             focus?.request = focusRequest
             open(target.conversation, focus: focus, play: RecapPlayRequest(offset: target.offset))
-            searching = false; pendant = false; settings = false; scrollRequest += 1
+            searching = false; pendant = false; settingsPresentation = nil; scrollRequest += 1
         case .playConversation(let entity):
             guard let target = SiriOpening.playback(entity, in: conversations) else { return }
             open(target.conversation, play: RecapPlayRequest(offset: target.offset))
-            searching = false; pendant = false; settings = false; scrollRequest += 1
+            searching = false; pendant = false; settingsPresentation = nil; scrollRequest += 1
         case .person, .topic: return
         case .screen(let screen):
             // People, Topics and Files consume their own screens.
             if screen == .today {
                 guard let dayPage else { return }
-                searching = false; pendant = false; settings = false
+                searching = false; pendant = false; settingsPresentation = nil
                 openDay(dayPage.todayKey)
             } else if screen.opensSettings {
                 searching = false; pendant = false
                 settingsRequest += 1
-                settingsTarget = SettingsTarget(page: screen.settingsPage, request: settingsRequest)
-                openSettings()
+                presentSettings(SettingsTarget(page: screen.settingsPage, request: settingsRequest))
             } else { return }
         case .day(let day):
             guard dayPage != nil else { return }
             // Like the other destinations, clear whatever covers the detail: an open week page, search, Pendant or
             // Settings kept the day page hidden behind it, so a tap on the evening recap alert looked like nothing.
-            searching = false; pendant = false; settings = false
+            searching = false; pendant = false; settingsPresentation = nil
             openDay(day)
         }
         siriOpening.consumed()
