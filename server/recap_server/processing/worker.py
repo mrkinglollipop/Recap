@@ -833,7 +833,8 @@ class Settings:
     speech: asr.Choice = field(default_factory=asr.Choice)
     # Cloud transcripts (cloud_asr): None, the default, unless RECAP_WORKER_CLOUD_ASR=openrouter.
     cloud: cloud_asr.Settings | None = None
-    # Optional Mac relay before cloud transcription. Requires RECAP_STT_RELAY=on and cloud transcription enabled.
+    # Optional Mac relay before cloud transcription, or alone with cloud transcripts off (no provider, key or egress).
+    # RECAP_STT_RELAY=on enables it in both modes; cloud mode keeps the existing relay-then-provider behaviour.
     relay: relay.RelaySettings | None = None
 
     @classmethod
@@ -849,17 +850,12 @@ class Settings:
             relay_settings = relay.RelaySettings.from_env(env)
         except ValueError as error:
             raise SystemExit('Bad settings: %s' % error) from None
-        if relay_settings is not None and cloud is None:
-            raise SystemExit('Bad settings: %s=on needs %s=%s' % (relay.SWITCH_ENV, cloud_asr.SWITCH_ENV,
-                                                                 cloud_asr.OPENROUTER))
         return cls(env['RECAP_DATA_DIR'], env[MODELS_ENV], speech, cloud, relay_settings)
 
     def speech_loader(self):
-        """Parakeet as chosen; with cloud transcripts on, wrapped in `cloud_asr.CloudSpeech`."""
+        """Parakeet as chosen, with cloud transcripts on wrapped in `cloud_asr.CloudSpeech`, or with relay only."""
         def load_local():
             return asr.load(self.models_dir, self.speech)
-        if self.cloud is None:
-            return load_local
         relay_factory = None
         if self.relay is not None and self.relay.speech_agents:  # a voices-only file leaves speech as it was
             from ..config import DATABASE_NAME
@@ -870,6 +866,10 @@ class Settings:
                 return [relay.RelayClient(database_path, relay_settings, agent=agent,
                                           busy_timeout_ms=WORKER_BUSY_TIMEOUT_MS)
                         for agent in relay_settings.speech_agents]
+        if self.cloud is None:
+            if relay_factory is None:
+                return load_local
+            return cloud_asr.relay_only_loader(load_local, relay_factory)
         return cloud_asr.loader(load_local, self.cloud, data_dir=self.data_dir, relay=relay_factory)
 
     def voice_remote(self):

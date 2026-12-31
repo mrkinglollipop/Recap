@@ -378,3 +378,32 @@ def rows(db_path, sql):
         return conn.execute(sql).fetchall()
     finally:
         conn.close()
+
+
+def test_voice_relay_works_with_cloud_transcripts_off_and_answers(relay_db, tmp_path, monkeypatch):
+    from recap_server.processing import worker
+    monkeypatch.setattr(worker.diarize, 'package_stamp', lambda models: LOCAL)
+    clock = Clock()
+    mac = VoiceAgent(relay_db, clock, RelayVoiceModel(relay_db))
+    mac.poll()
+    path = tmp_path / 'stt-relay.json'
+    path.write_text(json.dumps({'agents': [
+        {'name': 'mac-voices', 'token_sha256': hashlib.sha256(b'voice-token').hexdigest(),
+         'public_key': base64.b64encode(relay.raw_public(mac.private)).decode(), 'kinds': ['voices']}]}))
+    settings = worker.Settings.from_env({'RECAP_DATA_DIR': str(relay_db.parent), worker.MODELS_ENV: str(tmp_path),
+                                         relay.SWITCH_ENV: 'on', relay.FILE_ENV: str(path)})
+    assert settings.cloud is None and settings.relay is not None
+    voices = settings.voice_remote()
+    assert voices is not None and [c.name for c in voices.clients] == ['mac-voices']
+    client = voices.clients[0]
+
+    def sleep(seconds):
+        clock.now += seconds
+        mac.step()
+    client.clock = clock
+    client.wall_ms = clock.wall
+    client.sleep = sleep
+    body, models = run_job(relay_db, voices)
+    assert 'load voices' not in models.events and mac.model.calls == 1
+    assert body['diarization'] == LOCAL.as_json()
+    assert rows(relay_db, 'SELECT count(*) FROM stt_relay_task') == [(0,)]

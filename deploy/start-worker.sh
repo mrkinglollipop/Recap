@@ -26,14 +26,14 @@ if [[ $CLOUD == openrouter ]]; then
   [[ -f $KEYFILE ]] || { echo "STOP: cloud transcripts are on but $KEYFILE is missing"; exit 1; }
   [[ "$(stat -c '%u %a' "$KEYFILE")" == "10001 400" ]] || { echo "STOP: $KEYFILE must be owner 10001, mode 0400"; exit 1; }
 fi
-# An optional Mac speech relay (not included in this repository) runs before the provider.
-# Enable it with cloud transcripts and RECAP_STT_RELAY=on.
+# An optional Mac speech relay (not included in this repository) runs before the provider when cloud transcripts
+# are on, or serves speech and voices alone when RECAP_WORKER_CLOUD_ASR is off (no key, egress or provider call).
+# Enable either mode with RECAP_STT_RELAY=on.
 RELAY=$(sed -n 's/^RECAP_STT_RELAY=//p' /etc/recap/recap.env | tail -1 | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
 RELAY=${RELAY:-off}
 case "$RELAY" in
   off) ;;
   on)
-    [[ $CLOUD == openrouter ]] || { echo "STOP: RECAP_STT_RELAY=on needs RECAP_WORKER_CLOUD_ASR=openrouter (Grok is the backup)"; exit 1; }
     SECRETS=$(sed -n 's/^RECAP_SECRETS_PATH=//p' /etc/recap/recap.env | tail -1)
     [[ -f ${SECRETS:-/etc/recap/secrets}/stt-relay.json ]] || { echo "STOP: RECAP_STT_RELAY=on but stt-relay.json is missing"; exit 1; }
     FILES+=(-f deploy/compose.stt-relay.yaml) ;;
@@ -112,6 +112,9 @@ try:
     urllib.request.urlopen(os.environ['RECAP_CHECK_URL'] + '/v1/health', timeout=3); print('network reachable: True')
 except Exception:
     print('network reachable: False')
+if os.environ.get('RECAP_WORKER_CLOUD_ASR') != 'openrouter':
+    if os.environ.get('RECAP_STT_RELAY') == 'on':
+        print('STT relay only: on, no cloud provider, key or egress used')
 if os.environ.get('RECAP_WORKER_CLOUD_ASR') == 'openrouter':
     # Cloud transcripts on. No key and no audio are sent here: the model list is public.
     import http.client, json, ssl

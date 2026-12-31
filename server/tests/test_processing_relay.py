@@ -161,14 +161,14 @@ def test_settings_come_from_one_file_and_are_off_by_default(tmp_path):
         relay.RelaySettings.from_env({'RECAP_STT_RELAY': 'on', 'RECAP_STT_RELAY_FILE': str(path)})
 
 
-def test_the_worker_refuses_the_relay_without_cloud_transcripts(tmp_path):
+def test_the_worker_allows_the_relay_without_cloud_transcripts(tmp_path):
     path = tmp_path / 'stt-relay.json'
     path.write_text(json.dumps({'token_sha256': 'b' * 64,
                                 'public_key': base64.b64encode(b'\x01' * 32).decode()}))
     base = {'RECAP_DATA_DIR': str(tmp_path), 'RECAP_WORKER_MODELS': '/models', 'RECAP_STT_RELAY': 'on',
             'RECAP_STT_RELAY_FILE': str(path)}
-    with pytest.raises(SystemExit, match='RECAP_WORKER_CLOUD_ASR'):
-        worker.Settings.from_env(base)
+    relay_only = worker.Settings.from_env(base)
+    assert relay_only.relay is not None and relay_only.cloud is None
     settings = worker.Settings.from_env({**base, 'RECAP_WORKER_CLOUD_ASR': 'openrouter'})
     assert settings.relay is not None and settings.cloud is not None
 
