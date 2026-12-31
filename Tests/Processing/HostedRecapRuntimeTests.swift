@@ -115,6 +115,30 @@ import GRDB
         XCTAssertEqual(rows.map(\.state), ["failed"])
     }
 
+    func testOutputRunawayRetriesOnceWithAFreshIDAndApplies() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+        try sandbox.join(joinedAt: t0 - 1_000)
+        let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+        server.transientFailure = "output-runaway"
+        _ = await sandbox.runtime.submit(job, settings: { fixture.settings })
+        XCTAssertEqual(server.putIDs.count, 1)
+        await sandbox.runtime.reconcile()
+        XCTAssertEqual(server.putIDs.count, 1, "The failed receipt only queues the fresh-ID retry.")
+        await sandbox.runtime.reconcile()
+        XCTAssertEqual(server.putIDs.count, 2)
+        await sandbox.runtime.reconcile()
+        XCTAssertEqual(server.ackOutcomes, ["applied"])
+        XCTAssertNotEqual(server.putIDs[0], server.putIDs[1])
+        XCTAssertEqual(server.putRequests[0].httpBody, server.putRequests[1].httpBody)
+        XCTAssertEqual(try fixture.jobs(conversation).map(\.state), ["done"])
+        XCTAssertEqual(try fixture.items(conversation).map(\.text), ["Hosted fixture recap"])
+        let retried = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(server.putRequests[1].httpBody)) as? [String: Any])
+        XCTAssertNil(retried["replaces_expired_job_id"])
+    }
+
     func testOlderConversationOnDeviceOnlyAndWrongHostStayWithTheEarlierPath() async throws {
         let fixture = try QueueFixture()
         let server = FakeHostedServer()
@@ -267,6 +291,7 @@ final class FakeHostedServer: AccountHTTPTransport, @unchecked Sendable {
     var putBehavior: PutBehavior = .normal
     var lookupBehavior: LookupBehavior = .normal
     var terminalFailure: String?
+    var transientFailure: String?
     var putIDs: [String] = []
     var putRequests: [URLRequest] = []
     var putKinds: [String] = []
@@ -322,6 +347,11 @@ final class FakeHostedServer: AccountHTTPTransport, @unchecked Sendable {
                 if let terminalFailure {
                     jobs[id]?.state = "failed"
                     return capped(request, status: 200, body: jobJSON(id: id, kind: job.kind, state: "failed", error: terminalFailure))
+                }
+                if let transientFailure {
+                    self.transientFailure = nil
+                    jobs[id]?.state = "failed"
+                    return capped(request, status: 200, body: jobJSON(id: id, kind: job.kind, state: "failed", error: transientFailure))
                 }
                 jobs[id]?.state = "ready"
                 return capped(request, status: 200, body: jobJSON(id: id, kind: job.kind, state: "ready"))
