@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -23,6 +24,7 @@ PATH = '/v1/hosted/ask'
 ROUNDS = 12
 STREAMS = 8
 STREAM_BUFFER = 32
+STREAM_GRACE = 1.0
 EXCHANGE_MS = 7 * DAY_MS
 SEND_MS = (hosted_provider.SEND_SECONDS + 5 * 60) * 1000
 NO_STORE = {'Cache-Control': 'no-store'}
@@ -388,6 +390,8 @@ def register(app, ctx, *, read_envelope):
         queue = Queue(maxsize=STREAM_BUFFER)
         ready = asyncio.Event()
         abandoned = threading.Event()
+        deadline = getattr(stream, 'deadline', None)
+        limit = None if deadline is None else deadline + STREAM_GRACE
 
         def wake():
             try:
@@ -397,8 +401,15 @@ def register(app, ctx, *, read_envelope):
 
         def enqueue(item):
             while not abandoned.is_set():
+                if limit is not None:
+                    remaining = limit - time.monotonic()
+                    if remaining <= 0:
+                        return
+                    wait = min(0.05, remaining)
+                else:
+                    wait = 0.05
                 try:
-                    queue.put(item, timeout=0.05)
+                    queue.put(item, timeout=wait)
                     wake()
                     return
                 except Full:
@@ -431,6 +442,8 @@ def register(app, ctx, *, read_envelope):
         async def deliver():
             try:
                 while True:
+                    if limit is not None and time.monotonic() >= limit:
+                        return
                     try:
                         item = queue.get_nowait()
                     except Empty:
@@ -438,7 +451,16 @@ def register(app, ctx, *, read_envelope):
                         try:
                             item = queue.get_nowait()
                         except Empty:
-                            await ready.wait()
+                            if limit is None:
+                                await ready.wait()
+                                continue
+                            remaining = limit - time.monotonic()
+                            if remaining <= 0:
+                                return
+                            try:
+                                await asyncio.wait_for(ready.wait(), timeout=remaining)
+                            except asyncio.TimeoutError:
+                                return
                             continue
                     if item is _END:
                         return
