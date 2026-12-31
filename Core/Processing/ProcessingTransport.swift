@@ -449,13 +449,14 @@ actor ProcessingTransport {
     private func pick(excluding sends: [Int64: Int]) async throws -> [ProcessingQueue.Job] {
         var batchRoute = 0
         var pickedOwnModel = false
+        let mayPickOwnModel = ownModel.id != nil ? (await isActive?() ?? true) : false
         var picked: [ProcessingQueue.Job] = []
         // Every provider, not only those with a due job: Improve-only and batch-only work must not stay paused.
         for provider in ProcessingProvider.allCases { liftMissingKeyPause(provider) }
         for job in try queue.due(includeBatch: hostedRecaps != nil) where inFlight[job.id] == nil && (sends[job.id] ?? 0) < 3 {
             guard picked.count + inFlight.count < maxLive, let provider = ProcessingProvider(rawValue: job.provider) else { continue }
             if provider == .ownModel {
-                guard !pickedOwnModel, ownModelCalls.isEmpty else { continue }
+                guard mayPickOwnModel, !pickedOwnModel, ownModelCalls.isEmpty else { continue }
                 pickedOwnModel = true
                 picked.append(job)
                 continue
@@ -620,7 +621,7 @@ actor ProcessingTransport {
             guard !Task.isCancelled, !admission.isClosed, !isOnDeviceOnly(), ownModel.id == profile.id else { return }
             let model: OwnModelDescription
             do {
-                model = try await client.metadata(profile.model, endpoint: profile.endpoint, key: profile.key)
+                model = try await client.metadata(profile.model, endpoint: profile.endpoint, key: profile.key, allowWarmup: true)
             } catch OwnModelError.unreachable {
                 try queue.deferOwnModel(job)
                 return

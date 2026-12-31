@@ -33,7 +33,8 @@ struct OwnModelClient: Sendable {
     /// The official OpenAI-compatible `/v1/models` response has no context size. Read native
     /// metadata at the same origin only when it is not a custom proxy path. Use the running
     /// context length, never the theoretical maximum in the model file.
-    func metadata(_ model: OwnModelDescription, endpoint: OwnModelEndpoint, key: String?) async throws -> OwnModelDescription {
+    func metadata(_ model: OwnModelDescription, endpoint: OwnModelEndpoint, key: String?,
+                  allowWarmup: Bool = false) async throws -> OwnModelDescription {
         guard endpoint.base.path == "/v1" else { return model }
         var result = model
         let origin = endpoint.base.deletingLastPathComponent()
@@ -42,13 +43,32 @@ struct OwnModelClient: Sendable {
             let running = info.loadedInstances.filter { $0.id == model.id || info.key == model.id }
             result.context = running.compactMap { Self.validContext($0.config.contextLength) }.min() ?? result.context
             result.toolCalls = info.capabilities?.trainedForToolUse ?? result.toolCalls
+            if allowWarmup, result.context == nil, running.isEmpty, info.type == "llm" {
+                try await warmup(result, endpoint: endpoint, key: key)
+                return try await metadata(result, endpoint: endpoint, key: key)
+            }
             return result
         }
         if let ps: OllamaList = try await optionalMetadata(origin.appending(path: "api/ps"), endpoint, key) {
-            result.context = ps.models.filter { $0.name == model.id || $0.model == model.id }
-                .compactMap { Self.validContext($0.contextLength) }.min() ?? result.context
+            let running = ps.models.filter { $0.name == model.id || $0.model == model.id }
+            result.context = running.compactMap { Self.validContext($0.contextLength) }.min() ?? result.context
+            if allowWarmup, result.context == nil, running.isEmpty {
+                try await warmup(result, endpoint: endpoint, key: key)
+                return try await metadata(result, endpoint: endpoint, key: key)
+            }
         }
         return result
+    }
+
+    @discardableResult
+    private func warmup(_ model: OwnModelDescription, endpoint: OwnModelEndpoint, key: String?) async throws -> ChatChoice {
+        try Task.checkCancellation()
+        // On-demand engines report their effective context only when loaded. This request
+        // may load the chosen model after the user activates it; it contains no library text.
+        return try await chat(endpoint, key: key, body: [
+            "model": model.id, "stream": false, "max_tokens": 1,
+            "messages": [["role": "user", "content": "OK"]]
+        ])
     }
 
     private func optionalMetadata<T: Decodable>(_ url: URL, _ endpoint: OwnModelEndpoint, _ key: String?) async throws -> T? {
@@ -115,7 +135,8 @@ struct OwnModelClient: Sendable {
     }
 
     func chat(_ endpoint: OwnModelEndpoint, key: String?, body: [String: Any]) async throws -> ChatChoice {
-        var request = Self.request(endpoint.url(for: .chat), key: key, timeout: 180)
+        try Task.checkCancellation()
+        var request = Self.request(endpoint.url(for: .chat), key: key, timeout: 300)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         guard let encoded = try? JSONSerialization.data(withJSONObject: body) else { throw OwnModelError.invalidReply }
@@ -173,6 +194,7 @@ struct OwnModelClient: Sendable {
         let models: [Entry]
         struct Entry: Decodable {
             let key: String
+            let type: String?
             let loadedInstances: [Instance]
             let capabilities: Capabilities?
             struct Instance: Decodable {
@@ -211,5 +233,27 @@ struct OwnModelClient: Sendable {
                 let arguments: String
             }
         }
+    }
+}
+extension OwnModelClient {
+    /// An OpenAI-style model listing doesn't prove tool calls work. Test the configured model
+    /// with a made-up request before any real question is sent, unless metadata already rules it out.
+    func checkTools(_ endpoint: OwnModelEndpoint, key: String?, model: OwnModelDescription) async throws {
+        guard model.toolCalls != false else { throw OwnModelError.doesNotUseTools }
+        let tool: [String: Any] = [
+            "type": "function", "function": [
+                "name": "recap_tool_check",
+                "description": "A setup check. It takes no arguments and makes no changes.",
+                "parameters": ["type": "object", "properties": [String: String](), "additionalProperties": false]
+            ]
+        ]
+        let response = try await chat(endpoint, key: key, body: [
+            "model": model.id, "stream": false, "max_tokens": 256, "tools": [tool], "tool_choice": "auto",
+            "messages": [["role": "user", "content": "Call recap_tool_check exactly once. Do not reply in text."]]
+        ])
+        guard let calls = response.message.toolCalls, calls.count == 1, let call = calls.first,
+              call.type == "function", !call.id.isEmpty, call.function.name == "recap_tool_check",
+              let object = (try? JSONSerialization.jsonObject(with: Data(call.function.arguments.utf8))) as? [String: Any],
+              object.isEmpty else { throw OwnModelError.doesNotUseTools }
     }
 }

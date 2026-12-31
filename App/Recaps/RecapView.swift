@@ -813,6 +813,7 @@ struct RecapView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("Waiting for your computer").fontWeight(.semibold)
                         Text("Recap will write this when your computer answers.")
+                        Text("Your model receives text, not recordings.")
                     }
                 } icon: { Image(systemName: "clock").accessibilityHidden(true) }
                 .font(.footnote).foregroundStyle(.recapQuiet)

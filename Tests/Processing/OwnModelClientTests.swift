@@ -74,6 +74,38 @@ final class OwnModelClientTests: XCTestCase {
         XCTAssertEqual(decoded, ["name": "Fixture"])
     }
 
+
+    func testOllamaWarmupUsesOnlyTheSelectedModelAndReadsItsEffectiveWindow() async throws {
+        actor Requests {
+            var paths: [String] = []
+            func add(_ path: String) -> Int { paths.append(path); return paths.count }
+        }
+        let calls = Requests()
+        let endpoint = try OwnModelEndpoint("https://models.example.com")
+        let client = OwnModelClient { request, _, _ in
+            let path = request.url?.path ?? ""
+            let call = await calls.add(path)
+            switch path {
+            case "/api/v1/models":
+                return (404, Data())
+            case "/api/ps":
+                let body = call < 4 ? #"{"models":[]}"# : #"{"models":[{"name":"fixture","context_length":16384}]}"#
+                return (200, Data(body.utf8))
+            case "/v1/chat/completions":
+                let decoded = try JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any]
+                XCTAssertEqual(decoded?["model"] as? String, "fixture")
+                XCTAssertEqual(decoded?["max_tokens"] as? Int, 1)
+                return (200, Data(#"{"choices":[{"message":{"content":"OK"},"finish_reason":"length"}]}"#.utf8))
+            default:
+                XCTFail("Unexpected request path")
+                return (404, Data())
+            }
+        }
+        let model = try await client.metadata(.init(id: "fixture"), endpoint: endpoint, key: nil, allowWarmup: true)
+        XCTAssertEqual(model.context, 16384)
+        let paths = await calls.paths
+        XCTAssertEqual(paths.filter { $0 == "/v1/chat/completions" }.count, 1)
+    }
     private func expect(_ error: OwnModelError, _ operation: () async throws -> Void,
                         file: StaticString = #filePath, line: UInt = #line) async {
         do {

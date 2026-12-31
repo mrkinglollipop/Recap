@@ -2,15 +2,15 @@ import SwiftUI
 
 /// The connection check and choosing a model are deliberately separate from enabling the route.
 struct OwnModelSetupScreen: View {
-    private enum Stage {
+    enum Stage {
         case address, checking, models(OwnModelEndpoint, String?, [OwnModelDescription]), permission, noModels, saved
     }
 
     @ObservedObject var provider: ProviderSettings
     let selection: OwnModelSelection
-    var client = OwnModelClient()
+    let client: OwnModelClient
     @Environment(\.openURL) private var openURL
-    @State private var stage: Stage = .address
+    @State private var stage: Stage
     @State private var address = ""
     @State private var key = ""
     @State private var selected: OwnModelDescription?
@@ -20,7 +20,14 @@ struct OwnModelSetupScreen: View {
     @State private var checkID: UUID?
     @State private var confirmingRemoval = false
 
-    private let disclosure = "Recap sends conversation text and your questions to the address you enter, not recordings."
+    init(provider: ProviderSettings, selection: OwnModelSelection, client: OwnModelClient = OwnModelClient(), stage: Stage = .address) {
+        self.provider = provider
+        self.selection = selection
+        self.client = client
+        _stage = State(initialValue: stage)
+    }
+
+    private let disclosure = "Recap sends text for recaps and Ask to the address you enter. Your model receives text, not recordings."
 
     var body: some View {
         List { RecapRows { content } }
@@ -57,45 +64,51 @@ struct OwnModelSetupScreen: View {
         case .address: addressForm(checking: false)
         case .checking: addressForm(checking: true)
         case .permission:
+            titleRow("Allow Local Network Access", subtitle: "Turn on Local Network for Recap in iPhone Settings, then try again.")
             Section {
                 fullWidthButton("Open iPhone Settings") {
                     if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
                 }
-                Button("Back to Address", action: editAddress)
-            } header: { heading("Allow Local Network Access") }
-            footer: { Text("Turn on Local Network for Recap in iPhone Settings, then try again.") }
+                Button("Back to Address", action: editAddress).listRowBackground(Color.clear)
+            }
         case .noModels:
+            titleRow("No Models Found", subtitle: "Your computer answered. Load a model on it, then check again.")
             Section {
                 fullWidthButton("Check Again", action: beginCheck)
-                Button("Change Address", action: editAddress)
-            } header: { heading("No Models Found") }
-            footer: { Text("Your computer answered. Load a model on it, then check again.") }
+                Button("Change Address", action: editAddress).listRowBackground(Color.clear)
+            }
         case .models(let endpoint, let checkedKey, let models):
+            titleRow("Choose a Model")
             Section {
                 ForEach(models) { model in
                     AIModelChoiceRow(title: model.id, detail: nil, selected: selected?.id == model.id) { selected = model }
                         .privacySensitive()
                 }
-            } header: { heading("Choose a Model") }
+            } header: { Text("Models Found").textCase(nil) }
             footer: { Text("Recap uses this model for new recaps, rewrites, and Ask.") }
             Section {
                 fullWidthButton("Use Model") { activate(endpoint: endpoint, key: checkedKey) }
                     .disabled(selected == nil || provider.manualOnDeviceOnly)
-                Button("Change Address", action: editAddress)
+                Button("Change Address", action: editAddress).listRowBackground(Color.clear)
             } footer: { problemFooter }
         case .saved:
             if let saved {
+                titleRow("Your Own Model")
                 Section {
                     SettingsDataRow("Address", value: saved.endpoint.base.absoluteString).privacySensitive()
                     SettingsDataRow("Model", value: saved.model.id).privacySensitive()
                     SettingsDataRow("Use for", value: "First Recap, Improve With and Ask")
-                } header: { heading(provider.onDeviceOnly ? "On-Device Only Is On" : "In Use") }
+                } header: { Text(provider.onDeviceOnly ? "On-Device Only Is On" : "In Use").textCase(nil) }
                 footer: { Text(disclosure) }
                 Section {
                     Button("Change Model", action: editAddress)
                     Button("Stop Using This Model", role: .destructive) { confirmingRemoval = true }
                 } footer: {
-                    Text("If your computer doesn’t answer, recaps wait. Recap won’t switch to a paid key.")
+                    if provider.onDeviceOnly {
+                        Text("Recap won’t use your computer while On-Device Only is on.")
+                    } else {
+                        Text("If your computer doesn’t answer, recaps wait. Recap won’t switch to a paid key.")
+                    }
                     problemFooter
                 }
             }
@@ -104,13 +117,14 @@ struct OwnModelSetupScreen: View {
 
     private func addressForm(checking: Bool) -> some View {
         Group {
+            titleRow("Your Own Model", subtitle: "Use a model on your computer.")
             Section {
-                AIFieldRow("Address") {
+                stackedField("Address") {
                     TextField("192.168.1.20:1234", text: $address)
                         .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                         .accessibilityLabel("Address").accessibilityIdentifier("ownModel.address").privacySensitive()
                 }
-                AIFieldRow("Key (optional)") {
+                stackedField("Key (optional)") {
                     SecureField(saved?.key != nil && reuseKey ? "Saved for this address" : "Only if your computer asks for one", text: $key)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                         .accessibilityLabel("Key (optional)").accessibilityIdentifier("ownModel.key").privacySensitive()
@@ -118,8 +132,7 @@ struct OwnModelSetupScreen: View {
                 if saved?.key != nil && reuseKey {
                     Button("Don’t Use Saved Key") { reuseKey = false }
                 }
-            } header: { heading("Use a model on your computer.") }
-            footer: { Text(disclosure) }
+            } footer: { Text(disclosure) }
                 .disabled(checking)
             Section {
                 if checking {
@@ -151,14 +164,31 @@ struct OwnModelSetupScreen: View {
         }
     }
 
-    private func heading(_ title: String) -> some View {
-        Text(title).textCase(nil)
+    private func titleRow(_ title: String, subtitle: String? = nil) -> some View {
+        VStack(alignment: .leading, spacing: RecapSpacing.small) {
+            Text(title).font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+            if let subtitle { Text(subtitle).foregroundStyle(.secondary) }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+    }
+
+    private func stackedField<Field: View>(_ label: String, @ViewBuilder contents: () -> Field) -> some View {
+        VStack(alignment: .leading, spacing: RecapSpacing.small) {
+            Text(label).font(.subheadline).foregroundStyle(.secondary).accessibilityHidden(true)
+            contents().frame(minHeight: 44)
+        }
+        .padding(.vertical, RecapSpacing.xSmall)
     }
 
     private func fullWidthButton(_ label: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) { Text(label).frame(maxWidth: .infinity) }
+        Button(action: action) { Text(label).fontWeight(.semibold).frame(maxWidth: .infinity, minHeight: 28) }
             .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.capsule)
             .controlSize(.large)
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
     }
 
     private func editAddress() {

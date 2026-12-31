@@ -15,7 +15,11 @@ On Home, tap **⋯** → **Import Recording or Transcript…** → **Add a File*
 
 1. Go to **Settings** → **Privacy & Data** and check that **On-Device Only** is on. On a new installation with no saved AI keys, account, server choice or earlier setup, it turns on by itself when Apple's model is available. Transcripts and recaps are made on the iPhone; backup, sharing and Recap in Claude keep their own settings. The on-device language model for recaps is separate from the Apple speech transcription option.
 2. Check that your iPhone supports Apple's on-device language model and that it is ready. If **On-Device Only** turned on by itself, conversations of any age get a recap. If you turned it on yourself, choose one from the last two days. Keep Recap open, then look at the existing conversation again.
-3. If your device cannot run the model, you can use your own cloud AI account instead. Turn off **On-Device Only**, add your provider key in **Settings** → **AI** → **Add Account**, and select a model from that provider under **First Recap**. If you only have an OpenAI or Gemini key, also select a model from that provider under **Improve With**. Day and week summaries and Ask use that choice by default.
+3. If your device cannot run the model, you can [use a model on your computer](SETUP.md#optional-use-a-model-on-your-computer) or use your own cloud AI account. For cloud AI, turn off **On-Device Only**, add your provider key in **Settings** → **AI** → **Add Account**, and select a model from that provider under **First Recap**. If you only have an OpenAI or Gemini key, also select a model from that provider under **Improve With**. Day and week summaries and Ask use that choice by default.
+
+## Recap is waiting for my computer
+
+Make sure the computer is awake, the model server is running, and the iPhone can reach it. Reopen Recap to try the waiting job, or go to **Settings** → **AI** → **Your Own Model** → **Change Model** to check the address again. Recap keeps the transcript and does not switch to a paid or hosted model. If you see a context-limit message, choose a model with a larger context window.
 
 ## Audio has no transcript
 

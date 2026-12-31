@@ -6,7 +6,7 @@ Start with the iPhone quickstart. You don't need a Recap server, subscription or
 
 ### What you need
 
-- An iPhone on iOS 27 or later that supports Apple Intelligence. To write a recap without an API key, Apple's on-device language model must be available and ready; otherwise you can use your own cloud AI provider (below).
+- An iPhone on iOS 27 or later that supports Apple Intelligence. To write a recap without an API key, Apple's on-device language model must be available and ready; otherwise you can use a model on your computer or your own cloud AI provider (below).
 - A Mac with Xcode 27.3 or later, [XcodeGen](https://github.com/yonaskolb/XcodeGen), and an Apple Developer Program membership to build the app yourself. Or install a TestFlight build someone shares with you (see [Route B](#route-b-someones-testflight-build)). Membership costs $99 per year in the US; see [Apple's program page](https://developer.apple.com/programs/) for current pricing.
 - Wi-Fi and storage for speech models if you want to import audio. Parakeet is about 483 MB. A text transcript is a quicker first test and doesn't need a speech model or pendant.
 
@@ -22,9 +22,22 @@ Start with the iPhone quickstart. You don't need a Recap server, subscription or
 
 No recap yet? See [First recap troubleshooting](FIRST-RECAP-HELP.md). **Use Without an Account** does not provide a server backup. Keep your original files until you've checked the import.
 
+### Optional: use a model on your computer
+
+You can use LM Studio, Ollama, or another server that provides OpenAI-compatible `/v1/models` and `/v1/chat/completions` endpoints. The iPhone must be able to reach the server. Enter the computer’s network address, not the loopback address shown on the computer.
+
+1. Turn off **On-Device Only** in **Settings** → **Privacy & Data** if you turned it on yourself.
+2. Open **Settings** → **AI** → **Add Your Own Model**. Enter an address such as `192.168.1.20:1234` or `http://computer.local:11434/v1`. Use HTTPS for a public hostname or a full Tailscale `.ts.net` name. An HTTP address or a hostname that resolves to it must stay on a local or private network.
+3. Add a key if the server requires one, then tap **Check**. If iOS asks, allow Recap to use your local network. If you already denied it, turn **Local Network** on for Recap in iPhone Settings and check again.
+4. Pick one of the returned models and tap **Use Model**. Checking an address or tapping a model in the list does not change your active settings.
+
+Recap sends text for recaps and Ask to the address you enter. Your model receives text, not recordings. This is separate from your transcription, backup, and Recap server settings. If your computer is unavailable, the recap waits; Recap does not fall back to a paid key or Recap Cloud. Wake the computer and reopen Recap to try again. If the conversation and recap instructions cannot fit the model’s context window, Recap shows a failure instead of saving a recap from silently shortened text.
+
+Ask requires OpenAI-style function tools. A model can write recaps without supporting Ask. If Ask can’t use the model, it keeps your question so you can choose another model or try again.
+
 ### Optional: cloud AI
 
-If your iPhone cannot run Apple's on-device language model, you can use a cloud provider instead. Turn off **On-Device Only**, then go to **Settings** → **AI** → **Add Account** and add your own API key. Choose a model from that provider under **First Recap**. If you only have an OpenAI or Gemini key, choose a model from that provider under **Improve With** as well. Day and week summaries and Ask use **Improve With** by default, so choosing only **First Recap** can leave those features without a key. The provider receives your transcript and bills you directly for use.
+You can also use a cloud AI provider. Turn off **On-Device Only**, then go to **Settings** → **AI** → **Add Account** and add your own API key. Choose a model from that provider under **First Recap**. If you only have an OpenAI or Gemini key, choose a model from that provider under **Improve With** as well. Day and week summaries and Ask use **Improve With** by default, so choosing only **First Recap** can leave those features without a key. The provider receives your transcript and bills you directly for use.
 
 For cloud transcription, add an [OpenRouter](https://openrouter.ai) key in **Settings** → **AI** → **Advanced** → **OpenRouter** → **API Key** → **Save Key**. Then go to **Settings** → **Transcription**, choose **Cloud**, choose a model under **Cloud Model**, and leave **Skip silence** on (only stretches with speech are sent). **If Cloud fails, use this iPhone** is on by default; turn it off if failed cloud transcriptions should wait instead of falling back. Cloud transcription is unavailable while **On-Device Only** is on. The OpenRouter key pays for cloud transcription; your Claude, OpenAI or Gemini account pays for recaps and Ask.
 
@@ -538,7 +551,7 @@ On Route C, create the Services ID in your own Apple team as above. On Route B, 
 
 ### Transcription and speaker labels on the server
 
-The server can transcribe recordings and label speakers, so the phone does less work. Recaps are still written on the iPhone, with its on-device model or your cloud AI. This uses a separate voice worker with large speech models and more disk, memory and CPU (see [What you need](#2-what-you-need)). It works on Route B and Route C.
+The server can transcribe recordings and label speakers, so the phone does less work. For recaps, the iPhone can use its on-device model, send text to the model on your computer, or use your cloud AI. This uses a separate voice worker with large speech models and more disk, memory and CPU (see [What you need](#2-what-you-need)). It works on Route B and Route C.
 
 1. Make sure `/etc/recap/recap.env` has `RECAP_RELEASE` set to the full 40-character commit you built the server image from (step 3.4), `RECAP_PUBLIC_URL=https://recap.yourdomain.com` (just the scheme and host, no path or port), and `RECAP_PROCESSING_MASTER_KEY_FILE=/run/recap-secrets/processing_master.key` (already in the example). If you set anything, run `dc up -d --force-recreate service`.
 

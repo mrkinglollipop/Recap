@@ -14,6 +14,7 @@ struct AISettingsScreen: View {
     @State private var dictationService = ""
     @State private var ownModelTitle: String?
     private var ownModel: OwnModelSelection { OwnModelSelection(defaults: provider.defaults) }
+    private var activeOwnModelTitle: String? { provider.onDeviceOnly ? nil : ownModelTitle }
     init() { self.init(provider: .shared) }
     init(provider: ProviderSettings, claude: ClaudeSettings? = nil, openAI: ClaudeSettings? = nil, google: ClaudeSettings? = nil,
          spending: SpendingModel? = nil, balance: OpenRouterBalance? = nil) {
@@ -35,15 +36,23 @@ struct AISettingsScreen: View {
             // First Recap and Improve With each have their own model and effort.
             Section {
                 NavigationLink { AIModelScreen(claude: claude, questions: false, firstRecap: true, provider: provider) } label: {
-                    LabeledContent("First Recap", value: ownModelTitle ?? AIModels.title(model: claude.firstRecapModel))
+                    LabeledContent("First Recap", value: activeOwnModelTitle ?? AIModels.title(model: claude.firstRecapModel))
                 }.accessibilityIdentifier("ai.firstRecap")
-                AIEffortPicker("First Recap Effort",
-                               selection: Binding(get: { claude.firstRecapEffort }, set: { claude.chooseFirstRecap(effort: $0) }),
-                               model: claude.firstRecapModel)
+                if activeOwnModelTitle != nil {
+                    SettingsDataRow("First Recap Effort", value: "Set by model")
+                } else {
+                    AIEffortPicker("First Recap Effort",
+                                   selection: Binding(get: { claude.firstRecapEffort }, set: { claude.chooseFirstRecap(effort: $0) }),
+                                   model: claude.firstRecapModel)
+                }
                 NavigationLink { AIModelScreen(claude: claude, questions: false, provider: provider) } label: {
-                    LabeledContent("Improve With", value: ownModelTitle ?? AIModels.title(model: claude.model))
+                    LabeledContent("Improve With", value: activeOwnModelTitle ?? AIModels.title(model: claude.model))
                 }.accessibilityIdentifier("ai.improveWith")
-                AIEffortPicker("Improve Effort", selection: $claude.summaryEffort, model: claude.model)
+                if activeOwnModelTitle != nil {
+                    SettingsDataRow("Improve Effort", value: "Set by model")
+                } else {
+                    AIEffortPicker("Improve Effort", selection: $claude.summaryEffort, model: claude.model)
+                }
             } header: { Text("Recaps").textCase(nil) } footer: {
                 Text("The wand rewrites a recap with Improve With and keeps the first version.")
             }
@@ -53,10 +62,12 @@ struct AISettingsScreen: View {
                     OwnModelSetupScreen(provider: provider, selection: ownModel)
                 } label: {
                     if let ownModelTitle {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Label("Your Own Model", systemImage: "server.rack")
-                            Text(ownModelTitle).font(.subheadline).foregroundStyle(.secondary).privacySensitive()
-                        }
+                        Label {
+                            VStack(alignment: .leading, spacing: 4) {
+                                SettingsDataRow("Your Own Model", value: provider.onDeviceOnly ? "Paused" : "In Use")
+                                Text(ownModelTitle).font(.subheadline).foregroundStyle(.secondary).privacySensitive()
+                            }
+                        } icon: { Image(systemName: "server.rack") }
                         .accessibilityElement(children: .combine)
                     } else {
                         Label("Add Your Own Model", systemImage: "server.rack")
@@ -100,7 +111,7 @@ struct AISettingsScreen: View {
         .onReceive(NotificationCenter.default.publisher(for: .claudeProviderNotice)) { _ in claude.refresh(); openAI.refresh(); google.refresh() }
     }
     private func refreshOwnModel() {
-        guard !provider.onDeviceOnly, ownModel.id != nil else { ownModelTitle = nil; return }
+        guard ownModel.id != nil else { ownModelTitle = nil; return }
         ownModelTitle = (try? ownModel.profile())?.model.id ?? "Your Own Model"
     }
 }
@@ -368,7 +379,8 @@ struct AIOtherUsesScreen: View {
                 NavigationLink { AIModelScreen(claude: claude, questions: true, provider: provider) } label: {
                     LabeledContent("Model", value: ownModelTitle ?? claude.askModelChoice.map(AIModels.title(model:)) ?? "Same as Recaps")
                 }
-                AIEffortPicker(selection: $claude.askEffort, model: claude.askModel)
+                if ownModelTitle != nil { SettingsDataRow("Effort", value: "Set by model") }
+                else { AIEffortPicker(selection: $claude.askEffort, model: claude.askModel) }
             } header: { Text("Questions").textCase(nil) } footer: { Text("Higher effort thinks longer and costs more.") }
             Section {
                 ForEach(AIPreferences.Use.allCases) { use in
