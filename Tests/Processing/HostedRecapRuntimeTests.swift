@@ -73,7 +73,7 @@ import GRDB
         try await sandbox.runtime.reconcile()
         let itemIDs = try await fixture.database.queue.read { try Int64.fetchAll($0, sql: "SELECT id FROM item ORDER BY id") }
         let itemRef = "i\(try XCTUnwrap(itemIDs.first))"
-        server.dayResult = #"{"paragraph":"Fixture day.","remember":[],"sections":[{"title":"Fixture","lines":[{"text":"A hosted day line.","items":["#(itemRef)"]}]}]}"#
+        server.dayResult = "{\"paragraph\":\"Fixture day.\",\"remember\":[],\"sections\":[{\"title\":\"Fixture\",\"lines\":[{\"text\":\"A hosted day line.\",\"items\":[\"\(itemRef)\"]}]}]}"
         let dayValue = try await fixture.database.queue.read { try String.fetchOne($0, sql: "SELECT day FROM conversation WHERE id=?", arguments: [conversation]) }
         let day: String = try XCTUnwrap(dayValue)
         let revision = try await fixture.database.queue.read { db in
@@ -257,7 +257,7 @@ final class FakeHostedServer: AccountHTTPTransport, @unchecked Sendable {
                 return capped(request, status: 204, body: "")
             }
             if method == "DELETE" {
-                return capped(request, status: 200, body: #"{"job":{"job_id":"#(id)","kind":null,"state":"cancelled","part_count":0,"error":null,"expires_at_ms":null}}"#)
+                return capped(request, status: 200, body: "{\"job\":{\"job_id\":\"\(id)\",\"kind\":null,\"state\":\"cancelled\",\"part_count\":0,\"error\":null,\"expires_at_ms\":null}}")
             }
         }
         return capped(request, status: 404, body: #"{"error":"not-found"}"#)
@@ -270,6 +270,6 @@ final class FakeHostedServer: AccountHTTPTransport, @unchecked Sendable {
         #"{"features":["audio","recap","ask","summary"],"stop_reason":null,"request_limits":{"recap":{"max_body_bytes":16777216,"max_part_bytes":131072,"max_input_tokens":32768,"max_output_tokens":8192,"max_parts":64},"summary":{"max_body_bytes":1048576,"max_part_bytes":65536,"max_input_tokens":16384,"max_output_tokens":4096,"max_parts":1}},"audio":{"used":0,"reserved":0,"limit":216000000,"reset_at_ms":1800000000000},"recap":{"used":0,"reserved":0,"limit":300,"reset_at_ms":1800000000000},"ask":{"used":0,"reserved":0,"limit":300,"reset_at_ms":1800000000000},"summary":{"used":0,"reserved":0,"limit":400,"reset_at_ms":null}}"#
     }
     private func jobJSON(id: String, kind: String, state: String) -> String {
-        #"{"job":{"job_id":"#(id)","kind":"#(kind)","state":"#(state)","part_count":1,"error":null,"expires_at_ms":1900000000000}}"#
+        "{\"job\":{\"job_id\":\"\(id)\",\"kind\":\"\(kind)\",\"state\":\"\(state)\",\"part_count\":1,\"error\":null,\"expires_at_ms\":1900000000000}}"
     }
 }
