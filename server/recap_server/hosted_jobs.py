@@ -306,7 +306,7 @@ def _claim(conn, ctx, upstream):
     if spent + held > ctx.config.hosted_budget_microusd:
         return None
     rows = conn.execute(
-        'SELECT j.account_id,j.id,j.scope_id,p.part,p.request,s.ceiling_microusd,j.kind FROM hosted_job j '
+        'SELECT j.account_id,j.id,j.scope_id,p.part,s.ceiling_microusd,j.kind FROM hosted_job j '
         'JOIN hosted_job_part p ON p.account_id=j.account_id AND p.job_id=j.id '
         'JOIN hosted_spend_reservation s ON s.account_id=j.account_id AND s.feature=j.kind '
         "AND s.operation_id=j.id AND s.part=p.part WHERE j.state='queued' AND j.upstream=? "
@@ -323,14 +323,18 @@ def _claim(conn, ctx, upstream):
         if len(waiting) != 1:
             return None  # every waiting tester already holds a send; let one finish first
         row = rows[0]
-    account, job, scope, part, request, ceiling, kind = row
+    account, job, scope, part, ceiling, kind = row
+    chosen = conn.execute('SELECT request FROM hosted_job_part WHERE account_id=? AND job_id=? AND part=? '
+                          'AND request IS NOT NULL AND send_id IS NULL', (account, job, part)).fetchone()
+    if chosen is None:
+        return None
     try:
         cipher = keys.account_key(conn, ctx.config, scope, create=False)
     except keys.Unavailable:
         return None  # Paused until restored; request expiry still runs.
     if cipher is None:
         return None
-    body = cipher.decrypt(request)
+    body = cipher.decrypt(chosen[0])
     send_id = str(uuid.uuid4())
     conn.execute('INSERT INTO hosted_job_charge(id,ceiling,deadline) VALUES (?,?,?)', (send_id, ceiling, now + SEND_MS))
     conn.execute('UPDATE hosted_job_part SET send_id=?,request=NULL WHERE account_id=? AND job_id=? AND part=?',
