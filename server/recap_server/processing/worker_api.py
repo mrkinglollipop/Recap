@@ -312,15 +312,18 @@ def register(app, ctx):
             return {'stored': False, 'state': job['state']}
         if body.get('job_id') != job_id or body.get('segment_uid') != job['segment_uid']:
             raise Failure(422, 'invalid')
-        body['server_time_ms'] = ctx.now()
-        try:
-            body['naming'] = worker.default_namer(ctx.config.database_path, account_id, body.get('batches') or [],
-                                                  config=ctx.config, segment_uid=job['segment_uid'],
-                                                  embedding_model=(body.get('diarization') or {}).get('embedding_model'))
-            worker.result.validate(body)
-        except (ValueError, KeyError, TypeError):
-            raise Failure(422, 'invalid') from None
-        sealed = stores.seal_result(key, account_id, job_id, worker.result.encode(body))
+
+        def name_and_seal():
+            body['server_time_ms'] = ctx.now()
+            try:
+                body['naming'] = worker.default_namer(ctx.config.database_path, account_id, body.get('batches') or [],
+                                                      config=ctx.config, segment_uid=job['segment_uid'],
+                                                      embedding_model=(body.get('diarization') or {}).get('embedding_model'))
+                worker.result.validate(body)
+            except (ValueError, KeyError, TypeError):
+                raise Failure(422, 'invalid') from None
+            return stores.seal_result(key, account_id, job_id, worker.result.encode(body))
+        sealed = await run_in_threadpool(name_and_seal)
 
         def store(conn):
             current = queue.get(conn, account_id, job_id)
