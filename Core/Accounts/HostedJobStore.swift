@@ -1,0 +1,164 @@
+import Foundation
+
+struct HostedJobScope: Codable, Equatable {
+    let origin: URL
+    let accountID: String
+}
+
+struct HostedJobTarget: Codable, Equatable {
+    let key: String
+    /// A local input generation, not conversation text. The collector must recheck it in the apply transaction.
+    let version: String
+}
+
+enum HostedJobKind: String, Codable { case recap, summary }
+enum HostedJobState: String, Codable { case queued, sending, uncertain, ready, failed, acknowledged, expired, cancelled }
+enum HostedJobOutcome: String, Codable { case applied, discarded }
+
+struct HostedStoredJob: Codable, Equatable {
+    let id: UUID
+    let scope: HostedJobScope
+    let target: HostedJobTarget
+    let kind: HostedJobKind
+    let replacesExpiredID: UUID?
+    var body: Data?
+    var firstAttemptAt: Int64?
+    var latestAttemptAt: Int64?
+    var submissionCount = 0
+    var serverAccepted = false
+    var outcome: HostedJobOutcome?
+    var closed = false
+}
+
+/// Device-only outbox. Use one actor per app instance; no observer is started by opening it. Payloads
+/// are kept out of the main database and its snapshots. Apply in the library with an atomic job-ID
+/// marker before recording an outcome here so a kill between the two writes cannot apply twice.
+actor HostedJobStore {
+    enum Failure: Error { case conflictingBody }
+    enum Lookup { case unknownHostedJob, otherFailure }
+    enum Submission: Equatable { case started(HostedStoredJob), backoff, exhausted }
+
+    private static let retryWindow: Int64 = 7 * 86_400_000
+    private static let maximumSubmissions = 4
+    private let root: URL
+
+    init(root: URL) { self.root = root }
+
+    func prepare(scope: HostedJobScope, target: HostedJobTarget, kind: HostedJobKind, body: Data) throws -> HostedStoredJob {
+        if let existing = try first(scope: scope, matching: { $0.kind == kind && $0.target == target && $0.replacesExpiredID == nil }) {
+            if let stored = existing.body, stored != body { throw Failure.conflictingBody }
+            return existing
+        }
+        let job = HostedStoredJob(id: UUID(), scope: scope, target: target, kind: kind, replacesExpiredID: nil, body: body)
+        try save(job)
+        return job
+    }
+
+    func read(_ id: UUID, scope: HostedJobScope) throws -> HostedStoredJob? {
+        guard let job = try read(at: path(id)), job.scope == scope, job.id == id else { return nil }
+        return job
+    }
+
+    func pendingIDs(scope: HostedJobScope) throws -> [UUID] {
+        try files().compactMap { file in
+            guard let job = try read(at: file), job.scope == scope, !job.closed else { return nil }
+            return job.id
+        }
+    }
+
+    /// Writes the attempt marker before returning bytes, even if this process stops before URLSession starts.
+    /// After that boundary caller must look the job up. Only the contract-specific absence permits a replay.
+    /// Backoff is temporary; four attempts or seven days without admission is permanently exhausted.
+    func beginSubmission(_ id: UUID, scope: HostedJobScope, now: Int64, after lookup: Lookup? = nil) throws -> Submission {
+        guard now >= 0, var job = try read(id, scope: scope), job.body != nil, !job.closed, !job.serverAccepted,
+              job.outcome == nil else { return .backoff }
+        guard job.submissionCount < Self.maximumSubmissions else { return .exhausted }
+        if let first = job.firstAttemptAt {
+            guard lookup == .unknownHostedJob, let latest = job.latestAttemptAt,
+                  now >= first, now >= latest else { return .backoff }
+            guard now - first < Self.retryWindow else { return .exhausted }
+            guard now - latest >= 15_000 << max(0, job.submissionCount - 1) else { return .backoff }
+        } else if lookup != nil { return .backoff }
+        job.firstAttemptAt = job.firstAttemptAt ?? now
+        job.latestAttemptAt = now
+        job.submissionCount += 1
+        try save(job)
+        return .started(job)
+    }
+
+    func accepted(_ id: UUID, scope: HostedJobScope) throws {
+        guard var job = try read(id, scope: scope), !job.closed, !job.serverAccepted else { return }
+        job.serverAccepted = true
+        try save(job)
+    }
+
+    func recordOutcome(_ outcome: HostedJobOutcome, id: UUID, scope: HostedJobScope) throws {
+        guard var job = try read(id, scope: scope), !job.closed else { return }
+        if let recorded = job.outcome {
+            guard recorded == outcome else { throw Failure.conflictingBody }
+            return
+        }
+        job.outcome = outcome
+        job.body = nil
+        try save(job)
+    }
+
+    func close(_ id: UUID, scope: HostedJobScope) throws {
+        guard var job = try read(id, scope: scope), !job.closed else { return }
+        job.closed = true
+        job.body = nil
+        try save(job)
+    }
+
+    func replacement(for id: UUID, scope: HostedJobScope, current target: HostedJobTarget,
+                     serverState: HostedJobState, serverError: String?) throws -> HostedStoredJob? {
+        guard serverState == .expired, serverError == "result-expired",
+              let original = try read(id, scope: scope), original.target == target, original.outcome == nil else { return nil }
+        if let existing = try first(scope: scope, matching: { $0.replacesExpiredID == id }) {
+            try close(id, scope: scope)
+            return existing
+        }
+        guard !original.closed, let body = original.body,
+              var submission = try JSONSerialization.jsonObject(with: body) as? [String: Any] else { return nil }
+        submission["replaces_expired_job_id"] = id.uuidString.lowercased()
+        let newBody = try JSONSerialization.data(withJSONObject: submission, options: [.sortedKeys])
+        let result = HostedStoredJob(id: UUID(), scope: scope, target: original.target, kind: original.kind,
+                                     replacesExpiredID: id, body: newBody)
+        // The successor itself is the durable claim. If killed before closing the original, it is still discoverable.
+        try save(result)
+        try close(id, scope: scope)
+        return result
+    }
+
+    private func first(scope: HostedJobScope, matching: (HostedStoredJob) -> Bool) throws -> HostedStoredJob? {
+        for file in try files() {
+            if let job = try read(at: file), job.scope == scope, matching(job) { return job }
+        }
+        return nil
+    }
+
+    private func files() throws -> [URL] {
+        do {
+            return try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+                .filter { $0.pathExtension == "json" }
+        }
+        catch where Self.isMissing(error) { return [] }
+    }
+
+    private func read(at file: URL) throws -> HostedStoredJob? {
+        do { return try JSONDecoder().decode(HostedStoredJob.self, from: Data(contentsOf: file)) }
+        catch where Self.isMissing(error) { return nil }
+    }
+
+    private static func isMissing(_ error: any Error) -> Bool {
+        let failure = error as NSError
+        return failure.domain == NSCocoaErrorDomain &&
+            (failure.code == NSFileReadNoSuchFileError || failure.code == NSFileNoSuchFileError)
+    }
+
+    private func save(_ job: HostedStoredJob) throws {
+        try ArchiveFiles.write(JSONEncoder().encode(job), to: path(job.id))
+    }
+
+    private func path(_ id: UUID) -> URL { root.appendingPathComponent(id.uuidString.lowercased()).appendingPathExtension("json") }
+}
