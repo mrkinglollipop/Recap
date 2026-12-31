@@ -120,7 +120,7 @@ extension ArchiveHTTPTransport {
         return true
     }
     func reconcile(inFlight: [ArchiveObjectRow]) async throws {
-        await http.reconcile(inFlight, authorization: try session()?.ordinaryAccountSession.map { "Bearer " + $0.token })
+        await http.reconcile(inFlight, authorization: (try session()?.ordinaryAccountSession).map { "Bearer " + $0.token })
     }
 }
 

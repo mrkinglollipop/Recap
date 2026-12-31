@@ -104,28 +104,32 @@ enum HostedAudioStorage {
 
     /// Snapshots may predate the copy, a pending Forget, or both. Carry both independently of
     /// the segment row (including when the old phone already removed the segment).
-    struct RestoreRecords {
-        let copies: [Row]
-        let forgets: [Row]
+    struct RestoreRecords: Sendable {
+        let copies: [(origin: String, account: String, uid: String)]
+        let forgets: [(origin: String, account: String, id: String, uid: String, start: Int64, end: Int64, pending: Int)]
 
         init(_ source: Database) throws {
             copies = try source.tableExists("hosted_audio_copy")
-                ? Row.fetchAll(source, sql: "SELECT origin,account,segment_uid FROM hosted_audio_copy") : []
+                ? Row.fetchAll(source, sql: "SELECT origin,account,segment_uid FROM hosted_audio_copy").map {
+                    (origin: $0["origin"], account: $0["account"], uid: $0["segment_uid"])
+                } : []
             forgets = try source.tableExists("hosted_audio_forget")
-                ? Row.fetchAll(source, sql: "SELECT origin,account,forget_id,segment_uid,start_ms,end_ms,pending FROM hosted_audio_forget") : []
+                ? Row.fetchAll(source, sql: "SELECT origin,account,forget_id,segment_uid,start_ms,end_ms,pending FROM hosted_audio_forget").map {
+                    (origin: $0["origin"], account: $0["account"], id: $0["forget_id"], uid: $0["segment_uid"],
+                     start: $0["start_ms"], end: $0["end_ms"], pending: $0["pending"])
+                } : []
         }
     }
 
     static func carryForRestore(_ records: RestoreRecords, to destination: Database) throws {
         guard !records.copies.isEmpty || !records.forgets.isEmpty else { return }
-        for row in records.copies {
+        for copy in records.copies {
             try destination.execute(sql: "INSERT OR IGNORE INTO hosted_audio_copy VALUES(?,?,?)",
-                                    arguments: [row["origin"] as String, row["account"] as String, row["segment_uid"] as String])
+                                    arguments: [copy.origin, copy.account, copy.uid])
         }
-        for row in records.forgets {
-            let arguments: StatementArguments = [row["origin"] as String, row["account"] as String, row["forget_id"] as String,
-                                                 row["segment_uid"] as String, row["start_ms"] as Int64,
-                                                 row["end_ms"] as Int64, row["pending"] as Int]
+        for forget in records.forgets {
+            let arguments: StatementArguments = [forget.origin, forget.account, forget.id, forget.uid,
+                                                 forget.start, forget.end, forget.pending]
             try destination.execute(sql: """
                 INSERT INTO hosted_audio_forget VALUES(?,?,?,?,?,?,?)
                 ON CONFLICT(origin,account,forget_id) DO UPDATE SET pending=max(pending,excluded.pending)

@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 struct ProviderSettingsView: View {
@@ -11,7 +12,10 @@ struct ProviderSettingsView: View {
     @ObservedObject private var importModel: ImportsModel
     @ObservedObject private var importRouter = ImportURLRouter.shared
     private let account: AccountCoordinator?
-    private var hostedOnly: Bool { account?.isHostedAccount == true }
+    @State private var hostedOnly: Bool
+    private var accountSessions: AnyPublisher<AccountSession?, Never> {
+        account?.$session.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()
+    }
     private let target: SettingsTarget?
     @Environment(\.hostedCloudSettings) private var hostedCloudSettings
     @StateObject private var spending: SpendingModel
@@ -37,6 +41,7 @@ struct ProviderSettingsView: View {
         self.target = target
         let provider = settings ?? .shared
         self.account = account
+        _hostedOnly = State(initialValue: account?.isHostedAccount == true)
         self.settings = provider
         preferences = provider.defaults
         _spending = StateObject(wrappedValue: spendingModel ?? SpendingModel(settings: provider))
@@ -81,6 +86,12 @@ struct ProviderSettingsView: View {
                     .toolbar { if sizeClass == .regular { ToolbarItem(placement: .cancellationAction) { closeButton } } }
             }.id(selection)
         }
+            .onReceive(accountSessions.receive(on: DispatchQueue.main)) { _ in
+                hostedOnly = account?.isHostedAccount == true
+                if hostedOnly, let selection, [.recapInClaude, .family, .devices, .passkeys, .recoveryCode, .deleteAccount].contains(selection) {
+                    self.selection = .accountBackup
+                }
+            }
             .onChange(of: selection) { _, _ in spending.refresh(); templates.load(); server.refresh() }
             .modifier(RoutineEditingSheet(host: routineEditing))
             .modifier(SettingsSheetPresentation(host: sheetHost))

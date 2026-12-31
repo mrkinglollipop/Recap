@@ -425,6 +425,9 @@ import Combine
             ]])
             await f.restore()
             XCTAssertEqual(f.driver.phase, .readyToReopen)
+            try f.live.restoreWrite { db in
+                try db.execute(sql: "INSERT INTO hosted_audio_copy VALUES('https://cloud.example.com','hosted-fixture','uploaded-after-staging')")
+            }
             try f.live.queue.close()
             XCTAssertThrowsError(try ArchiveRestoreCutover.apply(root: f.root, session: f.session, afterStep: {
                 if $0 == interrupted { throw ArchiveRestoreError.changed }
@@ -434,7 +437,7 @@ import Combine
             defer { try? restored.queue.close() }
             try restored.queue.write { db in
                 XCTAssertEqual(try String.fetchAll(db, sql: "SELECT segment_uid FROM hosted_audio_copy ORDER BY segment_uid"),
-                               ["missing-from-snapshot", "segment-42"])
+                               ["missing-from-snapshot", "segment-42", "uploaded-after-staging"])
                 XCTAssertEqual(try String.fetchAll(db, sql: "SELECT forget_id FROM hosted_audio_forget ORDER BY forget_id"),
                                ["hosted-missing-from-snapshot-450-475", "hosted-segment-42-100-200", "pending-id"])
                 XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT pending FROM hosted_audio_forget WHERE forget_id='pending-id'"), 1)
@@ -446,6 +449,12 @@ import Combine
 
     func testUnreadablePreviousDatabaseIsPreservedWithoutBlockingRestore() async throws {
         let f = try Fixture(); defer { f.close() }
+        try f.live.restoreWrite { db in
+            try db.execute(sql: """
+                INSERT INTO hosted_audio_copy VALUES('https://cloud.example.com','hosted-fixture','only-on-previous');
+                INSERT INTO hosted_audio_forget VALUES('https://cloud.example.com','hosted-fixture','retained-id','only-on-previous',300,400,1);
+                """)
+        }
         try f.snapshot(); await f.restore()
         XCTAssertEqual(f.driver.phase, .readyToReopen)
         try f.live.queue.close()
@@ -460,6 +469,12 @@ import Combine
         let copies = try FileManager.default.contentsOfDirectory(at: recovery, includingPropertiesForKeys: nil)
         XCTAssertEqual(copies.count, 1)
         XCTAssertEqual(try Data(contentsOf: XCTUnwrap(copies.first).appendingPathComponent("recap.sqlite")), unreadable)
+        let restored = try RecapDatabase(path: old.path)
+        defer { try? restored.queue.close() }
+        try restored.queue.read { db in
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT segment_uid FROM hosted_audio_copy"), "only-on-previous")
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT forget_id FROM hosted_audio_forget"), "retained-id")
+        }
     }
 
     func testCutoverQuarantinesOldAudioSoLaunchDoesNotImportItTwice() async throws {

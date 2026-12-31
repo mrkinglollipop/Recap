@@ -229,7 +229,7 @@ private struct HostedCloudManagementSection: View {
                                 .font(.subheadline).foregroundStyle(.recapQuiet)
                         }
                         if hasUnverifiedRestore {
-                            Text("Couldn’t verify an older restore’s recording deletions. Delete Hosted Data removes any recordings still on the test server. Your iPhone library stays.")
+                            Text("Couldn’t verify an older restore’s recording deletions. Delete Hosted Data removes any recordings this account still has on the test server. Your iPhone library stays.")
                                 .font(.subheadline).foregroundStyle(.recapQuiet)
                         }
                         status
