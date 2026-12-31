@@ -132,6 +132,9 @@ actor HostedRecapRuntime {
                 try? queue.scheduleHostedPoll(hostedID: newID, until: now() + pollDelay)
             case .closed:
                 try? queue.clearHosted(hostedID: hostedID)
+            case .failed(let reason):
+                try? queue.failHosted(generation: job.generation, reason: reason ?? "hosted_failed")
+                try? queue.clearHosted(hostedID: hostedID)
             case .notFound:
                 try? queue.releaseUnsentHosted(generation: job.generation)
                 try? await jobStore.close(stored.id, scope: scope)
@@ -217,6 +220,10 @@ actor HostedRecapRuntime {
                 case .pending:
                     try? queue.scheduleHostedPoll(hostedID: id, until: now() + pollDelay)
                 case .closed:
+                    try? queue.clearHosted(hostedID: id)
+                case .failed(let reason):
+                    let generation = route?.generation ?? stored.target.version
+                    try? queue.failHosted(generation: generation, reason: reason ?? "hosted_failed")
                     try? queue.clearHosted(hostedID: id)
                 }
             } catch {

@@ -95,6 +95,26 @@ import GRDB
         XCTAssertLessThanOrEqual(body.count, 1_000_000)
     }
 
+    func testTerminalOutputTruncatedFailsTheQueueWithoutResending() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+        try sandbox.join(joinedAt: t0 - 1_000)
+        let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+        server.terminalFailure = "output-truncated"
+        _ = await sandbox.runtime.submit(job, settings: { fixture.settings })
+        XCTAssertEqual(server.putIDs.count, 1)
+        await sandbox.runtime.reconcile()
+        var rows = try fixture.jobs(conversation)
+        XCTAssertEqual(rows.map(\.state), ["failed"])
+        XCTAssertEqual(rows.map(\.error), ["output-truncated"])
+        await sandbox.runtime.reconcile()
+        XCTAssertEqual(server.putIDs.count, 1, "A cut-off hosted reply is not retried automatically.")
+        rows = try fixture.jobs(conversation)
+        XCTAssertEqual(rows.map(\.state), ["failed"])
+    }
+
     func testOlderConversationOnDeviceOnlyAndWrongHostStayWithTheEarlierPath() async throws {
         let fixture = try QueueFixture()
         let server = FakeHostedServer()
@@ -246,6 +266,7 @@ final class FakeHostedServer: AccountHTTPTransport, @unchecked Sendable {
     enum LookupBehavior { case normal, proxy404 }
     var putBehavior: PutBehavior = .normal
     var lookupBehavior: LookupBehavior = .normal
+    var terminalFailure: String?
     var putIDs: [String] = []
     var putRequests: [URLRequest] = []
     var putKinds: [String] = []
@@ -298,6 +319,10 @@ final class FakeHostedServer: AccountHTTPTransport, @unchecked Sendable {
                     if lookupBehavior == .proxy404 { return capped(request, status: 404, body: "Not Found", type: "text/html") }
                     return capped(request, status: 404, body: #"{"error":"hosted-job-not-found"}"#)
                 }
+                if let terminalFailure {
+                    jobs[id]?.state = "failed"
+                    return capped(request, status: 200, body: jobJSON(id: id, kind: job.kind, state: "failed", error: terminalFailure))
+                }
                 jobs[id]?.state = "ready"
                 return capped(request, status: 200, body: jobJSON(id: id, kind: job.kind, state: "ready"))
             }
@@ -322,8 +347,9 @@ final class FakeHostedServer: AccountHTTPTransport, @unchecked Sendable {
         extraction(items: [XItem(text: "Hosted fixture recap")])
     }
     var usageJSON = FakeHostedServer.defaultUsageJSON
-    static let defaultUsageJSON = #"{"features":["audio","recap","ask","summary"],"stop_reason":null,"request_limits":{"recap":{"max_body_bytes":1000000,"max_part_bytes":524288,"max_input_tokens":131072,"max_output_tokens":32768,"max_parts":64},"summary":{"max_body_bytes":1000000,"max_part_bytes":65536,"max_input_tokens":16384,"max_output_tokens":16384,"max_parts":1}},"audio":{"used":0,"reserved":0,"limit":216000000,"reset_at_ms":1800000000000},"recap":{"used":0,"reserved":0,"limit":300,"reset_at_ms":1800000000000},"ask":{"used":0,"reserved":0,"limit":300,"reset_at_ms":1800000000000},"summary":{"used":0,"reserved":0,"limit":400,"reset_at_ms":null}}"#
-    private func jobJSON(id: String, kind: String, state: String) -> String {
-        "{\"job\":{\"job_id\":\"\(id)\",\"kind\":\"\(kind)\",\"state\":\"\(state)\",\"part_count\":1,\"error\":null,\"expires_at_ms\":1900000000000}}"
+    static let defaultUsageJSON = #"{"features":["audio","recap","ask","summary"],"stop_reason":null,"request_limits":{"recap":{"max_body_bytes":1000000,"max_part_bytes":524288,"max_input_tokens":131072,"max_output_tokens":65536,"max_parts":64},"summary":{"max_body_bytes":1000000,"max_part_bytes":65536,"max_input_tokens":16384,"max_output_tokens":16384,"max_parts":1}},"audio":{"used":0,"reserved":0,"limit":216000000,"reset_at_ms":1800000000000},"recap":{"used":0,"reserved":0,"limit":300,"reset_at_ms":1800000000000},"ask":{"used":0,"reserved":0,"limit":300,"reset_at_ms":1800000000000},"summary":{"used":0,"reserved":0,"limit":400,"reset_at_ms":null}}"#
+    private func jobJSON(id: String, kind: String, state: String, error: String? = nil) -> String {
+        let failure = error.map { "\"\($0)\"" } ?? "null"
+        return "{\"job\":{\"job_id\":\"\(id)\",\"kind\":\"\(kind)\",\"state\":\"\(state)\",\"part_count\":1,\"error\":\(failure),\"expires_at_ms\":1900000000000}}"
     }
 }
