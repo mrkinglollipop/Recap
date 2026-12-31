@@ -47,6 +47,8 @@ extension EnvironmentValues {
 struct HostedCloudUsageScreen: View {
     @ObservedObject var model: HostedCloudUsageModel
     var changeSetup: (() -> Void)? = nil
+    /// Render tests with captured snapshots turn this off; live visits always refresh.
+    var refreshOnAppear = true
     @Environment(\.hostedCloudSettings) private var hostedContext
 
     var body: some View {
@@ -95,7 +97,7 @@ struct HostedCloudUsageScreen: View {
         .listStyle(.insetGrouped).recapGroupedList()
         .navigationTitle("Recap Cloud").navigationBarTitleDisplayMode(.inline)
         .task { if model.state == .loading { await model.refresh() } }
-        .onAppear { if hostedContext != nil { Task { await model.refresh() } } }
+        .onAppear { if refreshOnAppear { Task { await model.refresh() } } }
         .refreshable { await model.refresh() }
     }
 

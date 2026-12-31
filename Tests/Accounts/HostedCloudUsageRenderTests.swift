@@ -22,7 +22,7 @@ final class HostedCloudUsageRenderTests: XCTestCase {
         let sizeClass = scene.traitCollection.horizontalSizeClass
         for (appearance, scheme) in [("light", ColorScheme.light), ("dark", .dark)] {
             for type in [DynamicTypeSize.large, .accessibility5] {
-                let screen = NavigationStack { HostedCloudUsageScreen(model: model, changeSetup: {}) }
+                let screen = NavigationStack { HostedCloudUsageScreen(model: model, changeSetup: {}, refreshOnAppear: false) }
                     .environment(\.dynamicTypeSize, type).environment(\.colorScheme, scheme).preferredColorScheme(scheme)
                     .modifier(RecapThemeRoot())
                 try await LiveAccessibility.host(screen, size: size, sizeClass: sizeClass) { view in
