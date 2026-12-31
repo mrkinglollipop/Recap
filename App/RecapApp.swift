@@ -56,6 +56,7 @@ struct RecapApp: App {
                 .modifier(ClaudeNoticeBanner())
                 .modifier(ColdLaunchRevealModifier())
                 .modifier(RecapThemeRoot())
+                .task { await HostedCloudModel.shared?.applicationBecameActive() }
                 .onOpenURL { url in
                     if MCPRecapLink.open(url) { return }
                     if ReminderRecapLink.open(url) { return }
@@ -71,6 +72,7 @@ struct RecapApp: App {
                     if NormalLaunch.allowed { Task { await RecapSharingModel.shared?.refresh() } }
                     // CTXI1: contacts and links follow iOS Settings and the Contacts app; off, it reads nothing.
                     if NormalLaunch.allowed { ContactsSource.shared.refresh() }
+                    Task { await HostedCloudModel.shared?.applicationBecameActive() }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
                     Task { await EveningRecap.shared.refresh() }

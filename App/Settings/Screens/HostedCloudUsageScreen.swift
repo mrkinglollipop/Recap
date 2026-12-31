@@ -21,7 +21,7 @@ extension EnvironmentValues {
 }
 
 @MainActor final class HostedCloudUsageModel: ObservableObject {
-    enum State: Equatable { case loading, ready(HostedCloudUsage), unavailable }
+    enum State: Equatable { case loading, ready(HostedCloudUsage), unavailable, signedOut }
     @Published private(set) var state: State
     private let load: () async throws -> HostedCloudUsage
     private var loading = false
@@ -41,6 +41,8 @@ extension EnvironmentValues {
             state = .ready(result)
         } catch is CancellationError {
             // No stale allowance from a cancelled request.
+        } catch HostedCloudUsageClient.Failure.signedOut {
+            if !Task.isCancelled { state = .signedOut }
         } catch {
             if !Task.isCancelled { state = .unavailable }
         }
@@ -64,7 +66,7 @@ struct HostedCloudUsageScreen: View {
                     Text("Recap Cloud").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
                     Text("Free test").foregroundStyle(.recapQuiet)
                 }
-                .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
+                .padding(.horizontal, 16).listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
             }
             switch model.state {
             case .loading:
@@ -77,6 +79,17 @@ struct HostedCloudUsageScreen: View {
                             Text("Recording still works.").font(.subheadline).foregroundStyle(.recapQuiet)
                         }
                         Button("Try Again") { Task { await model.refresh() } }
+                    }
+                }
+            case .signedOut:
+                Section("This Month") {
+                    RecapRows {
+                        VStack(alignment: .leading, spacing: RecapSpacing.xSmall) {
+                            Text("Sign in again")
+                            Text("Recap Cloud is paused until you sign in again on this iPhone.")
+                                .font(.subheadline).foregroundStyle(.recapQuiet)
+                        }
+                        Button("Check Again") { Task { await model.refresh() } }
                     }
                 }
             case .ready(let usage):
@@ -317,6 +330,11 @@ struct HostedCloudHomeNotice: View {
     var body: some View {
         if case .ready(let usage) = model.state, let notice = HostedCloudUsageNotice.make(from: usage) {
             Section { HostedCloudLimitNotice(notice: notice, viewUsage: viewUsage) }
+        } else if model.state == .signedOut {
+            Section {
+                HostedCloudLimitNotice(notice: .init(title: "Sign in again",
+                    detail: "Recap Cloud is paused until you sign in again on this iPhone."), viewUsage: viewUsage)
+            }
         }
     }
 }

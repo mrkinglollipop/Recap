@@ -253,6 +253,10 @@ final class FirstRecapRoutingTests: XCTestCase {
         XCTAssertEqual(RecapWriter.writtenBy(origin: "device", model: "apple-fm"), "Written on this iPhone")
         XCTAssertNil(RecapWriter.writtenBy(origin: "cloud", model: "grok-4.7"))
         XCTAssertEqual(RecapWriter.failure(model: sonnet, attempts: 1, error: "rejected_400"), "Claude Sonnet 5.5 couldn’t write this recap: the request was refused.")
+        XCTAssertEqual(RecapWriter.failure(model: sonnet, attempts: 1, error: "hosted_too_large"),
+                       "Recap Cloud couldn’t write this recap: the conversation is too long to send.")
+        XCTAssertFalse(RecapWriter.failure(model: sonnet, attempts: 1, error: "hosted_too_large").localizedCaseInsensitiveContains("Claude"))
+        XCTAssertNil(RecapWriter.nextStep("hosted_too_large", laterRetryLeft: false))
         XCTAssertEqual(RecapWriter.failure(model: opus, attempts: 5, error: "retry;routing=1"), "Claude Opus 5.5 couldn’t write this recap after 5 tries.")
     }
 }

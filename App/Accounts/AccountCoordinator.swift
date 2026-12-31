@@ -329,6 +329,21 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
             guard attempt == generation else { try? await joinTransport.endSession(token: reply.token); throw HostedCloudJoinFailure.cancelled }
             try await accept(reply, appleUser: credential.user, transport: joinTransport, issuingOrigin: configuration.origin)
             guard let signedIn = session, signedIn.accountID == reply.accountId else { throw HostedCloudJoinFailure.unavailable }
+            do {
+                try await ensureHostedWriter(transport: joinTransport, token: reply.token, anchor: anchor)
+            } catch let failure as HostedCloudJoinFailure {
+                try? clearSession()
+                try? await joinTransport.endSession(token: reply.token)
+                throw failure
+            } catch AccountError.cancelled {
+                try? clearSession()
+                try? await joinTransport.endSession(token: reply.token)
+                throw HostedCloudJoinFailure.cancelled
+            } catch {
+                try? clearSession()
+                try? await joinTransport.endSession(token: reply.token)
+                throw HostedCloudJoinFailure.unavailable
+            }
             let membership = HostedCloudMembership(origin: configuration.origin, session: signedIn,
                                                    joinedAt: Int64(now().timeIntervalSince1970 * 1000), active: true)
             do { try hostedMembership.save(membership) }
@@ -347,6 +362,20 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
         } catch {
             throw HostedCloudJoinFailure.unavailable
         }
+    }
+
+    /// Hosted jobs require this session to be the account writer. A newly created account already is;
+    /// an existing Recap account on another phone is moved only after fresh Apple proof shown to the person.
+    private func ensureHostedWriter(transport: any AccountTransport, token: String, anchor: UIWindow) async throws {
+        guard let writer = transport as? any AccountWriterTransport else { return }
+        let overview = try await writer.overview(token: token)
+        guard !overview.writer else { return }
+        let nonce = try await writer.proofNonce(token: token)
+        guard nonce.expiresAt > Int64(now().timeIntervalSince1970 * 1000) else { throw AccountError.expiredNonce }
+        let credential = try await apple.authorize(nonce: nonce.nonce, anchor: anchor)
+        guard nonce.expiresAt > Int64(now().timeIntervalSince1970 * 1000) else { throw AccountError.expiredNonce }
+        try await writer.proveWithApple(AppleProofBody(identityToken: credential.identityToken, nonce: nonce.nonce, user: credential.user), token: token)
+        try await writer.claimWriter(token: token)
     }
 
     private func accept(_ reply: AppleSignInReply, appleUser: String, transport: (any AccountTransport)? = nil,

@@ -266,6 +266,7 @@ actor ProcessingTransport {
         }
         guard !deleted else { return }
         if !recovered {
+            if hostedRecaps == nil { try queue.releaseUnconfiguredHosted() }
             try queue.recover(settings: settings)
             recovered = true
         }

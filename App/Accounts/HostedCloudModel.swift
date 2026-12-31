@@ -20,7 +20,7 @@ import Combine
     private let account: AccountCoordinator
 
     init(configuration: HostedCloudConfiguration, store: HostedCloudMembershipStore = HostedCloudMembershipStore(),
-         account: AccountCoordinator) {
+         account: AccountCoordinator, deletion: HostedDeletionModel? = nil) {
         self.configuration = configuration; self.store = store; self.account = account
         let initial = try? store.read()
         membership = initial
@@ -32,8 +32,8 @@ import Combine
                                                             onDeviceOnly: account.onDeviceOnlyEnabled())
         }
         usage = HostedCloudUsageModel(load: loader)
-        deletion = HostedDeletionModel(membershipStore: store)
-        deletion.membershipChanged = { [weak self] in self?.reload() }
+        self.deletion = deletion ?? HostedDeletionModel(membershipStore: store)
+        self.deletion.membershipChanged = { [weak self] in self?.reload() }
     }
 
     var isConfigured: Bool { true }
@@ -47,6 +47,14 @@ import Combine
         #if os(iOS)
         ProcessingRuntime.shared()?.kick()
         #endif
+    }
+
+    /// A saved deletion receipt is checked at launch and whenever the app becomes active again,
+    /// so a finished deletion never waits for the usage screen to open. Active usage also refreshes
+    /// so a lost sign-in shows "Sign in again" on Home without opening the usage screen.
+    func applicationBecameActive() async {
+        if isActive { await usage.refresh() }
+        await deletion.refresh()
     }
 
     /// Leaving stops hosted routing immediately. Nothing in the library, account or personal keys is changed.

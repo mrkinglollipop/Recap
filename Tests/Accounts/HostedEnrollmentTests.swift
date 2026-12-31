@@ -4,6 +4,34 @@ import Security
 @testable import Recap
 import XCTest
 
+@MainActor final class FakeHostedWriterTransport: AccountTransport, AccountWriterTransport {
+    var writer = true
+    var created = true
+    var overviews: [String] = []
+    var claims: [String] = []
+    var proofs: [AppleProofBody] = []
+    func nonce() async throws -> AppleNonce { AppleNonce(nonce: "fixture-raw-nonce", expiresAt: 9_999_999_999_999) }
+    func signIn(_ body: AppleSignInBody) async throws -> AppleSignInReply {
+        AppleSignInReply(token: "fixture-session", accountId: "fixture-account", created: created)
+    }
+    func endSession(token: String) async throws {}
+    func overview(token: String) async throws -> AccountOverview {
+        overviews.append(token)
+        return AccountOverview(accountId: "fixture-account", writer: writer,
+                               deletion: AccountDeletionState(requestedAt: nil, scheduledFor: nil, reason: nil), events: [])
+    }
+    func acknowledgeEvents(upTo: Int64, token: String) async throws {}
+    func sessions(token: String) async throws -> [AccountSessionInfo] { [] }
+    func endOtherSession(id: String, token: String) async throws {}
+    func connections(token: String) async throws -> [AccountConnection] { [] }
+    func revokeConnection(id: String, token: String) async throws {}
+    func proofNonce(token: String) async throws -> AppleNonce {
+        AppleNonce(nonce: "fixture-proof-nonce", expiresAt: 9_999_999_999_999)
+    }
+    func proveWithApple(_ body: AppleProofBody, token: String) async throws { proofs.append(body) }
+    func claimWriter(token: String) async throws { claims.append(token); writer = true }
+}
+
 @MainActor final class HostedEnrollmentTests: XCTestCase {
     private let info: [String: Any] = [
         "RecapHostedURL": "https://cloud.example.com",
@@ -131,6 +159,41 @@ import XCTest
                 }
             }
         }
+    }
+
+    func testJoiningAnExistingAccountClaimsWriterWithFreshProof() async throws {
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
+        let db = try RecapDatabase(path: ":memory:")
+        let items = FakeArchiveSecItems(), remote = FakeAccountTransport(), apple = FakeAccountApple()
+        let hosted = FakeHostedWriterTransport()
+        hosted.writer = false
+        let model = AccountCoordinator(database: db, sessions: AccountSessionStore(items: items),
+                                       profileKeys: KeychainStore(secItems: items), transport: remote, apple: apple,
+                                       defaults: UserDefaults(suiteName: "hosted-" + UUID().uuidString)!,
+                                       hostedMembership: HostedCloudMembershipStore(items: items),
+                                       hostedTransport: { _ in hosted })
+        _ = try await model.joinHosted(code: "Fixture-Code", anchor: UIWindow(), configuration: configuration)
+        XCTAssertEqual(hosted.overviews, ["fixture-session"])
+        XCTAssertEqual(hosted.claims, ["fixture-session"])
+        XCTAssertEqual(hosted.proofs, [AppleProofBody(identityToken: "fixture-identity", nonce: "fixture-proof-nonce", user: "fixture-sub")])
+        XCTAssertEqual(apple.authorizations, 2, "Signing in plus fresh Apple proof before taking over as main phone.")
+        XCTAssertTrue(try XCTUnwrap(HostedCloudMembershipStore(items: items).read()).active)
+    }
+
+    func testJoiningANewAccountThatIsAlreadyWriterSkipsTheSecondProof() async throws {
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
+        let db = try RecapDatabase(path: ":memory:")
+        let items = FakeArchiveSecItems(), remote = FakeAccountTransport(), apple = FakeAccountApple()
+        let hosted = FakeHostedWriterTransport()
+        let model = AccountCoordinator(database: db, sessions: AccountSessionStore(items: items),
+                                       profileKeys: KeychainStore(secItems: items), transport: remote, apple: apple,
+                                       defaults: UserDefaults(suiteName: "hosted-" + UUID().uuidString)!,
+                                       hostedMembership: HostedCloudMembershipStore(items: items),
+                                       hostedTransport: { _ in hosted })
+        _ = try await model.joinHosted(code: "Fixture-Code", anchor: UIWindow(), configuration: configuration)
+        XCTAssertEqual(hosted.overviews, ["fixture-session"])
+        XCTAssertTrue(hosted.claims.isEmpty)
+        XCTAssertEqual(apple.authorizations, 1)
     }
 
     func testSigningOutAHostedSessionRevokesItAtTheHostedOrigin() async throws {

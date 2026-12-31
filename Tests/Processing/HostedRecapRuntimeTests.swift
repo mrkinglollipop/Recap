@@ -1,5 +1,6 @@
 import XCTest
 import GRDB
+import Security
 @testable import Recap
 
 /// End-to-end phone-side hosted submission against a fake relay. No real hostname or credential is used.
@@ -479,7 +480,7 @@ import GRDB
         let server = FakeHostedServer()
         let sandbox = try Sandbox(fixture: fixture, server: server)
         let first = try fixture.conversation([("The first hosted talk", t0, t0 + 5_000)])
-        let queued = try fixture.conversation([("A later hosted talk", t0 + 10_000, t0 + 15_000)])
+        let queued = try fixture.conversation([("A later hosted talk", t0 + 300_000, t0 + 305_000)])
         try sandbox.join(joinedAt: t0 - 1_000)
         let sent = try XCTUnwrap(try fixture.jobs(first).first)
         _ = await sandbox.runtime.submit(sent, settings: { fixture.settings })
@@ -662,6 +663,7 @@ import GRDB
     @MainActor private final class Sandbox {
         let configuration: HostedCloudConfiguration
         let membership: HostedCloudMembershipStore
+        let items: FakeArchiveSecItems
         let jobs: HostedJobStore
         let jobRoot: URL
         let runtime: HostedRecapRuntime
@@ -669,7 +671,9 @@ import GRDB
         init(fixture: QueueFixture, server: FakeHostedServer, onDisk: Bool = false) throws {
             configuration = try XCTUnwrap(HostedCloudConfiguration(info: [
                 "RecapHostedURL": "https://cloud.example.com", "RecapHostedProcessingDisclosure": "Synthetic disclosure.", "RecapSignInWithApple": true]))
-            membership = HostedCloudMembershipStore(items: FakeArchiveSecItems())
+            let items = FakeArchiveSecItems()
+            self.items = items
+            membership = HostedCloudMembershipStore(items: items)
             jobRoot = FileManager.default.temporaryDirectory.appendingPathComponent("hosted-jobs-\(UUID().uuidString)", isDirectory: true)
             jobs = HostedJobStore(root: jobRoot)
             self.fixture = fixture
@@ -685,12 +689,21 @@ import GRDB
     }
 }
 
+struct NoProviderKeys: ProviderKeyStoring {
+    func save(_ key: String, for provider: ProcessingProvider) throws {}
+    func read(for provider: ProcessingProvider) throws -> String? { nil }
+    func contains(_ provider: ProcessingProvider) throws -> Bool { false }
+    func delete(for provider: ProcessingProvider) throws {}
+}
+
 final class FakeHostedServer: AccountHTTPTransport, @unchecked Sendable {
     enum PutBehavior { case normal, storeThenLoseReply, loseWithoutAdmission }
     enum LookupBehavior { case normal, proxy404 }
     var putBehavior: PutBehavior = .normal
     var lookupBehavior: LookupBehavior = .normal
     var terminalFailure: String?
+    var terminalExpired: String?
+    var putRefusal: (status: Int, code: String)?
     var invalidResult = false
     var transientFailure: String?
     var putIDs: [String] = []
@@ -723,6 +736,9 @@ final class FakeHostedServer: AccountHTTPTransport, @unchecked Sendable {
                 let object = try JSONSerialization.jsonObject(with: body) as? [String: Any]
                 let kind = object?["kind"] as? String ?? ""
                 putKinds.append(kind)
+                if let refusal = putRefusal {
+                    return capped(request, status: refusal.status, body: "{\"error\":\"\(refusal.code)\"}")
+                }
                 switch putBehavior {
                 case .loseWithoutAdmission:
                     putBehavior = .normal
@@ -748,6 +764,10 @@ final class FakeHostedServer: AccountHTTPTransport, @unchecked Sendable {
                 if let terminalFailure {
                     jobs[id]?.state = "failed"
                     return capped(request, status: 200, body: jobJSON(id: id, kind: job.kind, state: "failed", error: terminalFailure))
+                }
+                if let terminalExpired {
+                    jobs[id]?.state = "expired"
+                    return capped(request, status: 200, body: jobJSON(id: id, kind: job.kind, state: "expired", error: terminalExpired))
                 }
                 if let transientFailure {
                     self.transientFailure = nil
