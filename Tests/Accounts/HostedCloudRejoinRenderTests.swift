@@ -118,6 +118,8 @@ final class HostedCloudRejoinRenderTests: XCTestCase {
                 attach(view, name: "rejoin-deleted-\(appearance)")
                 let invite = try await LiveAccessibility.reveal("Have an invitation?", in: view)
                 XCTAssertTrue(try XCTUnwrap(invite).isButton)
+                XCTAssertNil(LiveAccessibility.revealed(in: view) { $0.label == "This Month" && $0.isHeader })
+                XCTAssertNil(LiveAccessibility.revealed(in: view) { $0.label == "Change Setup" && $0.isButton })
             }
         }
     }
