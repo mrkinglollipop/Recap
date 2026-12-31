@@ -116,6 +116,30 @@ def reserve_parts(conn, config, account, feature, operation, *, units, costs, no
     return tuple(new)
 
 
+def reserve_audio_part(conn, config, account, operation, *, part, ceiling, now_ms):
+    """Reserve one extra cloud-speech attempt's ceiling for an already admitted audio job."""
+    if type(part) is not int or part < 1 or type(ceiling) is not int or ceiling < 1:
+        raise ValueError('Invalid hosted spend part.')
+    if enrolled_at(conn, account) is None:
+        raise not_found()
+    prior = conn.execute("SELECT state FROM hosted_usage_reservation WHERE account_id=? AND feature='audio' "
+                         'AND operation_id=?', (account, operation)).fetchone()
+    if prior is None:
+        raise not_found()
+    if conn.execute('SELECT 1 FROM hosted_spend_reservation WHERE account_id=? AND feature=? '
+                    'AND operation_id=? AND part=?', (account, 'audio', operation, part)).fetchone():
+        raise Failure(409, 'idempotency-conflict')
+    if not config.hosted_enabled:
+        raise Failure(503, 'hosted-disabled')
+    spent, held = _spend(conn)
+    if spent + held >= config.hosted_budget_microusd or spent + held + ceiling > config.hosted_budget_microusd:
+        raise Failure(503, 'spending-paused')
+    conn.execute("INSERT INTO hosted_spend_reservation(account_id,feature,operation_id,part,ceiling_microusd) "
+                 "VALUES (?,?,?,?,?)", (account, 'audio', operation, part, ceiling))
+    conn.execute('UPDATE hosted_spend_total SET reserved_microusd=reserved_microusd+? WHERE one=1', (ceiling,))
+    return True
+
+
 def settle_usage(conn, account, feature, operation, *, applied):
     """Count the received result, or refund the unit without touching the spending ledger."""
     state = 'received' if applied else 'refunded'

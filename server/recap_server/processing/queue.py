@@ -46,10 +46,11 @@ STATES = OPEN + TERMINAL
 KINDS = ('process', 'improve')
 RELEASE_REASONS = ('unreachable', 'lease-expired', 'failed', 'mode-change')
 AUDIO_ERRORS = ('audio-unreadable', 'unsupported-codec')
-ERRORS = AUDIO_ERRORS + ('stuck', 'cancelled', 'clock-mismatch')  # `clock-mismatch`: additive (1.4)
+ERRORS = AUDIO_ERRORS + ('stuck', 'cancelled', 'clock-mismatch', 'audio-too-long')  # additive codes
 
 _JOB_COLUMNS = ('job_id, account_id, segment_uid, upload_id, generation, kind, state, error, attempts_audio, '
-                'attempts_other, not_before, lease_expires_at, heartbeat_at, created_at, started_at, finished_at')
+                'attempts_other, not_before, lease_expires_at, heartbeat_at, created_at, started_at, finished_at, '
+                'hosted_pause_error, hosted_pause_reset_at')
 _JOB_FIELDS = [name.strip() for name in _JOB_COLUMNS.split(',')]
 
 
@@ -93,6 +94,8 @@ def view(job):
            'error': job['error'], 'lease_expires_at': job['lease_expires_at']}
     if job['state'] in RUNNABLE:
         out['retry_at'] = job['not_before'] if job['not_before'] else None
+    if job['hosted_pause_error'] is not None:
+        out['hosted_pause'] = {'error': job['hosted_pause_error'], 'reset_at_ms': job['hosted_pause_reset_at']}
     return out
 
 
@@ -102,6 +105,14 @@ def _event(conn, account_id, job_id, state, now_ms):
                        (account_id,)).fetchone()[0]
     conn.execute('INSERT INTO processing_job_event(account_id, seq, job_id, state, at) VALUES (?, ?, ?, ?, ?)',
                  (account_id, seq, job_id, state, now_ms))
+    row = conn.execute('SELECT storage_account_id FROM hosted_enrollment WHERE account_id = ?',
+                       (account_id,)).fetchone()
+    if row is not None and row[0] is not None:
+        scope = row[0]
+        mirrored = conn.execute('SELECT coalesce(max(seq), 0) + 1 FROM processing_job_event WHERE account_id = ?',
+                                (scope,)).fetchone()[0]
+        conn.execute('INSERT INTO processing_job_event(account_id, seq, job_id, state, at) VALUES (?, ?, ?, ?, ?)',
+                     (scope, mirrored, job_id, state, now_ms))
     return seq
 
 
@@ -109,6 +120,9 @@ def _move(conn, account_id, job_id, state, now_ms, *, expect=OPEN, error=None, f
     """One guarded state change and its event. False (and nothing written) when the job is not in `expect`."""
     sets = ['state = ?', 'error = ?'] + [name + ' = ?' for name in columns]
     values = [state, error] + list(columns.values())
+    if state != 'retry_wait' or 'hosted_pause_error' not in columns:
+        sets += ['hosted_pause_error = ?', 'hosted_pause_reset_at = ?']
+        values += [None, None]
     if finished:
         sets.append('finished_at = ?')
         values.append(now_ms)
@@ -169,7 +183,8 @@ def release(conn, account_id, job_id, reason, now_ms):
     - `released`: the job is now `released` (or already was, or had already ended `failed` or `cancelled`: taking
       back a job the server no longer works on is a no-op). The worker can no longer start it or store its result.
     Any other reason (`unreachable`, `failed`, `mode-change`) releases a running job at once: the phone is already
-    processing, or the owner chose This iPhone only."""
+    processing, or the owner chose This iPhone only. A `failed` release cannot take back a job held in a hosted pause:
+    older fallback clients release every `retry_wait` job automatically, which must not abandon hosted audio."""
     if reason not in RELEASE_REASONS:
         raise ValueError('unknown release reason')
     job = get(conn, account_id, job_id)
@@ -179,6 +194,8 @@ def release(conn, account_id, job_id, reason, now_ms):
         return 'done', job
     if job['state'] in TERMINAL:
         return 'released', job
+    if job['hosted_pause_error'] is not None and reason == 'failed':
+        return 'leased', job
     if job['state'] == 'running' and reason == 'lease-expired' and job['lease_expires_at'] > now_ms:
         return 'leased', job
     _move(conn, account_id, job_id, 'released', now_ms, finished=True)
@@ -364,6 +381,26 @@ def charge_other(conn, account_id, job_id, now_ms):
     return _state(conn, account_id, job_id)
 
 
+HOSTED_PAUSE_ERRORS = ('quota-exceeded', 'hosted-disabled', 'spending-paused')
+HOSTED_RECHECK_MS = 5 * MINUTE_MS
+
+
+def hosted_pause(conn, account_id, job_id, error, reset_at_ms, now_ms):
+    """A hosted audio stop moves a running job to retry_wait with additive pause metadata; audio stays intact."""
+    if error not in HOSTED_PAUSE_ERRORS:
+        raise ValueError('unknown hosted pause code')
+    job = get(conn, account_id, job_id)
+    if job is None or job['state'] != 'running':
+        return _state(conn, account_id, job_id)
+    if reset_at_ms is not None and type(reset_at_ms) is not int:
+        raise ValueError('reset_at_ms')
+    wait = reset_at_ms if reset_at_ms is not None else now_ms + HOSTED_RECHECK_MS
+    _move(conn, account_id, job_id, 'retry_wait', now_ms, expect=('running',), error=error,
+          not_before=max(now_ms, wait), heartbeat_at=None, hosted_pause_error=error,
+          hosted_pause_reset_at=reset_at_ms)
+    return _state(conn, account_id, job_id)
+
+
 def fail_job(conn, account_id, job_id, code, now_ms):
     """`failed` at once with `code` (`clock-mismatch`: the reader's span differs from the upload manifest, found
     before any model ran)."""
@@ -400,13 +437,16 @@ def requeue(conn, account_id, job_id, now_ms):
         return 'done', job
     if job['state'] not in RUNNABLE:
         return 'ended', job
+    if job['hosted_pause_error'] is not None and job['hosted_pause_reset_at'] is not None \
+            and job['hosted_pause_reset_at'] > now_ms:
+        return 'requeued', job  # cannot run before the pause resets
     _move(conn, account_id, job_id, 'queued', now_ms, expect=RUNNABLE, not_before=now_ms)
     return 'requeued', get(conn, account_id, job_id)
 
 
 # -- What the phone reads (2.5). -----------------------------------------------------------------------------------
 
-def events(conn, account_id, after, limit):
+def events(conn, account_id, after, limit, *, fallback_account=None):
     """`(jobs, cursor, more)`: the account's jobs that changed after `after`, one entry per job at its last change in
     this page, with its current state. `cursor` is the last `seq` read."""
     rows = conn.execute('SELECT seq, job_id FROM processing_job_event WHERE account_id = ? AND seq > ? '
@@ -419,6 +459,8 @@ def events(conn, account_id, after, limit):
     jobs = []
     for job_id, seq in sorted(last_seq.items(), key=lambda item: item[1]):
         job = get(conn, account_id, job_id)
+        if job is None and fallback_account is not None:
+            job = get(conn, fallback_account, job_id)
         if job is not None:
             jobs.append({**view(job), 'seq': seq})
     return jobs, (rows[-1][0] if rows else after), more

@@ -274,7 +274,7 @@ def _identities(conn, vault, account_id, people, now_ms):
     """Everyone a print can be matched to: `{identity: entry}` where identity is ('person', key), ('voice', id) or
     ('other', profile key) for a voice the phone set aside as not a person. Each entry lists its prints."""
     found = {}
-    for _key, doc in voices._each_document(conn, vault, account_id):
+    for _target, _key, doc in voices.documents(conn, vault, account_id):
         profile = voices.Profile.from_document(doc)
         if profile.centroid is None:
             continue
@@ -538,7 +538,7 @@ def register_phone_routes(app, ctx):
 
 
 def owners(conn, vault, account_id):
-    return {doc['person_key'] for _key, doc in voices._each_document(conn, vault, account_id)
+    return {doc['person_key'] for _target, _key, doc in voices.documents(conn, vault, account_id)
             if doc.get('is_self') and doc.get('person_key') is not None}
 
 
@@ -546,7 +546,7 @@ def listing(conn, vault, account_id, people, recap, now_ms):
     """People of this account with a voice: pendant prints and named Footnote voices. `recap` is
     `{person id: (conversations, last conversation ms)}` from the mirror."""
     rows = {}
-    for _key, doc in voices._each_document(conn, vault, account_id):
+    for _target, _key, doc in voices.documents(conn, vault, account_id):
         person = doc.get('person_key')
         if doc['kind'] != 'person' or person not in people or doc.get('centroid') is None:
             continue

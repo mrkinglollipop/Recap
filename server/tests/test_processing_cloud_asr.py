@@ -473,3 +473,14 @@ def test_the_thresholds():
     assert not cloud_asr.fuller(30, 20) and not cloud_asr.fuller(19, 10)
     assert cloud_asr.sound_seconds(_span(sound_until=12.0)) == pytest.approx(12.0, abs=0.1)
     assert cloud_asr.sound_seconds(_span(sound_until=0.0)) == 0.0
+
+def test_a_dispatched_cloud_failure_leaves_the_job_cost_unknown():
+    class Failing:
+        def transcribe(self, _audio, _seconds):
+            raise TimeoutError('synthetic timeout after dispatch')
+
+    local = _Local()
+    speech = cloud_asr.CloudSpeech(local, cloud_asr.Settings(), client=Failing(), prepare=lambda _s: b'')
+    tokens = speech.transcribe(_span(seconds=1))
+    assert tokens and local.calls == 1
+    assert speech.cost_known is False and speech.cost_usd == 0.0
