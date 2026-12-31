@@ -96,6 +96,47 @@ struct RollupInputBuilder {
     var estimateTokens: (String) -> Int = { ($0.utf8.count + 2) / 3 }
     static let tokenLimit = ExtractionInputBuilder.tokenLimit
 
+    /// Hosted summaries have one small request. Shorten text fields first but keep every ref,
+    /// then trim the oldest items and notes until the rendered input fits the supplied check.
+    func fitting(_ material: Material, timeZone: TimeZone, template: String?, fits: (String) -> Bool) -> (material: Material, input: String)? {
+        let full = render(material, timeZone: timeZone, template: template)
+        if fits(full) { return (material, full) }
+        for limit in [400, 240, 140, 80, 40, 20] {
+            let shortened = shortened(material, limit: limit)
+            let text = render(shortened, timeZone: timeZone, template: template)
+            if fits(text) { return (shortened, text) }
+        }
+        var items = material.items
+        var notes = material.conversations
+        while !items.isEmpty || !notes.isEmpty {
+            if !items.isEmpty {
+                items.removeFirst(max(1, items.count / 4))
+            } else {
+                notes.removeFirst(max(1, notes.count / 4))
+            }
+            let candidate = Material(kind: material.kind, key: material.key, days: material.days, items: items, conversations: notes)
+            let text = render(candidate, timeZone: timeZone, template: template)
+            if fits(text) { return (candidate, text) }
+        }
+        return nil
+    }
+
+    private func shortened(_ material: Material, limit: Int) -> Material {
+        func cut(_ text: String) -> String { text.count > limit ? String(text.prefix(limit)) : text }
+        let items = material.items.map { item in
+            ItemLine(id: item.id, kind: item.kind, text: cut(item.text), personID: item.personID, person: cut(item.person),
+                     threadID: item.threadID, thread: cut(item.thread), conversationID: item.conversationID,
+                     conversationTitle: cut(item.conversationTitle), conversationStart: item.conversationStart,
+                     ownerState: item.ownerState, runID: item.runID, sources: item.sources,
+                     said: item.said, tentative: item.tentative, lowConfidence: item.lowConfidence)
+        }
+        let notes = material.conversations.map { note in
+            ConversationNote(id: note.id, startTime: note.startTime, endTime: note.endTime, day: note.day,
+                             title: cut(note.title), gist: cut(note.gist), runID: note.runID)
+        }
+        return Material(kind: material.kind, key: material.key, days: material.days, items: items, conversations: notes)
+    }
+
     /// Reads the scope's material on the caller's connection (the request transaction). Nil for
     /// a key that is not a day or an ISO week.
     static func collect(_ db: Database, key: String, timeZone: TimeZone) throws -> Material? {

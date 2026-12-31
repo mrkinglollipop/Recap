@@ -80,6 +80,12 @@ final class HostedCloudUsageTests: XCTestCase {
         XCTAssertTrue(http.requests.isEmpty)
     }
 
+    @MainActor func testSignedOutUsageShowsSignInAgain() async {
+        let model = HostedCloudUsageModel { throw HostedCloudUsageClient.Failure.signedOut }
+        await model.refresh()
+        XCTAssertEqual(model.state, .signedOut)
+    }
+
     private func hostedConfiguration(address: String = "https://cloud.example.com") throws -> HostedCloudConfiguration {
         try XCTUnwrap(HostedCloudConfiguration(info: ["RecapHostedURL": address, "RecapHostedProcessingDisclosure": "Fixture",
                                                       "RecapSignInWithApple": true]))

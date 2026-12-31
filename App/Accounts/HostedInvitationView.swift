@@ -95,6 +95,7 @@ struct HostedInvitationView: View {
             Section {
                 RecapRows {
                     term("About one month free", detail: "Nothing is charged during the test.")
+                    term("Your main phone", detail: "If you already use Recap on another phone, joining makes this one your main Recap Cloud phone.")
                     term("About $19 a month later", detail: "Only if you choose to subscribe.")
                 }
             }
@@ -153,6 +154,7 @@ struct HostedInvitationView: View {
                 Text(title).font(.largeTitle.bold()).accessibilityAddTraits(.isHeader).accessibilityFocused($focusHeading)
                 Text(detail).foregroundStyle(.recapQuiet)
             }
+            .padding(.horizontal, 16)
             .listRowInsets(EdgeInsets())
             .listRowBackground(Color.clear)
         }
@@ -167,7 +169,9 @@ struct HostedInvitationView: View {
 
     private func primary(_ title: LocalizedStringKey, action: @escaping () -> Void) -> some View {
         Section {
-            Button(action: action) { Text(title).frame(maxWidth: .infinity, minHeight: RecapStyle.minimumTapTarget) }
+            Button(action: action) {
+                Text(title).frame(maxWidth: .infinity, minHeight: RecapStyle.minimumTapTarget).foregroundStyle(.white)
+            }
                 .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).controlSize(.large)
                 .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
         }

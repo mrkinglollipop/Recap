@@ -45,23 +45,40 @@ actor HostedRecapRuntime {
         self.jobStore = jobStore; self.http = http; self.now = now; self.onDeviceOnly = onDeviceOnly
     }
 
+    private enum MembershipRead { case present(HostedCloudMembership), absent, failed }
+
+    private func membershipState() -> MembershipRead {
+        do {
+            guard let membership = try membershipStore.read(), membership.origin == configuration.origin else { return .absent }
+            return .present(membership)
+        } catch { return .failed }
+    }
+
     private func currentMembership() -> HostedCloudMembership? {
-        guard let membership = try? membershipStore.read(), membership.origin == configuration.origin else { return nil }
-        return membership
+        if case .present(let membership) = membershipState() { return membership }
+        return nil
     }
 
     /// True when hosted routing is responsible for this queued job. It must not fall back to a personal key
     /// while membership is active, even if the relay is offline or a limit is currently paused.
     func owns(_ job: ProcessingQueue.Job) -> Bool {
-        guard let membership = currentMembership(), membership.active,
-              !onDeviceOnly(), job.desired, job.state == "queued",
+        guard !onDeviceOnly(), job.desired, job.state == "queued",
               ["extract", "day", "week"].contains(job.kind), job.reason != "ask" else { return false }
-        do {
-            guard try !queue.isKeptPrivate(job) else { return false }
-            return try queue.store.database.queue.read { db in
-                try Self.eligible(db, job, membership: membership, queue: queue, onDeviceOnly: false)
-            }
-        } catch { return false }
+        switch membershipState() {
+        case .failed:
+            // A locked Keychain is not proof the membership was deleted; keep ownership to avoid paying twice.
+            return (try? !queue.isKeptPrivate(job)) ?? false
+        case .absent:
+            return false
+        case .present(let membership):
+            guard membership.active else { return false }
+            do {
+                guard try !queue.isKeptPrivate(job) else { return false }
+                return try queue.store.database.queue.read { db in
+                    try Self.eligible(db, job, membership: membership, queue: queue, onDeviceOnly: false)
+                }
+            } catch { return false }
+        }
     }
 
     static func eligible(_ db: Database, _ job: ProcessingQueue.Job, membership: HostedCloudMembership,
@@ -83,17 +100,26 @@ actor HostedRecapRuntime {
         return !starts.isEmpty && starts.allSatisfy { $0 > membership.joinedAt }
     }
 
-    private func readUsage(_ membership: HostedCloudMembership) async -> HostedCloudUsage? {
+    private enum UsageRead { case usage(HostedCloudUsage), signedOut, unavailable }
+
+    private func readUsage(_ membership: HostedCloudMembership) async -> UsageRead {
         do {
-            return try await HostedCloudUsageClient(http: http).read(configuration: configuration, membership: membership,
-                                                                     onDeviceOnly: false)
-        } catch { return nil }
+            return .usage(try await HostedCloudUsageClient(http: http).read(configuration: configuration, membership: membership,
+                                                                             onDeviceOnly: false))
+        } catch HostedCloudUsageClient.Failure.signedOut {
+            return .signedOut
+        } catch { return .unavailable }
     }
 
     /// Called by the processing transport for one picked hosted job. True means this path owns the job now,
     /// including when it stays queued for a paused limit or an unavailable relay.
     func submit(_ picked: ProcessingQueue.Job, settings: (() -> ConversationBuilder.JobSettings)?) async -> Bool {
-        guard let membership = currentMembership(), membership.active, !onDeviceOnly() else { return false }
+        let read = membershipState()
+        if case .failed = read {
+            try? queue.deferHosted(generation: picked.generation, until: now() + retryDelay)
+            return true
+        }
+        guard case .present(let membership) = read, membership.active, !onDeviceOnly() else { return false }
         do {
             let eligible = try await queue.store.database.queue.read { db in
                 try Self.eligible(db, picked, membership: membership, queue: queue, onDeviceOnly: onDeviceOnly())
@@ -104,7 +130,14 @@ actor HostedRecapRuntime {
             return false
         }
         let feature: HostedCloudFeature = picked.kind == "extract" ? .recap : .summary
-        guard let usage = await readUsage(membership) else {
+        let usage: HostedCloudUsage
+        switch await readUsage(membership) {
+        case .usage(let value): usage = value
+        case .signedOut:
+            lastFailure = "usage signed out"
+            try? queue.deferHosted(generation: picked.generation, until: now() + 3_600_000)
+            return true
+        case .unavailable:
             lastFailure = "usage unavailable"
             try? queue.deferHosted(generation: picked.generation, until: now() + retryDelay)
             return true
@@ -236,7 +269,9 @@ actor HostedRecapRuntime {
     /// At every wake, recover any reservation first, then follow its original ID. A per-job lock is implicit
     /// in this actor; a task cancelled by iOS stops before a new ID could ever be minted.
     func reconcile() async {
-        guard let membership = currentMembership() else {
+        let read = membershipState()
+        if case .failed = read { return }
+        guard case .present(let membership) = read else {
             // Hosted enrollment was deleted (or this build no longer points at it): give any local rows back
             // to the phone's ordinary path and close the device outbox. Nothing is sent hosted again.
             try? queue.clearHostedWaits()
@@ -268,7 +303,7 @@ actor HostedRecapRuntime {
                     if let failure = stored.terminalFailure {
                         try? queue.failHosted(generation: route.generation, reason: failure)
                     } else {
-                        try? queue.releaseUnsentHosted(generation: route.generation)
+                        try? queue.settleClosedHosted(generation: route.generation)
                     }
                     try? queue.clearHosted(hostedID: route.id)
                     continue

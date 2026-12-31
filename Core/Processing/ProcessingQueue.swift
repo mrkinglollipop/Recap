@@ -1034,6 +1034,26 @@ final class ProcessingQueue {
         }
     }
 
+    /// A build without a hosted address has no hosted runtime to finish these rows; return them to the ordinary path.
+    func releaseUnconfiguredHosted() throws {
+        let stamp = now()
+        try store.database.queue.write { db in
+            let generations = try String.fetchAll(db, sql: "SELECT value FROM setting WHERE key LIKE 'hosted.current.%'")
+            for generation in generations {
+                for job in try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? AND part<=parts AND state IN ('sending','queued') ORDER BY part",
+                                            arguments: [generation]).map(Job.init) {
+                    try closeOpenHostedAttempts(db, jobID: job.id, at: stamp)
+                    try db.execute(sql: """
+                        UPDATE job SET state='queued', error=NULL, request_body=NULL, source_map=NULL,
+                          response_body=NULL, output_cap=NULL, next_attempt_at=MIN(next_attempt_at,?), updated_at=?
+                        WHERE id=? AND state IN ('sending','queued')
+                        """, arguments: [stamp, stamp, job.id])
+                }
+            }
+            try db.execute(sql: "DELETE FROM setting WHERE key LIKE 'hosted.current.%' OR key LIKE 'hosted.id.%' OR key LIKE 'hosted.wait.%'")
+        }
+    }
+
     /// Leaving, deletion or On-Device Only clears hosted delay markers so queued work can run again.
     func clearHostedWaits() throws {
         let stamp = now()
@@ -2244,7 +2264,11 @@ final class ProcessingQueue {
             guard let body = job.requestBody, let input = RefreshInputs.userInput(body),
                   let material = try RollupInputBuilder.collect(db, key: job.target, timeZone: store.timeZone) else { return job.inputRev < rev }
             let template = job.kind == "day" ? try RecapTemplates.dayOutline(db, key: job.target) : nil
-            return RefreshInputs.hash(input) != RollupInputBuilder.fingerprint(material, timeZone: store.timeZone, template: template)
+            let current = RollupInputBuilder.fingerprint(material, timeZone: store.timeZone, template: template)
+            if let stored = try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key=?",
+                                                arguments: ["rollup.fingerprint." + job.generation]),
+               stored == current { return false }
+            return RefreshInputs.hash(input) != current
         }
         guard job.desired, let id = Int64(job.target),
               let conv = try Row.fetchOne(db, sql: "SELECT state,transcript_rev FROM conversation WHERE id=?", arguments: [id]) else { return true }
@@ -2322,23 +2346,32 @@ final class ProcessingQueue {
         if let estimateTokens { builder.estimateTokens = estimateTokens }
         // TPL-A: a day's nightly outline, frozen at its first generation; counted at its largest size.
         let template = job.kind == "day" ? try RecapTemplates.dayOutline(db, key: job.target) : nil
-        let input = builder.render(material, timeZone: store.timeZone, template: template)
+        var chosenMaterial = material
+        var input = builder.render(material, timeZone: store.timeZone, template: template)
         let schema = try JSONDecoder().decode(ProviderJSON.self, from: Data(RollupContract.schema(job.kind).utf8))
         let prompt = RollupContract.prompt(job.kind)
         let schemaName = RollupContract.schemaName(job.kind)
-        let fitsInput: Bool
         if let hosted {
             let format = try HostedChatWire.responseFormat(schemaName: schemaName, schema: schema)
-            fitsInput = HostedChatWire.inputTokenEstimate(system: prompt, input: input,
-                                                          responseFormatBytes: try HostedChatWire.encodedByteCount(format)) <= hosted.maxInputTokens
+            let formatBytes = try HostedChatWire.encodedByteCount(format)
+            let fits: (String) -> Bool = { candidate in
+                HostedChatWire.inputTokenEstimate(system: prompt, input: candidate, responseFormatBytes: formatBytes) <= hosted.maxInputTokens
+            }
+            if !fits(input) {
+                guard let trimmed = builder.fitting(material, timeZone: store.timeZone, template: template, fits: fits) else {
+                    _ = try fail(db, job, attempts: job.attempts, code: "hosted_too_large", at: stamp)
+                    return false
+                }
+                chosenMaterial = trimmed.material
+                input = trimmed.input
+            }
         } else {
             let estimated = template == nil ? builder.estimateTokens(input)
                 : builder.estimateTokens(builder.render(material, timeZone: store.timeZone)) + builder.estimateTokens("\n" + RecapTemplates.allowanceLine)
-            fitsInput = estimated <= RollupInputBuilder.tokenLimit
-        }
-        guard fitsInput else {
-            _ = try fail(db, job, attempts: job.attempts, code: hosted == nil ? "input_too_large" : "hosted_too_large", at: stamp)
-            return false
+            guard estimated <= RollupInputBuilder.tokenLimit else {
+                _ = try fail(db, job, attempts: job.attempts, code: "input_too_large", at: stamp)
+                return false
+            }
         }
         var request = StructuredRequest(model: job.model, system: prompt, input: input,
                                         schemaName: schemaName, schema: schema, kind: kind,
@@ -2357,13 +2390,18 @@ final class ProcessingQueue {
                 return false
             }
         } else { body = try Self.adapter(provider).body(for: request) }
-        let map = String(decoding: try JSONEncoder().encode(material.refs), as: UTF8.self)
+        if hosted != nil {
+            let source = RollupInputBuilder.fingerprint(material, timeZone: store.timeZone, template: template)
+            try db.execute(sql: "INSERT INTO setting(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                           arguments: ["rollup.fingerprint." + job.generation, source])
+        }
+        let map = String(decoding: try JSONEncoder().encode(chosenMaterial.refs), as: UTF8.self)
         var inputs = Inputs()
-        for note in material.conversations {
+        for note in chosenMaterial.conversations {
             inputs.spans.insert([note.startTime, note.endTime])
             inputs.formUnion(try runInputs(db, run: note.runID))
         }
-        for item in material.items {
+        for item in chosenMaterial.items {
             for span in item.sources { inputs.spans.insert(span) }
             if let person = item.personID { inputs.people.insert(person) }
             if let thread = item.threadID { inputs.threads.insert(thread) }

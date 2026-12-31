@@ -145,6 +145,27 @@ final class HostedDeletionTransportTests: XCTestCase {
         XCTAssertFalse(f.http.requests.contains { $0.url!.path.contains("hosted/deletion") })
     }
 
+    func testAppActivationChecksAStoredDeletionReceiptWithoutOpeningUsage() async throws {
+        let f = try Fixture()
+        try f.receipts.save(HostedDeletionReceipt(secret: String(repeating: "R", count: 43),
+            origin: URL(string: "https://cloud.example.com")!, accountID: "fixture-account", firstSubmittedAt: 1_799_999_000_000))
+        f.http.replies = [.response(401, "application/json", #"{"error":"signed-out"}"#)]
+        let db = try RecapDatabase(path: ":memory:")
+        let items = FakeArchiveSecItems()
+        let account = AccountCoordinator(database: db, sessions: AccountSessionStore(items: items),
+                                         profileKeys: KeychainStore(secItems: items), transport: FakeAccountTransport(),
+                                         apple: FakeAccountApple(), defaults: UserDefaults(suiteName: "hosted-" + UUID().uuidString)!)
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: [
+            "RecapHostedURL": "https://cloud.example.com", "RecapHostedProcessingDisclosure": "Synthetic.", "RecapSignInWithApple": true]))
+        let member = try XCTUnwrap(try f.memberships.read())
+        try f.memberships.save(HostedCloudMembership(origin: member.origin, session: member.session,
+                                                     joinedAt: member.joinedAt, active: false))
+        let cloud = HostedCloudModel(configuration: configuration, store: f.memberships, account: account, deletion: f.model)
+        await cloud.applicationBecameActive()
+        XCTAssertEqual(f.model.phase, .failed("Sign in to your Recap account again, then try deleting hosted data."))
+        XCTAssertEqual(f.http.requests.map(\.url?.path), ["/v1/hosted/deletion"])
+    }
+
     @MainActor private final class Fixture {
         let items: FakeArchiveSecItems
         let apple: FakeAccountApple

@@ -14,6 +14,9 @@ enum RecapWriter {
     /// The one line under a placeholder title when the newest request for the first recap failed for
     /// good: "Claude Haiku 5.5 couldn’t write this recap after 5 tries: the reply was cut off."
     static func failure(model: String, attempts: Int, error: String?) -> String {
+        if code(error) == "hosted_too_large" {
+            return "Recap Cloud couldn’t write this recap: the conversation is too long to send."
+        }
         let name = AIModels.vendor(of: model) == nil ? "The recap model" : AIModels.fullTitle(model: model)
         let tries = attempts > 1 ? " after \(attempts) tries" : ""
         return name + " couldn’t write this recap" + tries + (reason(error).map { ": " + $0 } ?? "") + "."
@@ -34,6 +37,7 @@ enum RecapWriter {
         if swept, LocalExtractorRunner.revivableCodes.contains(failure) { return "Recap will try again by itself." }
         if swept, LaterRecapRetry.codes.contains(failure), laterRetryLeft { return "Recap will try again by itself in a few hours, or tap the wand to try now." }
         switch failure {
+        case "hosted_too_large": return nil
         case "credits": return "Add credit to that account, or tap the wand to pick another model."
         case "authentication": return "Check the key in Settings, or tap the wand to pick another model."
         case "input_too_large": return "Tap the wand to pick a model that takes longer conversations."
@@ -55,6 +59,7 @@ enum RecapWriter {
         case "incomplete": return "the reply was cut off"
         case "malformed": return "its reply couldn’t be read"
         case "input_too_large": return "the conversation is too long for it"
+        case "hosted_too_large": return "the conversation is too long to send"
         case "credits": return "the account is out of credit"
         case "authentication": return "the key wasn’t accepted"
         case "model_unavailable", "routing_unavailable": return "the model isn’t available"
