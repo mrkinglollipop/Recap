@@ -1,0 +1,14 @@
+{
+  "servers": [
+    {
+      "name": "primary",
+      "url": "https://recap.example.com",
+      "key_file": "/run/recap-worker-secrets/primary.key"
+    },
+    {
+      "name": "cloud",
+      "url": "https://cloud.example.com",
+      "key_file": "/run/recap-worker-secrets/cloud.key"
+    }
+  ]
+}

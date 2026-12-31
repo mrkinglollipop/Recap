@@ -1,0 +1,58 @@
+# A worker on a machine of its own (for example a Mac mini) serving several Recap servers, first server first.
+# Run it with the server's models folder and a read-only secrets folder holding worker-servers.json (see
+# deploy/worker-servers.example.json) and one key file per server. The key file contents are the servers'
+# RECAP_WORKER_KEY_FILE values; nothing else is shared between the servers' jobs.
+#
+#   docker compose -p recap-worker-servers -f deploy/compose.worker-servers.yaml --env-file deploy/pins.env up -d --build
+#
+# The co-located worker in deploy/compose.yaml is unchanged when this is not used.
+name: recap-worker-servers
+services:
+  worker-servers:
+    image: recap-worker:${RECAP_WORKER_RELEASE:-${RECAP_RELEASE:-local}}
+    build:
+      context: ..
+      dockerfile: deploy/worker.Dockerfile
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.12.14-slim@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1ac9b536e184ea}
+        UV_SHA256_AMD64: ${UV_SHA256_AMD64:-560b00403b9cf82e2ae7d6d680c6d54c3f5c709b3b6357e092059c5d4b682baa}
+        UV_SHA256_ARM64: ${UV_SHA256_ARM64:-c366847fc6260c3fa101be0a99ed1ac8613537ea3ec4fa6e4aac5d1a173945ec}
+        LIBOPUS_VERSION: ${LIBOPUS_VERSION:-1.5.2-2*}
+    user: '10001:10001'
+    command: [recap_server.processing.worker]
+    environment:
+      RECAP_WORKER_MODELS: /models
+      RECAP_WORKER_SERVERS_FILE: /run/recap-worker-secrets/worker-servers.json
+      RECAP_WORKER_STATE_DIR: /var/lib/recap-worker
+      # Same model threads as the co-located worker; one model stage loads at a time.
+      RECAP_WORKER_THREADS: '4'
+      OMP_NUM_THREADS: '4'
+      # Optional model/gate choices: RECAP_WORKER_ASR_MODEL, RECAP_WORKER_SPEECH_GATE, RECAP_WORKER_HTTP_TIMEOUT.
+    volumes:
+      - type: bind
+        source: ${RECAP_MODELS_PATH:-/srv/recap-models}
+        target: /models
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${RECAP_WORKER_SERVERS_PATH:?set RECAP_WORKER_SERVERS_PATH to the folder with worker-servers.json and key files}
+        target: /run/recap-worker-secrets
+        read_only: true
+        bind: {create_host_path: false}
+    read_only: true
+    # Per-server state (tmp, cache, voices, logs and recover markers); each server has its own subfolder.
+    tmpfs:
+      - '/tmp:size=64m,mode=1777,noexec,nosuid'
+      - '/var/lib/recap-worker:size=64m,mode=1777'
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 3g
+    memswap_limit: 3g
+    cpus: 4
+    cpu_shares: 256
+    pids_limit: 64
+    restart: unless-stopped
+    stop_grace_period: 60s
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: '3'}

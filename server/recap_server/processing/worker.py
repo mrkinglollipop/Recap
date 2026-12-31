@@ -821,6 +821,9 @@ def worker_busy_timeout_ms(config):
 
 
 def main(argv=None):
+    if os.environ.get('RECAP_WORKER_SERVERS_FILE'):
+        from . import remote_worker
+        return remote_worker.main(argv)
     logging.basicConfig(level=logging.INFO, format='%(levelname)s %(name)s %(message)s')
     settings = Settings.from_env()
     if settings.cloud is not None:

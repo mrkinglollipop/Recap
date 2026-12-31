@@ -45,6 +45,8 @@ services:
       # Cloud processing switches. Both are off until recap.env sets them: no master key means processing
       # answers processing-unavailable; account keys stay off.
       RECAP_PROCESSING_MASTER_KEY_FILE: ${RECAP_PROCESSING_MASTER_KEY_FILE:-}
+      # The key a remote worker presents on /v1/worker/*; unset keeps those routes off.
+      RECAP_WORKER_KEY_FILE: ${RECAP_WORKER_KEY_FILE:-}
       RECAP_FIRST_RECAP_SENDS: ${RECAP_FIRST_RECAP_SENDS:-off}
       RECAP_FIRST_RECAP_PILOT_SESSION: ${RECAP_FIRST_RECAP_PILOT_SESSION:-}
       RECAP_FIRST_RECAP_PILOT_ACCOUNT: ${RECAP_FIRST_RECAP_PILOT_ACCOUNT:-}

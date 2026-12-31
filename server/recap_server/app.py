@@ -127,6 +127,10 @@ class BodyLimit:
             # A relay Mac's sealed answer: one span's words with times (past the 4 KiB small-body cap) or a segment's voices.
             from .processing import relay
             limit = max(limit, relay.MAX_RESULT_BODY)
+        elif scope['path'].startswith('/v1/worker/'):
+            # A worker on another host sends a segment's result (with every turn's fingerprint) or saved speech.
+            from .processing import worker_api
+            limit = max(limit, worker_api.BODY_BYTES)
         elif scope.get('method') == 'POST' and scope['path'] == '/v1/diagnostics/metrics':
             limit = max(limit, diagnostics.BODY_BYTES)  # The route takes a 512 KB payload; MetricKit reports exceed the small cap.
         elif scope.get('method') == 'PUT' and phone_diagnostics.CHUNK_ROUTE.fullmatch(scope['path']):
@@ -431,6 +435,8 @@ def create_app(config: Config, *, clock=None, free_bytes=None, free_inodes=None,
     sharing.register(app, ctx)  # SHR1: family and shared recaps.
     from .processing import voice_routes
     voice_routes.register(app, ctx)  # Cloud stage 1, track 1.5: voiceprints.
+    from .processing import worker_api
+    worker_api.register(app, ctx)  # A worker on another host claims and returns this server's jobs.
     footnote_voices.register_phone_routes(app, ctx)  # Footnote-named people for the phone.
     from .processing import relay as stt_relay
     stt_relay.register(app, ctx)  # Optional Mac relays transcribe before the provider; the server can transcribe locally.

@@ -59,6 +59,19 @@ Disallow: /
 			}
 		}
 	}
+	# A worker on another machine sends one segment's result (with every turn's fingerprint) or saved speech; the
+	# app caps these at worker_api.BODY_BYTES (32 MiB).
+	handle /v1/worker/* {
+		request_body {
+			max_size 32MiB
+		}
+		reverse_proxy {$RECAP_UPSTREAM:127.0.0.1:8850} {
+			header_up Expect 100-continue
+			transport http {
+				expect_continue_timeout 10s
+			}
+		}
+	}
 	handle /v1/* {
 		request_body {
 			max_size 1MB

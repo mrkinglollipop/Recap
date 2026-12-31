@@ -131,6 +131,49 @@ Tests: `server/.venv/bin/python -m pytest worker/tests` after the host setup abo
 `RECAP_WORKER_MODELS=/path/to/models` two more tests run the real models on the first minute of
 `App/Resources/SyntheticSoak.opuslog`.
 
+## One worker for two servers (Mac mini)
+
+A worker can serve several Recap servers from one machine, first server first, with one process and one loaded
+model. Set `RECAP_WORKER_SERVERS_FILE` to a JSON file naming the servers in priority order (see
+`deploy/worker-servers.example.json`):
+
+```json
+{"servers": [
+  {"name": "primary", "url": "https://recap.example.com", "key_file": "/run/secrets/primary.key"},
+  {"name": "cloud",   "url": "https://cloud.example.com",  "key_file": "/run/secrets/cloud.key"}
+]}
+```
+
+Each server runs the ordinary Recap server with `RECAP_WORKER_KEY_FILE` pointing at a file holding that server's own
+worker key (the same value as its `key_file` on the worker; both keys stay out of logs). The server's
+`/v1/worker/*` routes do the queue, lease, saved-speech, result and failure work that the co-located worker does
+locally; they are off (404) until `RECAP_WORKER_KEY_FILE` is set. Deploy a standalone worker with
+`deploy/compose.worker-servers.yaml`, or run `python -m recap_server.processing.worker` directly with
+`PYTHONPATH` containing `server/` and `worker/`.
+
+- **Order:** before each claim the worker asks the first server; only when it has nothing waiting does it claim one
+  job from the next server. A job already running finishes first. The per-job wall limit is still 30 minutes, so a
+  job claimed from a later server can make the first server wait at most 30 minutes (plus one claim timeout when a
+  server is slow or down). One job runs at a time, so the speech and voice models are never loaded twice; the
+  speech model is released before the voice models load, and a job that pushes memory past 2.7 GiB finishes and
+  its child exits for a fresh one (as in `server/recap_server/processing/worker.py`).
+- **Outages:** a server that is unreachable, slow (`RECAP_WORKER_HTTP_TIMEOUT`, default 10 seconds) or refuses its
+  key (401/403) is rested with backoff (5 s up to 60 s) while the other servers are still asked and served; its jobs
+  wait. A job it was running when it went away is requeued uncharged when it answers again, never delivered to
+  another server.
+- **Isolation:** each server has its own address, key file, HTTP client, account data and state folder
+  (`RECAP_WORKER_STATE_DIR/<name>/`, default under `/tmp/recap-worker`: `tmp/`, `cache/`, `voices/`,
+  `logs/worker.log` and a `recover` marker). Audio fetched from one server and the result built from it go back
+  only to that server; account keys stay on the servers (the worker sees plaintext audio for one job and the server
+  names and seals the result). Logs carry job ids, server names, timings and conditions only, never recording
+  contents or keys, and each server's `logs/worker.log` receives only that server's tagged lines.
+- **Existing settings:** `RECAP_WORKER_MODELS`, `RECAP_WORKER_ASR_MODEL`, `RECAP_WORKER_SPEECH_GATE`,
+  `RECAP_WORKER_THREADS`, `RECAP_WORKER_BACKEND`, `RECAP_WORKER_NICE` and `RECAP_WORKER_CLOUD_ASR` keep their
+  meanings (cloud transcripts use the worker's OpenRouter key file; `RECAP_STT_RELAY` is not supported with
+  `RECAP_WORKER_SERVERS_FILE` yet). Without `RECAP_WORKER_SERVERS_FILE` the co-located worker runs exactly as
+  before, with `RECAP_DATA_DIR` and every setting unchanged; with a single server in the file it claims and runs
+  that server's jobs the same way.
+
 ## Measured before the current purity and gap-handling changes (2026-11-22, cloud container, not a production host)
 
 Machine: Intel Xeon at 2.1 GHz, the worker image held to 2 cores (`--cpus 2 --cpuset-cpus 0,1`), 3 GB,

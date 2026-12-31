@@ -73,6 +73,11 @@ EXPECTED = EXPECTED_V1 | {('/.well-known/oauth-protected-resource', 'GET'),
                         ('/mcp/voices', 'GET'), ('/mcp/voices', 'HEAD'), ('/mcp/voices', 'POST'), ('/mcp/voices', 'DELETE')}
 # The STT relay takes its own bearer token, never a session; test_processing_relay.py checks it refuses without.
 EXPECTED |= {('/v1/stt-relay/claim', 'POST'), ('/v1/stt-relay/result', 'POST')}
+# The worker API takes its own per-server worker key, never a session; test_worker_api.py checks it refuses without.
+EXPECTED |= {('/v1/worker/state', 'POST'), ('/v1/worker/claim', 'POST'),
+             ('/v1/worker/jobs/{job_id}/renew', 'POST'), ('/v1/worker/jobs/{job_id}/input', 'POST'),
+             ('/v1/worker/jobs/{job_id}/audio', 'POST'), ('/v1/worker/jobs/{job_id}/speech', 'POST'),
+             ('/v1/worker/jobs/{job_id}/complete', 'POST'), ('/v1/worker/jobs/{job_id}/fail', 'POST')}
 # A hosted deletion status is read with its receipt capability, not an account session.
 EXPECTED |= {('/v1/hosted/deletion', 'GET')}
 # The only routes that take no session (addendum 4.2: sign-in, the nonce and health; Apple notifications are SV4's).

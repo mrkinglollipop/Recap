@@ -189,6 +189,9 @@ class Config:
     # read-only secrets mount, never under data_dir (processing/keys.py refuses that), and the server never creates it.
     # Unset or missing: the server starts and reports processing unavailable.
     processing_master_key_file: Path | None = field(default=None, repr=False)
+    # The shared secret a worker on another host (or this one) uses with `/v1/worker/*`. Unset: those routes answer
+    # 404, as if they did not exist; each server has its own key.
+    worker_key_file: Path | None = field(default=None, repr=False)
     # Server first recaps are on for these accounts (comma-separated IDs, or `*` for every account; unset is off).
     # Only the current writer for each account can send. After a phone switch, the new writer can send without a
     # configuration change. first_recap_pilot_session (RECAP_FIRST_RECAP_PILOT_SESSION) is read but ignored.
@@ -301,6 +304,8 @@ class Config:
             raise SystemExit('RECAP_HOSTED_JOB_BODY_BYTES must be between 1 and 16777216.')
         if env.get('RECAP_PROCESSING_MASTER_KEY_FILE'):
             settings['processing_master_key_file'] = Path(env['RECAP_PROCESSING_MASTER_KEY_FILE'])
+        if env.get('RECAP_WORKER_KEY_FILE'):
+            settings['worker_key_file'] = Path(env['RECAP_WORKER_KEY_FILE'])
         if env.get('RECAP_FIRST_RECAP_PILOT_ACCOUNT'):
             settings['first_recap_pilot_account'] = env['RECAP_FIRST_RECAP_PILOT_ACCOUNT']
         if env.get('RECAP_FIRST_RECAP_PILOT_SESSION'):
