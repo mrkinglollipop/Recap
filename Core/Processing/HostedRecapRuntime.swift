@@ -1,6 +1,26 @@
 import Foundation
 import GRDB
 
+/// Synchronous ownership check shared by live hosted picking and personal batch admission.
+struct HostedOwnership {
+    let queue: ProcessingQueue
+    let configuration: HostedCloudConfiguration
+    let membershipStore: HostedCloudMembershipStore
+    let onDeviceOnly: @Sendable () -> Bool
+
+    func owns(_ job: ProcessingQueue.Job) -> Bool {
+        guard let membership = try? membershipStore.read(), membership.origin == configuration.origin,
+              membership.active, !onDeviceOnly(), job.desired, job.state == "queued",
+              ["extract", "day", "week"].contains(job.kind), job.reason != "ask" else { return false }
+        do {
+            guard try !queue.isKeptPrivate(job) else { return false }
+            return try queue.store.database.queue.read { db in
+                try HostedRecapRuntime.eligible(db, job, membership: membership, queue: queue, onDeviceOnly: false)
+            }
+        } catch { return false }
+    }
+}
+
 /// Submits and collects recap and summary jobs through the hosted relay. Only new conversations of an active
 /// member are owned; anything older, private or on-device-only stays with the phone's existing path.
 actor HostedRecapRuntime {
@@ -44,8 +64,8 @@ actor HostedRecapRuntime {
         } catch { return false }
     }
 
-    private static func eligible(_ db: Database, _ job: ProcessingQueue.Job, membership: HostedCloudMembership,
-                                 queue: ProcessingQueue, onDeviceOnly: Bool) throws -> Bool {
+    static func eligible(_ db: Database, _ job: ProcessingQueue.Job, membership: HostedCloudMembership,
+                         queue: ProcessingQueue, onDeviceOnly: Bool) throws -> Bool {
         guard !onDeviceOnly, job.desired, ["extract", "day", "week"].contains(job.kind), job.reason != "ask",
               try !queue.isKeptPrivate(db, job) else { return false }
         if job.kind == "extract" {
@@ -123,6 +143,11 @@ actor HostedRecapRuntime {
             let scope = HostedJobScope(origin: membership.origin, accountID: membership.session.accountID)
             let target = HostedJobTarget(key: "\(picked.kind):\(job.target)", version: job.generation)
             let stored = try await jobStore.prepare(scope: scope, target: target, kind: kind, body: envelope, id: hostedID)
+            if (try? queue.retireDisabledCalendarHosted(hostedID: hostedID)) == true {
+                try? await jobStore.close(stored.id, scope: scope)
+                try? queue.clearHosted(hostedID: hostedID)
+                return true
+            }
             let progress = try await advance(stored, scope: scope, allowSubmit: true)
             switch progress {
             case .pending:
@@ -149,13 +174,13 @@ actor HostedRecapRuntime {
     private func advance(_ stored: HostedStoredJob, scope: HostedJobScope, allowSubmit: Bool) async throws -> HostedJobCollector.Progress {
         let membershipStore = self.membershipStore
         let onDeviceOnly = self.onDeviceOnly
+        let queue = self.queue
         let remote = HostedJobClient(configuration: configuration, http: http) { _ in
             // Recheck the privacy switch before every hosted network call, including a lost-reply recovery PUT.
             guard !onDeviceOnly(), let membership = (try? membershipStore.read()) ?? nil else { return nil }
             return membership
         }
         let collector = HostedJobCollector(store: jobStore, remote: remote)
-        let queue = self.queue
         return try await collector.advance(id: stored.id, scope: scope, now: now(), allowSubmit: allowSubmit, need: { _ in
             guard let state = try? queue.hostedNeed(forHostedID: stored.id) else { return .obsolete }
             switch state.need {
@@ -227,6 +252,8 @@ actor HostedRecapRuntime {
         for id in ids where !Task.isCancelled {
             guard let stored = try? await jobStore.read(id, scope: scope), !stored.closed else { continue }
             let active = currentMembership()?.active == true && !onDeviceOnly()
+            // Calendar consent is checked before any saved hosted bytes are replayed, including after a lost reply.
+            _ = try? queue.retireDisabledCalendarHosted(hostedID: id)
             guard let route = try? queue.hostedNeed(forHostedID: id) else {
                 // A predecessor whose successor now owns the mapping is no longer needed.
                 try? await jobStore.close(id, scope: scope)

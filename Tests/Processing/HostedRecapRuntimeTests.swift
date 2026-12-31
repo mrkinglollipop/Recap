@@ -346,6 +346,84 @@ import GRDB
         XCTAssertTrue(mappings.isEmpty)
     }
 
+    func testHostedBatchRouteJobIsPickedBeforePersonalBatchFilter() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+        try sandbox.join(joinedAt: t0 - 1_000)
+        let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+        try fixture.database.queue.write { db in
+            try db.execute(sql: "UPDATE job SET route='batch' WHERE id=?", arguments: [job.id])
+        }
+        fixture.queue.batchRouteLive = { _ in false }
+        let processing = FakeProcessingHTTP { _, _ in
+            XCTFail("A hosted batch-route job must not use the personal batch or key path")
+            return (Data(), 500, [:])
+        }
+        let transport = ProcessingTransport(queue: fixture.queue, http: processing, keys: FakeKeys(), pauses: fixture.pauses,
+                                            isOnDeviceOnly: { false }, now: { fixture.now }, hostedRecaps: sandbox.runtime)
+        try await transport.launch()
+        XCTAssertEqual(server.putIDs.count, 1)
+        XCTAssertTrue(processing.uploads.isEmpty)
+    }
+
+    func testPersonalBatchAdmissionSkipsHostedOwnedGeneration() async throws {
+        let fixture = try QueueFixture()
+        let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+        let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+        try fixture.database.queue.write { db in
+            try db.execute(sql: "UPDATE job SET route='batch' WHERE id=?", arguments: [job.id])
+        }
+        fixture.queue.isHostedOwned = { _ in true }
+        let submission: Int64 = try await fixture.database.queue.write { db in
+            try db.execute(sql: "INSERT INTO batch_submission(name,state,created_at) VALUES('fixture-batch','creating',?)", arguments: [fixture.now])
+            return db.lastInsertedRowID
+        }
+        let prepared: [Int64] = try await fixture.database.queue.write { db in
+            try fixture.queue.prepareBatch(db, submission: submission, provider: .xai, settings: { fixture.settings }, now: fixture.now)
+        }
+        XCTAssertTrue(prepared.isEmpty, "A hosted-owned generation stays out of personal batch admission.")
+    }
+
+    func testDisabledCalendarRetiresSavedHostedRequestBeforeReplay() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+        try sandbox.join(joinedAt: t0 - 1_000)
+        let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+        let hostedID = UUID()
+        let limit = HostedCloudUsage.RequestLimit(maxBodyBytes: 1_000_000, maxPartBytes: 524_288,
+                                                  maxInputTokens: 131_072, maxOutputTokens: 65_536, maxParts: 64)
+        _ = try XCTUnwrap(try fixture.queue.prepareHosted(job, limits: limit, hostedID: hostedID, gate: { _ in true }))
+        let row = try XCTUnwrap(try fixture.rows("SELECT id,request_body FROM job WHERE generation=? AND part=1", [job.generation]).first)
+        let jobID: Int64 = row["id"]
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(row["request_body"] as Data?)) as? [String: Any])
+        var messages = try XCTUnwrap(object["messages"] as? [[String: Any]])
+        let last = messages.count - 1
+        messages[last]["content"] = (messages[last]["content"] as? String ?? "") + "\nCALENDAR: \"Fixture\" 9:00-10:00"
+        object["messages"] = messages
+        let calendarBody = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        try fixture.database.queue.write { db in
+            try db.execute(sql: "UPDATE job SET request_body=? WHERE id=?", arguments: [calendarBody, jobID])
+        }
+        let scope = HostedJobScope(origin: sandbox.configuration.origin, accountID: "fixture-account")
+        let stored = try await sandbox.jobs.prepare(scope: scope, target: HostedJobTarget(key: "extract:\(job.target)", version: job.generation),
+                                                    kind: .recap, body: HostedChatWire.envelope(kind: .recap, requestBodies: [calendarBody]), id: hostedID)
+        _ = try await sandbox.jobs.beginSubmission(stored.id, scope: scope, now: fixture.now)
+        fixture.now += 16_000
+        let settings = try AccountSettings(database: fixture.database)
+        settings.set(false, forKey: CalendarPreferences.enabledKey)
+        await sandbox.runtime.reconcile()
+        XCTAssertTrue(server.putIDs.isEmpty, "No saved calendar bytes may be replayed after Use Calendar is off.")
+        let old = try XCTUnwrap(try fixture.rows("SELECT state,desired,request_body FROM job WHERE generation=?", [job.generation]).first)
+        XCTAssertEqual(old["state"] as String?, "superseded")
+        XCTAssertNil(old["request_body"] as Data?)
+        let queued = try fixture.rows("SELECT reason FROM job WHERE target=? AND generation!=? AND desired=1", [String(conversation), job.generation])
+        XCTAssertEqual(queued.compactMap { $0["reason"] as String? }, ["stale"])
+    }
+
     @MainActor private final class Sandbox {
         let configuration: HostedCloudConfiguration
         let membership: HostedCloudMembershipStore

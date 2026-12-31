@@ -455,10 +455,21 @@ struct AccountLaunchGate: ViewModifier {
             }
     }
 }
+/// The account launch gate and its onboarding presentation inherit the hosted invitation context.
+struct HostedAccountGate: ViewModifier {
+    var account: AccountCoordinator? = nil
+    let context: HostedCloudSettingsContext?
+    func body(content: Content) -> some View {
+        content.modifier(OptionalAccountGate(account: account))
+            .environment(\.hostedCloudSettings, context)
+    }
+}
+
 struct OptionalAccountGate: ViewModifier {
+    var account: AccountCoordinator? = nil
     @Environment(\.scenePhase) private var scenePhase
     func body(content: Content) -> some View {
-        if let account = AccountCoordinator.shared {
+        if let account = self.account ?? AccountCoordinator.shared {
             if let deletion = account.deletion {
                 AccountDeletionGate(model: deletion) { content.modifier(AccountLaunchGate(account: account)).modifier(MirrorLifecycle(account: account)) }
                     // A deletion the server accepted before a kill finishes first (iCloud if owed, then the erase).

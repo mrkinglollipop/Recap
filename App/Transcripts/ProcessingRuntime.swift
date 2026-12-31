@@ -277,10 +277,14 @@ final class ProcessingRuntime {
         self.batch = batch
         let serverRecaps = installServerRecaps ? ServerFirstRecapRuntime(queue: queue, pauses: pauses, keys: keys,
             delivery: ServerFirstRecapDelivery(queue: queue, pauses: pauses, defaults: defaults), defaults: defaults, pilot: .shared) : nil
+        let hostedMembership = HostedCloudMembershipStore()
         let hostedRecaps: HostedRecapRuntime? = HostedCloudConfiguration().flatMap { configuration in
             guard let root = database.storageRoot?.appendingPathComponent("hosted-jobs", isDirectory: true) else { return nil }
-            return HostedRecapRuntime(queue: queue, configuration: configuration, jobStore: HostedJobStore(root: root),
-                                      now: now, onDeviceOnly: onDeviceOnly)
+            let ownership = HostedOwnership(queue: queue, configuration: configuration, membershipStore: hostedMembership,
+                                            onDeviceOnly: onDeviceOnly)
+            queue.isHostedOwned = { ownership.owns($0) }
+            return HostedRecapRuntime(queue: queue, configuration: configuration, membershipStore: hostedMembership,
+                                      jobStore: HostedJobStore(root: root), now: now, onDeviceOnly: onDeviceOnly)
         }
         transport = ProcessingTransport(queue: queue, http: http, keys: keys, pauses: pauses,
                                         isOnDeviceOnly: onDeviceOnly,

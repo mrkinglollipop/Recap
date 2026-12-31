@@ -67,6 +67,37 @@ final class HostedCloudRenderTests: XCTestCase {
         }
     }
 
+    @MainActor func testFreshHostedInstallShowsInvitationEntryThroughAccountGate() async throws {
+        let fixture = try AccountTests.Fixture()
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: [
+            "RecapHostedURL": "https://cloud.example.com",
+            "RecapHostedProcessingDisclosure": "Synthetic disclosure for the test.",
+            "RecapSignInWithApple": true
+        ]))
+        let cloud = HostedCloudModel(configuration: configuration, store: HostedCloudMembershipStore(items: fixture.items),
+                                     account: fixture.model)
+        LiveAccessibility.enable()
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let original = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 440, height: 900)
+        let host = UIHostingController(rootView: Text("Home")
+            .frame(width: 440, height: 900)
+            .modifier(HostedAccountGate(account: fixture.model, context: cloud.context)))
+        let container = UIViewController()
+        window.rootViewController = container
+        container.addChild(host); container.view.addSubview(host.view); host.didMove(toParent: container)
+        host.view.frame = window.bounds
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; original?.makeKey() }
+        try await Task.sleep(for: .milliseconds(700))
+        let presented = host.presentedViewController ?? container.presentedViewController
+        let view = presented?.view ?? host.view
+        let nodes = LiveAccessibility.elements(in: view)
+        XCTAssertTrue(nodes.contains { $0.label.contains("Have an invitation?") && $0.isButton },
+                      "A fresh hosted build must show the invitation entry inside the account launch gate.")
+    }
+
     @MainActor private func attach(_ window: UIWindow, name: String) {
         let image = UIGraphicsImageRenderer(size: window.bounds.size).image { _ in
             window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
