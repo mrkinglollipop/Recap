@@ -152,8 +152,9 @@ struct AccountSetupView: View {
     }
     private func recordWithoutAccount() {
         let wasRefused = account.signInFailure == .signupsClosed
+        let alreadyChosen = account.recordingWithoutSetup
         account.recordNow()
-        if wasRefused { dismiss() }
+        if wasRefused || alreadyChosen { dismiss() }
     }
     private var recordNow: some View {
         Button("Set Up Later") {

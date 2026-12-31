@@ -49,24 +49,28 @@ enum HomeEmptyStart {
     static let importIdentifier = "recaps.imports.empty"
     static let aiSettingsIdentifier = "recaps.aiSettings"
 
-    /// Shown only while no on-device model is ready, no AI key is saved and no signed-in server may write recaps instead.
-    nonisolated static func showsRecapHelp(appleReady: Bool, keysAbsent: Bool, signedIn: Bool) -> Bool {
-        !appleReady && keysAbsent && !signedIn
+    /// Shown only while Apple's model is neither ready nor still downloading, no AI key is saved and no signed-in
+    /// server may write recaps instead.
+    nonisolated static func showsRecapHelp(apple: SystemLanguageModel.Availability, keysAbsent: Bool, signedIn: Bool) -> Bool {
+        let waitingForApple = apple == .available || apple == .unavailable(.modelNotReady)
+        return !waitingForApple && keysAbsent && !signedIn
     }
 
     /// A saved server address without a sign-in cannot write recaps, so only a signed-in session counts as a server.
-    nonisolated static func showsRecapHelp(appleReady: Bool, keys: KeyStore = KeyStore(),
+    nonisolated static func showsRecapHelp(apple: SystemLanguageModel.Availability, keys: KeyStore = KeyStore(),
         items: any ArchiveSecItemAccess = SystemArchiveSecItems()) throws -> Bool {
         let signedIn = try AccountSessionStore(items: items).read() != nil
-        return showsRecapHelp(appleReady: appleReady, keysAbsent: try keys.allAIKeysAbsent(), signedIn: signedIn)
+        return showsRecapHelp(apple: apple, keysAbsent: try keys.allAIKeysAbsent(), signedIn: signedIn)
     }
 
-    /// Reads the true state for an unsigned phone with no key and no Apple model ready.
+    /// Reads the true state for an unsigned phone with no key and no Apple model ready or downloading.
     nonisolated static func readShowsRecapHelp() async -> Bool {
-        let appleReady = SystemLanguageModel.default.availability == .available
-        if appleReady { return false }
         do {
-            return try await PriorityWork.run(.utility) { try showsRecapHelp(appleReady: false) }
+            return try await PriorityWork.run(.utility) {
+                let apple = SystemLanguageModel.default.availability
+                guard apple != .available, apple != .unavailable(.modelNotReady) else { return false }
+                return try showsRecapHelp(apple: apple)
+            }
         } catch { return false }
     }
 }

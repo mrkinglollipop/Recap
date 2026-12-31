@@ -69,6 +69,53 @@ import UIKit
         XCTAssertTrue(refused.recordingWithoutSetup)
     }
 
+    func testUseWithoutAnAccountClosesSettingsSheetWhenAlreadyChosen() async throws {
+        let (account, server) = try makeAccount(closed: false)
+        server.failure = AccountError.unavailable
+        account.recordNow()
+        XCTAssertTrue(account.recordingWithoutSetup)
+        try await LiveAccessibility.host(SettingsFirstStartSheetHost(account: account), size: CGSize(width: 402, height: 874)) { host in
+            let sheet = try await waitForPresented(from: host)
+            let button = try XCTUnwrap(LiveAccessibility.elements(in: sheet).first { $0.isButton && $0.label.contains("Use Without an Account") })
+            XCTAssertTrue(button.object.accessibilityActivate())
+            await waitForDismissal(from: host)
+            XCTAssertNil(host.window?.rootViewController?.presentedViewController, "Use Without an Account closes the Settings sheet")
+        }
+    }
+
+    func testUseWithoutAnAccountStillDismissesFirstStartCover() async throws {
+        let (account, server) = try makeAccount(closed: false)
+        server.failure = AccountError.unavailable
+        XCTAssertFalse(account.recordingWithoutSetup)
+        try await LiveAccessibility.host(FirstStartCoverHost(account: account), size: CGSize(width: 402, height: 874)) { host in
+            let cover = try await waitForPresented(from: host)
+            let button = try XCTUnwrap(LiveAccessibility.elements(in: cover).first { $0.isButton && $0.label.contains("Use Without an Account") })
+            XCTAssertTrue(button.object.accessibilityActivate())
+            await waitForDismissal(from: host)
+            XCTAssertNil(host.window?.rootViewController?.presentedViewController, "First start dismisses after choosing no account")
+        }
+        XCTAssertTrue(account.recordingWithoutSetup)
+    }
+
+    private func waitForPresented(from host: UIView) async throws -> UIView {
+        for _ in 0..<80 {
+            if let shown = host.window?.rootViewController?.presentedViewController?.view,
+               LiveAccessibility.elements(in: shown).contains(where: { $0.label.contains("Use Without an Account") }) {
+                return shown
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTFail("Presented first-start view did not appear")
+        return host
+    }
+
+    private func waitForDismissal(from host: UIView) async {
+        for _ in 0..<80 {
+            if host.window?.rootViewController?.presentedViewController == nil { return }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
     private func tapPrimary(account: AccountCoordinator) async throws {
         try await LiveAccessibility.host(AccountSetupView(account: account), size: CGSize(width: 402, height: 874)) { host in
             let button = try XCTUnwrap(LiveAccessibility.elements(in: host).first { $0.isButton && $0.label.contains("Use Without an Account") })
@@ -138,5 +185,24 @@ import UIKit
 
     private func scrollViews(_ view: UIView) -> [UIScrollView] {
         (view as? UIScrollView).map { [$0] } ?? view.subviews.flatMap(scrollViews)
+    }
+}
+
+private struct SettingsFirstStartSheetHost: View {
+    @ObservedObject var account: AccountCoordinator
+    @State private var open = true
+    var body: some View {
+        Color.clear
+            .sheet(isPresented: $open) { AccountSetupView(account: account) }
+    }
+}
+
+private struct FirstStartCoverHost: View {
+    @ObservedObject var account: AccountCoordinator
+    var body: some View {
+        Text("Home content")
+            .fullScreenCover(isPresented: Binding(get: { !account.recordingWithoutSetup && account.step != .ready }, set: { _ in })) {
+                AccountSetupView(account: account)
+            }
     }
 }

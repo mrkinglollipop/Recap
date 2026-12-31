@@ -2,6 +2,7 @@ import XCTest
 import SwiftUI
 import UIKit
 import GRDB
+import FoundationModels
 @testable import Recap
 
 /// Empty Home's direct start: one import entry without a pendant, then pairing, then what recaps need while neither Apple's model nor a key can write one.
@@ -13,24 +14,78 @@ import GRDB
     ]
 
     func testRecapHelpIsTrueOnlyWithoutAModelKeyOrSignedInServer() {
-        XCTAssertTrue(HomeEmptyStart.showsRecapHelp(appleReady: false, keysAbsent: true, signedIn: false))
-        XCTAssertFalse(HomeEmptyStart.showsRecapHelp(appleReady: true, keysAbsent: true, signedIn: false))
-        XCTAssertFalse(HomeEmptyStart.showsRecapHelp(appleReady: false, keysAbsent: false, signedIn: false))
-        XCTAssertFalse(HomeEmptyStart.showsRecapHelp(appleReady: false, keysAbsent: true, signedIn: true))
+        let unavailable = SystemLanguageModel.Availability.unavailable(.deviceNotEligible)
+        XCTAssertTrue(HomeEmptyStart.showsRecapHelp(apple: unavailable, keysAbsent: true, signedIn: false))
+        XCTAssertFalse(HomeEmptyStart.showsRecapHelp(apple: .available, keysAbsent: true, signedIn: false))
+        XCTAssertFalse(HomeEmptyStart.showsRecapHelp(apple: .unavailable(.modelNotReady), keysAbsent: true, signedIn: false))
+        XCTAssertFalse(HomeEmptyStart.showsRecapHelp(apple: unavailable, keysAbsent: false, signedIn: false))
+        XCTAssertFalse(HomeEmptyStart.showsRecapHelp(apple: unavailable, keysAbsent: true, signedIn: true))
+    }
+
+    func testDownloadingAppleModelHidesRecapHelp() throws {
+        let items = FakeArchiveSecItems()
+        let keys = KeyStore(secItems: items)
+        var help = try HomeEmptyStart.showsRecapHelp(apple: .unavailable(.modelNotReady), keys: keys, items: items)
+        XCTAssertFalse(help, "A model still downloading must not be told to turn on Apple Intelligence")
+        help = try HomeEmptyStart.showsRecapHelp(apple: .unavailable(.deviceNotEligible), keys: keys, items: items)
+        XCTAssertTrue(help, "A device without the model can still add a key")
     }
 
     func testSavedServerAddressWithoutSignInStillShowsRecapHelp() throws {
         let items = FakeArchiveSecItems()
         let keys = KeyStore(secItems: items)
+        let unavailable = SystemLanguageModel.Availability.unavailable(.deviceNotEligible)
         try RecapServerChoiceStore(items: items).save("recap.example.com")
-        var help = try HomeEmptyStart.showsRecapHelp(appleReady: false, keys: keys, items: items)
+        var help = try HomeEmptyStart.showsRecapHelp(apple: unavailable, keys: keys, items: items)
         XCTAssertTrue(help, "A saved server address without a sign-in cannot write recaps")
         try AccountSessionStore(items: items).save(AccountSession(token: "fixture", accountID: "fixture-account",
                                                                   appleUser: "fixture-sub", created: false))
-        help = try HomeEmptyStart.showsRecapHelp(appleReady: false, keys: keys, items: items)
+        help = try HomeEmptyStart.showsRecapHelp(apple: unavailable, keys: keys, items: items)
         XCTAssertFalse(help, "A signed-in server may write recaps")
-        help = try HomeEmptyStart.showsRecapHelp(appleReady: true, keys: keys, items: items)
+        help = try HomeEmptyStart.showsRecapHelp(apple: .available, keys: keys, items: items)
         XCTAssertFalse(help, "Apple's model writes recaps")
+    }
+
+    func testEmptyHomeStartShowsOnlyAfterASuccessfulLoad() async throws {
+        let notLoaded = try await emptyHomeLabels(updatedAt: nil)
+        XCTAssertFalse(notLoaded.contains { $0.contains(HomeEmptyStart.importTitle) }, "A library not loaded yet must not flash the import row")
+        XCTAssertFalse(notLoaded.contains { $0.contains(HomeEmptyStart.recapHelp) }, "A library not loaded yet must not show the recap line")
+        let model = try await failedLoadModel()
+        XCTAssertNil(model.updatedAt)
+        XCTAssertNotNil(model.recapWarning)
+        let failed = try await emptyHomeLabels(updatedAt: model.updatedAt, warning: model.recapWarning, conversations: model.conversations)
+        XCTAssertFalse(failed.contains { $0.contains(HomeEmptyStart.importTitle) }, "A failed first load must keep the import row hidden")
+        XCTAssertFalse(failed.contains { $0.contains(HomeEmptyStart.recapHelp) }, "A failed first load must keep the recap line hidden")
+        let loaded = try await emptyHomeLabels(updatedAt: .now)
+        XCTAssertTrue(loaded.contains { $0.contains(HomeEmptyStart.importTitle) }, "An empty library after its first load shows the import row")
+        XCTAssertTrue(loaded.contains { $0.contains(HomeEmptyStart.recapHelp) }, "An empty library after its first load shows the recap line")
+    }
+
+    private func emptyHomeLabels(updatedAt: Date?, sample: Bool = false, warning: String? = nil,
+                                 conversations: [RecapConversation] = []) async throws -> [String] {
+        var labels: [String] = []
+        try await LiveAccessibility.host(RecapsList(conversations: conversations, updatedAt: updatedAt, playback: nil, sample: sample,
+                                                    warning: warning, pendantProblem: HomeStatusNotice.pendant(paired: false),
+                                                    needsRecapHelp: true, dayPage: emptyDayPage()),
+                                         size: CGSize(width: 402, height: 874)) { host in
+            labels = LiveAccessibility.elements(in: host).map(\.label)
+        }
+        return labels
+    }
+
+    private func failedLoadModel() async throws -> TranscriptsModel {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("first-start-failed-" + UUID().uuidString)
+        let storage = try RecapStorage(root: root)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let repository = try TranscriptRepository(storage: storage)
+        let coordinator = TranscriptionCoordinator(repository: repository, storage: storage) { FirstStartSilentEngine() }
+        let model = TranscriptsModel(storage: storage, repository: repository, coordinator: coordinator,
+                                     isActive: { true }, scheduler: FirstStartNoScheduler())
+        try storage.database.queue.close()
+        model.reloadRecaps()
+        let deadline = Date().addingTimeInterval(5)
+        while model.recapWarning == nil, Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
+        return model
     }
 
     func testEmptyHomeRowsLeadAndActivate() async throws {
@@ -174,4 +229,18 @@ import GRDB
     private func scrollViews(_ view: UIView) -> [UIScrollView] {
         (view as? UIScrollView).map { [$0] } ?? view.subviews.flatMap(scrollViews)
     }
+}
+
+private struct FirstStartNoScheduler: TranscriptCatchUpScheduling {
+    func after(_ seconds: TimeInterval, _ action: @escaping @MainActor () -> Void) -> () -> Void { {} }
+}
+private final class FirstStartSilentEngine: STTEngine {
+    let results: AsyncThrowingStream<TimedTranscript, Error>
+    private let continuation: AsyncThrowingStream<TimedTranscript, Error>.Continuation
+    init() {
+        let pair = AsyncThrowingStream<TimedTranscript, Error>.makeStream()
+        results = pair.stream; continuation = pair.continuation
+    }
+    func ingest(_ pcm: PCMChunk) async throws {}
+    func finish() async throws { continuation.finish() }
 }
