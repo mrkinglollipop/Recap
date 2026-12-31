@@ -225,7 +225,7 @@ def test_multipart_worker_only_publishes_a_complete_valid_result(relay):
     job = _job_id()
     with h.client() as client:
         assert _put(client, owner, job, _body(parts=[REQUEST, REQUEST])).status_code == 202
-        assert _usage(client, owner)['features'] == ['recap', 'summary']
+        assert _usage(client, owner)['features'] == ['recap', 'summary', 'ask']
         assert _tick(h, _reply)
         assert _get(client, owner, job, '/result/1').status_code == 409
         cipher_rows = h.rows('SELECT request,result FROM hosted_job_part ORDER BY part')

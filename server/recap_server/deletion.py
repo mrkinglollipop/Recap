@@ -57,12 +57,13 @@ def _delete_processing(conn, account_id, now):
 
 
 def _delete(conn, account_id, now, *, record=True):
-    from . import hosted_jobs
+    from . import hosted_ask, hosted_jobs
 
     # If this ordinary account used hosted storage, erase that isolated scope as well. The scope has no Apple identity.
     row = conn.execute('SELECT storage_account_id FROM hosted_enrollment WHERE account_id=?', (account_id,)).fetchone()
     if row is not None:
         hosted_jobs.release_unsent(conn, account_id)
+        hosted_ask.release_unsent(conn, account_id)
         if row[0] is not None:
             _delete(conn, row[0], now, record=record)
     _delete_processing(conn, account_id, now)
