@@ -60,6 +60,12 @@ final class HostedCloudRenderTests: XCTestCase {
                     attach(window, name: label)
                     if first.contains(where: { $0.label == action && $0.isButton }) { continue }
                     let reached = try await LiveAccessibility.reveal(action, in: host.view)
+                    for scroll in scrollViews(host.view) {
+                        let bottom = max(-scroll.adjustedContentInset.top,
+                                         scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom)
+                        scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: bottom), animated: false)
+                    }
+                    try await Task.sleep(for: .milliseconds(150))
                     attach(window, name: label + "-bottom")
                     XCTAssertNotNil(reached, "\(label): primary action is not reachable")
                 }

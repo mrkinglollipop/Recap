@@ -173,6 +173,8 @@ struct HostedInvitationView: View {
                 Text(title).frame(maxWidth: .infinity, minHeight: RecapStyle.minimumTapTarget).foregroundStyle(.white)
             }
                 .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).controlSize(.large)
+                // Keep the white label legible against the fill in both appearances.
+                .tint(Color(red: 0, green: 0.36, blue: 0.77))
                 .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
         }
     }
