@@ -104,7 +104,8 @@ final class HostedJobCollectionTests: XCTestCase {
             id: job.id, scope: scope, now: 500_000, need: { _ in .needed },
             applyIfCurrentOnce: { _, _ in XCTFail("An exhausted job has no result to apply."); return .discarded })
         XCTAssertEqual(result, .failed("submission-exhausted"))
-        XCTAssertFalse(try await store.pendingIDs(scope: scope).contains(job.id))
+        let pending = try await store.pendingIDs(scope: scope)
+        XCTAssertFalse(pending.contains(job.id))
         XCTAssertTrue(remote.submissions.isEmpty)
     }
 
