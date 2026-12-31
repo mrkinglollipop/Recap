@@ -157,7 +157,7 @@ import XCTest
         let original = membership(configuration, token: "fixture-session")
         let f = try Fixture(configuration: configuration, session: own, membership: original)
         f.clock.serverChoice = .chosen("own.example.org")
-        try f.db.queue.write { try $0.execute(sql: "INSERT OR REPLACE INTO setting(key,value) VALUES('processing.onDeviceOnly','fixture-setting')") }
+        try await f.db.queue.write { try $0.execute(sql: "INSERT OR REPLACE INTO setting(key,value) VALUES('processing.onDeviceOnly','fixture-setting')") }
         let settingsBefore = try f.settingsSnapshot()
         let sessionBefore = try f.sessionStore.read()
         let membershipBefore = try f.memberships.read()
@@ -192,7 +192,7 @@ import XCTest
             f.clock.serverChoice = .chosen("own.example.org")
             try f.sessionStore.save(own)
         }
-        try f.db.queue.write { try $0.execute(sql: "INSERT OR REPLACE INTO setting(key,value) VALUES('processing.onDeviceOnly','fixture-setting')") }
+        try await f.db.queue.write { try $0.execute(sql: "INSERT OR REPLACE INTO setting(key,value) VALUES('processing.onDeviceOnly','fixture-setting')") }
         let settingsBefore = try f.settingsSnapshot()
 
         XCTAssertTrue(f.model.canRejoinHosted(configuration: configuration))

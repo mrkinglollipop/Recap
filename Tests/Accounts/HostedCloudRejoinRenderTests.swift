@@ -116,6 +116,8 @@ final class HostedCloudRejoinRenderTests: XCTestCase {
                 }
                 try await Task.sleep(for: .milliseconds(150))
                 attach(view, name: "rejoin-deleted-\(appearance)")
+                let invite = try await LiveAccessibility.reveal("Have an invitation?", in: view)
+                XCTAssertTrue(try XCTUnwrap(invite).isButton)
             }
         }
     }
@@ -141,16 +143,11 @@ final class HostedCloudRejoinRenderTests: XCTestCase {
                     attach(root, name: label)
                     XCTAssertNotNil(LiveAccessibility.revealed(in: root) { $0.label.contains("About one month free") })
                     XCTAssertNotNil(LiveAccessibility.revealed(in: root) { $0.label.contains("While it was off") })
-                    XCTAssertNotNil(LiveAccessibility.revealed(in: root) { $0.label.contains(configuration.processingDisclosure) })
-                    let reached = try await LiveAccessibility.reveal("Turn Recap Cloud Back On", in: root)
-                    let button = try XCTUnwrap(reached)
-                    XCTAssertTrue(button.isButton)
-                    for scroll in scrollViews(root) {
-                        let bottom = max(-scroll.adjustedContentInset.top,
-                                         scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom)
-                        scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: bottom), animated: false)
-                    }
-                    try await Task.sleep(for: .milliseconds(150))
+                    XCTAssertNotNil(LiveAccessibility.revealed(in: root) { $0.label.contains("Where recordings are processed") })
+                    XCTAssertNotNil(LiveAccessibility.revealed(in: root) { $0.label.contains("Only text, never audio") },
+                                    LiveAccessibility.elements(in: root).map(\.description).joined(separator: " | "))
+                    XCTAssertNotNil(LiveAccessibility.revealed(in: root) { $0.label == "Turn Recap Cloud Back On" && $0.isButton },
+                                    LiveAccessibility.elements(in: root).map(\.description).joined(separator: " | "))
                     attach(root, name: label + "-bottom")
                 }
             }

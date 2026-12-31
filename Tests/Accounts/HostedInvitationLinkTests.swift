@@ -92,11 +92,16 @@ final class HostedInvitationLinkTests: XCTestCase {
             XCTAssertTrue(nodes.contains { $0.label == "Join the Free Test" && $0.isButton })
             let back = try XCTUnwrap(nodes.first { $0.label == "Back" && $0.isButton })
             XCTAssertTrue(LiveAccessibility.activate(back))
-            try await Task.sleep(for: .milliseconds(350))
-            let field = try XCTUnwrap(LiveAccessibility.elements(in: view).first {
-                $0.identifier == "hosted.invitation.code" || $0.label == "Invitation code"
-            })
-            XCTAssertEqual(field.object.accessibilityValue, "Fixture-Code")
+            var field: UITextField?
+            for _ in 0..<40 {
+                field = textFields(in: view).first {
+                    $0.accessibilityIdentifier == "hosted.invitation.code" || $0.placeholder == "Invitation code"
+                }
+                if field != nil { break }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            let codeField = try XCTUnwrap(field, LiveAccessibility.elements(in: view).map(\.description).joined(separator: " | "))
+            XCTAssertEqual(codeField.text, "Fixture-Code")
         }
     }
 
@@ -188,11 +193,20 @@ final class HostedInvitationLinkTests: XCTestCase {
             XCTAssertTrue(nodes.contains { $0.label == "Join the Free Test" && $0.isButton })
             let back = try XCTUnwrap(nodes.first { $0.label == "Back" && $0.isButton })
             XCTAssertTrue(LiveAccessibility.activate(back))
-            try await Task.sleep(for: .milliseconds(350))
-            let field = try XCTUnwrap(LiveAccessibility.elements(in: shown).first {
-                $0.identifier == "hosted.invitation.code" || $0.label == "Invitation code"
-            })
-            XCTAssertEqual(field.object.accessibilityValue, "Second-Code")
+            var field: UITextField?
+            for _ in 0..<40 {
+                field = textFields(in: shown).first {
+                    $0.accessibilityIdentifier == "hosted.invitation.code" || $0.placeholder == "Invitation code"
+                }
+                if field != nil { break }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            let codeField = try XCTUnwrap(field, LiveAccessibility.elements(in: shown).map(\.description).joined(separator: " | "))
+            XCTAssertEqual(codeField.text, "Second-Code")
         }
+    }
+
+    private func textFields(in view: UIView) -> [UITextField] {
+        (view as? UITextField).map { [$0] } ?? view.subviews.flatMap(textFields)
     }
 }

@@ -39,6 +39,8 @@ import Combine
 
     var isConfigured: Bool { true }
     var isEnrolled: Bool { membership != nil }
+    var hasDeletedEnrollment: Bool { (try? store.deletedEnrollment())?.origin == configuration.origin }
+    var hasSettingsPage: Bool { isEnrolled || hasDeletedEnrollment }
     var isActive: Bool { membership?.active == true }
     var context: HostedCloudSettingsContext { HostedCloudSettingsContext(model: self) }
     /// The same condition AccountLaunchGate uses to show its full-screen setup.
@@ -85,16 +87,19 @@ import Combine
     /// Built only while the build has a hosted address and this setup can enroll.
     func invitation(initialCode: String? = nil) -> HostedInvitationView? {
         guard membership == nil else { return nil }
-        return HostedInvitationView(configuration: configuration, initialCode: initialCode, eligible: account.canJoinHosted,
+        return HostedInvitationView(configuration: configuration, initialCode: initialCode, eligible: account.canJoinHosted(configuration: configuration),
             redeem: { [weak self, weak account] code, window in
                 guard let self, let account else { throw HostedInvitationView.Failure.invalidInvitation }
                 do {
                     _ = try await account.joinHosted(code: code, anchor: window, configuration: self.configuration)
+                    self.deletion.enrollmentSaved()
                     self.reload()
                 } catch HostedCloudJoinFailure.existingSetup {
                     throw HostedInvitationView.Failure.serverConnected
                 } catch HostedCloudJoinFailure.invalidInvitation {
                     throw HostedInvitationView.Failure.invalidInvitation
+                } catch HostedCloudJoinFailure.differentAccount {
+                    throw HostedInvitationView.Failure.differentAccount
                 } catch HostedCloudJoinFailure.cancelled {
                     throw HostedInvitationView.Failure.cancelled
                 } catch {
