@@ -37,7 +37,7 @@ import XCTest
     func testInvalidInvitationLeavesNoSessionOrMembership() async throws {
         let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
         let f = try Fixture()
-        f.remote.error = AccountError.inviteInvalid
+        f.remote.beforeReply = { f.remote.error = AccountError.inviteInvalid }
         do {
             _ = try await f.model.joinHosted(code: "Fixture-Code", anchor: UIWindow(), configuration: configuration)
             XCTFail("An invalid code must refuse the join.")

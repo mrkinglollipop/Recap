@@ -169,7 +169,7 @@ final class HostedDeletionTransportTests: XCTestCase {
             self.items = items; self.apple = apple; self.http = http
             self.memberships = memberships; self.receipts = receipts; self.ordinarySessionStore = ordinary
             model = HostedDeletionModel(membershipStore: memberships, receipts: receipts, apple: apple, http: http,
-                                        now: { Date(timeIntervalSince1970: 1_800_000_000) },
+                                        now: { Date(timeIntervalSince1970: 1_799_999_000) },
                                         newReceipt: { String(repeating: "R", count: 43) })
         }
     }
