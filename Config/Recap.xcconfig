@@ -19,6 +19,9 @@ RECAP_APP_GROUP = group.$(RECAP_BUNDLE_ID)
 RECAP_ICLOUD_CONTAINER = iCloud.$(RECAP_BUNDLE_ID)
 // The Recap server (server/). Also the passkey relying party and associated domain.
 RECAP_SERVER_HOST = recap.example.com
+// Invite-only hosted processing. Set both in a private build only after the disclosure is approved.
+RECAP_HOSTED_HOST =
+RECAP_HOSTED_PROCESSING_DISCLOSURE =
 // A public privacy policy, as host/path without "https://". Empty hides the Settings link.
 RECAP_PRIVACY_POLICY_DESTINATION =
 // Sentry crash reports, Release builds only (App/Performance/CrashReporting.swift): the DSN without
