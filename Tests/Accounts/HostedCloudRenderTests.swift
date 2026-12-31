@@ -16,10 +16,10 @@ final class HostedCloudRenderTests: XCTestCase {
         for enabled in [false, true] {
             let screen = AccountSetupView(account: fixture.model, hostedInvitation: enabled ? invitation : nil)
             try await LiveAccessibility.host(screen, size: CGSize(width: 440, height: 900), sizeClass: .compact) { view in
-                let invitationLink = LiveAccessibility.revealed(in: view) { $0.identifier == "account.hostedInvitation" && $0.isButton }
+                let invitationLink = LiveAccessibility.revealed(in: view) { $0.label.contains("Have an invitation?") && $0.isButton }
                 XCTAssertEqual(invitationLink != nil, enabled)
-                XCTAssertNotNil(LiveAccessibility.revealed(in: view) { $0.identifier == "account.ownServer" && $0.isButton })
-                XCTAssertNotNil(LiveAccessibility.revealed(in: view) { $0.label == "Use Without an Account" && $0.isButton })
+                XCTAssertNotNil(LiveAccessibility.revealed(in: view) { $0.label.contains("Use Your Own Server") && $0.isButton })
+                XCTAssertNotNil(LiveAccessibility.revealed(in: view) { $0.label.contains("Use Without an Account") && $0.isButton })
             }
         }
     }
