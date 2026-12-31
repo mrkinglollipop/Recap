@@ -148,8 +148,11 @@ actor HostedRecapRuntime {
 
     private func advance(_ stored: HostedStoredJob, scope: HostedJobScope, allowSubmit: Bool) async throws -> HostedJobCollector.Progress {
         let membershipStore = self.membershipStore
+        let onDeviceOnly = self.onDeviceOnly
         let remote = HostedJobClient(configuration: configuration, http: http) { _ in
-            (try? membershipStore.read()) ?? nil
+            // Recheck the privacy switch before every hosted network call, including a lost-reply recovery PUT.
+            guard !onDeviceOnly(), let membership = (try? membershipStore.read()) ?? nil else { return nil }
+            return membership
         }
         let collector = HostedJobCollector(store: jobStore, remote: remote)
         let queue = self.queue
@@ -184,9 +187,21 @@ actor HostedRecapRuntime {
             }
             return
         }
+        if onDeviceOnly() { return }
         let scope = HostedJobScope(origin: membership.origin, accountID: membership.session.accountID)
+        let pendingNow = (try? await jobStore.pendingIDs(scope: scope)) ?? []
+        var openJobs: [(id: UUID, job: HostedStoredJob)] = []
+        for id in pendingNow where !Task.isCancelled {
+            if let job = try? await jobStore.read(id, scope: scope), !job.closed { openJobs.append((id, job)) }
+        }
         if let routes = try? queue.hostedRouteIDs() {
             for route in routes where !Task.isCancelled {
+                // A save-then-rebind crash leaves the successor pending while the database still
+                // points at its closed predecessor. Recover that mapping before advancing.
+                if let successor = openJobs.first(where: { $0.job.replacesExpiredID == route.id || $0.job.retriesOutputRunawayOf == route.id }) {
+                    try? queue.rebindHosted(generation: route.generation, to: successor.id)
+                    continue
+                }
                 if (try? await jobStore.read(route.id, scope: scope)) == nil,
                    let snapshot = try? queue.hostedSnapshot(hostedID: route.id) {
                     let kind: HostedJobKind = snapshot.kind == "extract" ? .recap : .summary
@@ -200,30 +215,32 @@ actor HostedRecapRuntime {
         let ids = (try? await jobStore.pendingIDs(scope: scope)) ?? []
         for id in ids where !Task.isCancelled {
             guard let stored = try? await jobStore.read(id, scope: scope), !stored.closed else { continue }
-            let active = currentMembership()?.active == true
-            let route = try? queue.hostedNeed(forHostedID: id)
+            let active = currentMembership()?.active == true && !onDeviceOnly()
+            guard let route = try? queue.hostedNeed(forHostedID: id) else {
+                // A predecessor whose successor now owns the mapping is no longer needed.
+                try? await jobStore.close(id, scope: scope)
+                continue
+            }
             do {
                 let progress = try await advance(stored, scope: scope, allowSubmit: active)
                 switch progress {
                 case .replacement(let newID):
-                    guard let generation = route?.generation else { break }
                     if active {
-                        try? queue.rebindHosted(generation: generation, to: newID)
+                        try? queue.rebindHosted(generation: route.generation, to: newID)
                         try? queue.scheduleHostedPoll(hostedID: newID, until: now() + pollDelay)
                     } else {
-                        try? queue.releaseUnsentHosted(generation: generation)
+                        try? queue.releaseUnsentHosted(generation: route.generation)
                         try? await jobStore.close(newID, scope: scope)
                     }
                 case .notFound:
-                    if let generation = route?.generation { try? queue.releaseUnsentHosted(generation: generation) }
+                    try? queue.releaseUnsentHosted(generation: route.generation)
                     try? await jobStore.close(id, scope: scope)
                 case .pending:
                     try? queue.scheduleHostedPoll(hostedID: id, until: now() + pollDelay)
                 case .closed:
                     try? queue.clearHosted(hostedID: id)
                 case .failed(let reason):
-                    let generation = route?.generation ?? stored.target.version
-                    try? queue.failHosted(generation: generation, reason: reason ?? "hosted_failed")
+                    try? queue.failHosted(generation: route.generation, reason: reason ?? "hosted_failed")
                     try? queue.clearHosted(hostedID: id)
                 }
             } catch {
