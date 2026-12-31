@@ -464,7 +464,7 @@ class CloudSpeech:
                 seconds = len(samples) / SAMPLE_RATE
                 # A request not yet started stays home once one has failed or the job's cloud time is used up.
                 if failed.is_set() or not self._available():
-                    return index, seconds, None, None
+                    return index, seconds, None, None, False
                 started = self.clock()
                 try:
                     reply = client.transcribe(self.prepare(samples), seconds)
@@ -472,21 +472,25 @@ class CloudSpeech:
                     raise
                 except Exception as error:  # noqa: BLE001 - a failure keeps Parakeet's words for this span
                     failed.set()
-                    return index, seconds, None, error
+                    return index, seconds, None, error, True
                 if reply is None:  # No relay or provider reply; use the server's local fallback.
-                    return index, seconds, None, None
+                    return index, seconds, None, None, True
                 LOG.debug('openrouter stt: 200, %.1f s sent, %.1f s', seconds, self.clock() - started)
-                return index, seconds, reply, None
+                return index, seconds, reply, None, True
 
             first_error = None
             with ThreadPoolExecutor(max_workers=min(PARALLEL, len(cloud))) as pool:
-                for index, seconds, reply, error in pool.map(send, cloud):
-                    if reply is None and error is None:
+                for index, seconds, reply, error, attempted in pool.map(send, cloud):
+                    if not attempted:
                         continue  # not sent: Parakeet's, counted as skipped below
                     sent.add(index)
                     self.counts['spans'] += 1
                     if error is not None:
+                        self.cost_known = False  # a dispatched failure may have incurred upstream cost
                         first_error = first_error or error
+                        continue
+                    if reply is None:
+                        self.cost_known = False
                         continue
                     replies[index] = reply
                     self.sent_s += seconds

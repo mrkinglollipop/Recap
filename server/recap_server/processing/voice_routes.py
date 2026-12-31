@@ -75,11 +75,18 @@ def register(app, ctx):
         reservation = ctx.capacity.reserve(max(4096, len(raw) * 2), 0)
 
         def work(conn):
-            account_id, vault = writer(conn, header, request)
+            sign_in, vault = writer(conn, header, request)
             replace = _replace(request)
             doc = voices.payload(raw, key)
             ctx.capacity.check()
-            voices.put_profile(conn, vault, account_id, doc, replace=replace, now_ms=ctx.now())
+            from .. import hosted_delete
+            scope = hosted_delete.processing_account(conn, sign_in, now_ms=ctx.now())
+            if replace:
+                for target in sorted({sign_in, scope}):
+                    current = voices.library_of(conn, target)
+                    if current is not None and current != doc['library_id']:
+                        voices.replace_library(conn, vault, target, doc['library_id'])
+            voices.put_profile(conn, vault, scope, doc, replace=replace, now_ms=ctx.now())
             return answer({'profile': {'profile_key': key, 'revision': doc['revision']}})
         try:
             return await run_in_threadpool(ctx.run, work)
@@ -92,9 +99,14 @@ def register(app, ctx):
         key = request.path_params['profile_key']
 
         def work(conn):
-            account_id, vault = writer(conn, header, request)
+            sign_in, vault = writer(conn, header, request)
             voices._id(key, 'profile_key')
-            return answer({'deleted': voices.delete_profile(conn, vault, account_id, key, now_ms=ctx.now())})
+            from .. import hosted_delete
+            accounts = {sign_in, hosted_delete.processing_scope(conn, sign_in)}
+            deleted = False
+            for target in sorted(accounts):
+                deleted = voices.delete_profile(conn, vault, target, key, now_ms=ctx.now()) or deleted
+            return answer({'deleted': deleted})
         return await run_in_threadpool(ctx.run, work)
 
     @app.put('/v1/processing/voices/enrollments/{enrollment_id}/audio')
@@ -104,7 +116,22 @@ def register(app, ctx):
         reservation = ctx.capacity.reserve(max(4096, len(raw) * 2), 1)
 
         def work(conn):
-            account_id, vault = writer(conn, header, request)
+            sign_in, vault = writer(conn, header, request)
+            from .. import hosted_delete
+            scope = hosted_delete.processing_scope(conn, sign_in)
+            existing_sign_in = conn.execute(
+                'SELECT 1 FROM processing_enrollment WHERE account_id = ? AND enrollment_id = ?',
+                (sign_in, ident)).fetchone() is not None
+            existing_scope = conn.execute(
+                'SELECT 1 FROM processing_enrollment WHERE account_id = ? AND enrollment_id = ?',
+                (scope, ident)).fetchone() is not None
+            if existing_sign_in and not existing_scope:
+                target = sign_in
+            elif scope != sign_in:
+                target = scope
+            else:
+                target = hosted_delete.processing_account(conn, sign_in, now_ms=ctx.now())
+            account_id = target
             if not voices.ENROLLMENT_ID.fullmatch(ident):
                 raise invalid('enrollment_id')
             digest = _one(request, 'x-pcm-sha256')

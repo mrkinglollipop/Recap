@@ -146,6 +146,7 @@ class Config:
     new_apple_accounts: bool = True
     hosted_enabled: bool = False
     hosted_audio_limit_ms: int = 60 * HOUR_MS
+    hosted_audio_microusd_per_hour: int = 0  # Upper-bound cloud ASR cost; required before cloud audio.
     hosted_recap_limit: int = 300
     hosted_ask_limit: int = 300
     hosted_summary_limit: int = 400
@@ -293,9 +294,9 @@ class Config:
             apple_private_key_file=Path(env['RECAP_APPLE_PRIVATE_KEY_FILE']) if env.get('RECAP_APPLE_PRIVATE_KEY_FILE') else None,
             server_keys_file=Path(env['RECAP_SERVER_KEYS_FILE']) if env.get('RECAP_SERVER_KEYS_FILE') else None,
         )
-        for field_name in ('hosted_audio_limit_ms', 'hosted_recap_limit', 'hosted_ask_limit',
-                           'hosted_summary_limit', 'hosted_budget_microusd', 'hosted_job_body_bytes',
-                           'hosted_input_per_million', 'hosted_output_per_million'):
+        for field_name in ('hosted_audio_limit_ms', 'hosted_audio_microusd_per_hour', 'hosted_recap_limit',
+                           'hosted_ask_limit', 'hosted_summary_limit', 'hosted_budget_microusd',
+                           'hosted_job_body_bytes', 'hosted_input_per_million', 'hosted_output_per_million'):
             name = 'RECAP_' + field_name.upper()
             if name in env:
                 raw = env[name].strip()

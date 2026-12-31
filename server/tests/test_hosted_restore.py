@@ -58,6 +58,16 @@ def test_restore_discards_all_hosted_state_before_dispatch_and_preserves_ordinar
         scope = hosted_delete.storage_account(conn, person.account_id, now_ms=h.clock.now_ms())
         hosted_invites.create(conn, now_ms=h.clock.now_ms(), expires_at_ms=h.clock.now_ms() + 3600_000)
         conn.execute('UPDATE hosted_spend_total SET spent_microusd=777 WHERE one=1')
+        ask_exchange = str(uuid.uuid4())
+        conn.execute("INSERT INTO hosted_ask_exchange(account_id,id,admitted_at,expires_at,state) "
+                     "VALUES (?,?,?,?,'active')",
+                     (person.account_id, ask_exchange, h.clock.now_ms(), h.clock.now_ms() + 3600_000))
+        conn.execute("INSERT INTO hosted_ask_round(account_id,exchange_id,round,digest,state,finish_reason,created_at) "
+                     "VALUES (?,?,0,?,'completed','stop',?)",
+                     (person.account_id, ask_exchange, 'a' * 64, h.clock.now_ms()))
+        conn.execute("INSERT INTO hosted_usage_reservation(account_id,feature,operation_id,units,reserved_at,state) "
+                     "VALUES (?,'audio',?,500,?,'received')",
+                     (person.account_id, _job_id(), h.clock.now_ms()))
     seed(h, SimpleNamespace(account_id=person.account_id))
     kept = snapshot(h, person)
     scope_person = SimpleNamespace(account_id=scope)
@@ -94,7 +104,7 @@ def test_restore_discards_all_hosted_state_before_dispatch_and_preserves_ordinar
     assert h.rows('SELECT epoch FROM server')[0][0] != epoch_before
     for table in ('hosted_job', 'hosted_job_part', 'hosted_job_charge', 'hosted_usage_reservation',
                   'hosted_spend_reservation', 'hosted_enrollment', 'hosted_invite',
-                  'hosted_deletion_active', 'hosted_deletion_receipt'):
+                  'hosted_deletion_active', 'hosted_deletion_receipt', 'hosted_ask_exchange', 'hosted_ask_round'):
         assert h.rows(f'SELECT count(*) FROM {table}') == [(0,)], table
     assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(777, 0)]
     assert h.rows('SELECT count(*) FROM account WHERE id=?', (scope,)) == [(0,)]
@@ -102,6 +112,9 @@ def test_restore_discards_all_hosted_state_before_dispatch_and_preserves_ordinar
     assert h.rows('SELECT count(*) FROM processing_segment WHERE account_id=?', (scope,)) == [(0,)]
     assert not stores.Store(h.config).account_dir(scope).exists()
     assert snapshot(h, person) == kept
+    with sqlite3.connect(h.config.database_path) as restored:
+        columns = {row[1] for row in restored.execute('PRAGMA table_info(processing_job)')}
+    assert {'hosted_pause_error', 'hosted_pause_reset_at'} <= columns
     with h.client() as client:
         assert client.get('/v1/me', headers=person.headers).status_code == 200
         assert client.get('/v1/hosted/usage', headers=person.headers).status_code == 404

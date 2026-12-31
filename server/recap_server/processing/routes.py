@@ -110,7 +110,14 @@ def _account(ctx, conn, request, *, writer=True):
     _api(request)
     if writer and not writers.is_writer(conn, account, session):
         raise not_writer()
-    return account
+    from .. import hosted_delete
+    return hosted_delete.processing_account(conn, account, now_ms=ctx.now())
+
+
+def _targets(conn, account):
+    from .. import hosted_invites
+    owner = hosted_invites.owner_for_storage(conn, account)
+    return (account,) if owner is None or owner == account else (account, owner)
 
 
 def _uid(value, field):
@@ -428,12 +435,17 @@ def _purge_now(ctx, account):
 
 
 def _forget_states(conn, account, answered):
-    """The forgets' states after the purge runner, read again."""
+    """The forgets' states after the purge runner, read again (pending on either stored account wins)."""
+    accounts = (account,) if isinstance(account, str) else tuple(account)
     out = {}
     for forget_id, state in answered.items():
-        row = conn.execute('SELECT state FROM processing_forget WHERE account_id = ? AND forget_id = ?',
-                           (account, forget_id)).fetchone()
-        out[forget_id] = row[0] if row else state
+        states = []
+        for target in accounts:
+            row = conn.execute('SELECT state FROM processing_forget WHERE account_id = ? AND forget_id = ?',
+                               (target, forget_id)).fetchone()
+            if row is not None:
+                states.append(row[0])
+        out[forget_id] = next((value for value in states if value != 'done'), 'done' if states else state)
     return out
 
 
@@ -441,8 +453,17 @@ def send_wakes(ctx):
     """The API's half of processing-done wakes: send, through `ctx.push_notify` (APNs), the wakes the networkless
     worker recorded (processing/wake.py). The app runs this every `Config.wake_seconds`."""
     config = ctx.config
-    return wake.drain(config.database_path, lambda account: ctx.push_notify(account), ctx.clock,
-                      busy_timeout_ms=config.busy_timeout_ms)
+    from .. import db, hosted_invites
+
+    def notify(account):
+        conn = db.connect(config.database_path, busy_timeout_ms=config.busy_timeout_ms)
+        try:
+            owner = hosted_invites.owner_for_storage(conn, account)
+        finally:
+            conn.close()
+        return ctx.push_notify(owner or account)
+
+    return wake.drain(config.database_path, notify, ctx.clock, busy_timeout_ms=config.busy_timeout_ms)
 
 
 def _job_page(request):
@@ -494,22 +515,32 @@ def register(app, ctx):
                                      'segment': segment_view(conn, account, segment_uid)})
             if _tombstoned(conn, account, segment_uid, meta['start_ms'], meta['end_ms']):  # Rule 4.
                 raise Failure(409, 'segment-deleted')
-            seg = _segment(conn, account, segment_uid)
-            if seg is not None and meta['sha256'] in (seg['sha256'], seg['phone_sha256']):  # Rule 2.
+            found_owner = found_seg = None
+            for target in _targets(conn, account):
+                candidate = _segment(conn, target, segment_uid)
+                if candidate is not None and meta['sha256'] in (candidate['sha256'], candidate['phone_sha256']):
+                    found_owner, found_seg = target, candidate
+                    break
+            if found_owner is not None:  # Rule 2, across the logical account's scopes.
                 # The bytes are the same, but the phone recomputes its No cloud AI ranges (and its forgets) on every
                 # prepare: keep them before any job runs, so no job reads an older, smaller private set.
                 # A job already running read the smaller set: it is cancelled (the worker stops it at its next
                 # heartbeat) and remade, so the new one runs with every range. Nothing grew: no job is touched.
-                if (_merge_private(conn, cipher, account, segment_uid, meta['private'] + meta['forgotten'], now)
-                        and any(j['state'] == 'running' for j in queue.open_jobs(conn, account, segment_uid))):
-                    queue.replace_open(conn, account, segment_uid, seg['upload_id'], seg['generation'], now)
-                if meta['process'] and _wants_process_job(conn, account, segment_uid):
+                owner_cipher = cipher if found_owner == account else _cipher(ctx, conn, found_owner, now)
+                if (_merge_private(conn, owner_cipher, found_owner, segment_uid,
+                                   meta['private'] + meta['forgotten'], now)
+                        and any(j['state'] == 'running'
+                                for j in queue.open_jobs(conn, found_owner, segment_uid))):
+                    queue.replace_open(conn, found_owner, segment_uid, found_seg['upload_id'],
+                                       found_seg['generation'], now)
+                if meta['process'] and _wants_process_job(conn, found_owner, segment_uid):
                     conn.execute('UPDATE processing_segment SET process = 1, updated_at = ? '
-                                 'WHERE account_id = ? AND segment_uid = ?', (now, account, segment_uid))
-                    queue.create(conn, account, segment_uid, seg['upload_id'], seg['generation'], 'process',
-                                 lease_expires_at=now + queue.LEASE_AT_UPLOAD_MS, now_ms=now)
+                                 'WHERE account_id = ? AND segment_uid = ?', (now, found_owner, segment_uid))
+                    queue.create(conn, found_owner, segment_uid, found_seg['upload_id'], found_seg['generation'],
+                                 'process', lease_expires_at=now + queue.LEASE_AT_UPLOAD_MS, now_ms=now)
                 return _answer(ctx, {'upload': _upload_view(meta['upload_id'], 'duplicate', meta['chunk_count'], meta),
-                                     'segment': segment_view(conn, account, segment_uid)})
+                                     'segment': segment_view(conn, found_owner, segment_uid)})
+            seg = _segment(conn, account, segment_uid)
             # Rule 3 (or a first upload): a new version, whose generation is fixed now (it is part of every chunk's
             # logical id). Older open uploads of the segment will never complete.
             ctx.capacity.check()  # Below the disk floor every upload step answers 507 disk-low; polls still answer.
@@ -739,10 +770,11 @@ def register(app, ctx):
             account = _account(ctx, conn, request)
             _ready(ctx)
             segment_uid = _path_uid(request, 'segment_uid')
-            view = segment_view(conn, account, segment_uid)
-            if view is None:
-                raise not_found()
-            return account, view, _held_inputs(ctx, conn, account, segment_uid, view)
+            for target in _targets(conn, account):
+                view = segment_view(conn, target, segment_uid)
+                if view is not None:
+                    return target, view, _held_inputs(ctx, conn, target, segment_uid, view)
+            raise not_found()
         account, view, inputs = await run(work)
         if view.get('present'):
             where = await run_in_threadpool(_audio_where, ctx, account, inputs)
@@ -761,17 +793,19 @@ def register(app, ctx):
             account = _account(ctx, conn, request, writer=False)
             _ready(ctx)
             segment_uid = _path_uid(request, 'segment_uid')
-            seg = _segment(conn, account, segment_uid)
-            if seg is None or seg['upload_id'] is None:
-                raise not_found()
-            if conn.execute("SELECT 1 FROM processing_forget WHERE account_id = ? AND segment_uid = ? "
-                            "AND state != 'done' LIMIT 1", (account, segment_uid)).fetchone() is not None:
-                raise Failure(409, 'forget-pending')
-            key = stores.account_key(conn, ctx.config, account)
-            try:
-                return account, seg, key, stores.job_segment(conn, key, account, segment_uid, seg['generation'])
-            except stores.StaleGeneration:
-                raise not_found() from None
+            for target in _targets(conn, account):
+                seg = _segment(conn, target, segment_uid)
+                if seg is None or seg['upload_id'] is None:
+                    continue
+                if conn.execute("SELECT 1 FROM processing_forget WHERE account_id = ? AND segment_uid = ? "
+                                "AND state != 'done' LIMIT 1", (target, segment_uid)).fetchone() is not None:
+                    raise Failure(409, 'forget-pending')
+                key = stores.account_key(conn, ctx.config, target)
+                try:
+                    return target, seg, key, stores.job_segment(conn, key, target, segment_uid, seg['generation'])
+                except stores.StaleGeneration:
+                    raise not_found() from None
+            raise not_found()
         account, seg, key, segment = await run(work)
 
         def read():
@@ -799,7 +833,10 @@ def register(app, ctx):
             segment_uid = _path_uid(request, 'segment_uid')
             if _object(raw).get('kind') != 'improve':
                 raise invalid('kind')
-            seg = _segment(conn, account, segment_uid)
+            for account in _targets(conn, account):
+                seg = _segment(conn, account, segment_uid)
+                if seg is not None:
+                    break
             if seg is None:
                 raise not_found()
             now = ctx.now()
@@ -818,7 +855,9 @@ def register(app, ctx):
             account = _account(ctx, conn, request)
             _ready(ctx)
             after, limit = _job_page(request)
-            found, cursor, more = queue.events(conn, account, after, limit)
+            targets = _targets(conn, account)
+            found, cursor, more = queue.events(conn, account, after, limit,
+                                               fallback_account=targets[1] if len(targets) > 1 else None)
             return _answer(ctx, {'jobs': found, 'cursor': cursor, 'more': more})
         return await run(work)
 
@@ -833,10 +872,11 @@ def register(app, ctx):
             reason = _object(raw).get('reason')
             if reason not in queue.RELEASE_REASONS:
                 raise invalid('reason')
-            outcome, job = queue.release(conn, account, job_id, reason, ctx.now())
-            if outcome == 'not-found':
-                raise not_found()
-            return outcome, _answer(ctx, {'job': queue.view(job)})
+            for account in _targets(conn, account):
+                outcome, job = queue.release(conn, account, job_id, reason, ctx.now())
+                if outcome != 'not-found':
+                    return outcome, _answer(ctx, {'job': queue.view(job)})
+            raise not_found()
         outcome, body = await run(work)
         if outcome == 'released':
             return body
@@ -854,10 +894,11 @@ def register(app, ctx):
             _ready(ctx)
             job_id = _path_uid(request, 'job_id')
             _object(raw)
-            outcome, job = queue.requeue(conn, account, job_id, ctx.now())
-            if outcome == 'not-found':
-                raise not_found()
-            return outcome, _answer(ctx, {'job': queue.view(job)})
+            for account in _targets(conn, account):
+                outcome, job = queue.requeue(conn, account, job_id, ctx.now())
+                if outcome != 'not-found':
+                    return outcome, _answer(ctx, {'job': queue.view(job)})
+            raise not_found()
         outcome, body = await run(work)
         if outcome in ('requeued', 'running'):
             return body
@@ -869,16 +910,17 @@ def register(app, ctx):
             account = _account(ctx, conn, request)
             _ready(ctx)
             job_id = _path_uid(request, 'job_id')
-            job = queue.get(conn, account, job_id)
-            row = conn.execute('SELECT body FROM processing_result WHERE account_id = ? AND job_id = ?',
-                               (account, job_id)).fetchone()
-            if job is None or job['state'] != 'done' or row is None:
-                raise not_found()
-            body = _unpack(_cipher(ctx, conn, account, ctx.now()), row[0])
-            if not isinstance(body, dict):
-                raise Failure(500, 'server')
-            body['server_time_ms'] = ctx.now()
-            return body
+            for account in _targets(conn, account):
+                job = queue.get(conn, account, job_id)
+                row = conn.execute('SELECT body FROM processing_result WHERE account_id = ? AND job_id = ?',
+                                   (account, job_id)).fetchone()
+                if job is not None and job['state'] == 'done' and row is not None:
+                    body = _unpack(_cipher(ctx, conn, account, ctx.now()), row[0])
+                    if not isinstance(body, dict):
+                        raise Failure(500, 'server')
+                    body['server_time_ms'] = ctx.now()
+                    return body
+            raise not_found()
         return JSONResponse(await run(work))
 
     @app.post(JOB + '/ack')
@@ -903,9 +945,13 @@ def register(app, ctx):
                                                                                           maximum=10 ** 9)
                 if agreed > turns:
                     raise invalid('naming')
-            changed = conn.execute('UPDATE processing_result SET ack = ?, ack_code = ?, acked_at = ? '
-                                   'WHERE account_id = ? AND job_id = ?',
-                                   (outcome, code, ctx.now(), account, job_id)).rowcount
+            changed = 0
+            for account in _targets(conn, account):
+                changed = conn.execute('UPDATE processing_result SET ack = ?, ack_code = ?, acked_at = ? '
+                                       'WHERE account_id = ? AND job_id = ?',
+                                       (outcome, code, ctx.now(), account, job_id)).rowcount
+                if changed == 1:
+                    break
             if changed != 1:
                 raise not_found()
             LOG.info('processing ack: %s %s, naming %d of %d agreed', outcome, code or '-', agreed, turns)
@@ -993,17 +1039,23 @@ def register(app, ctx):
                     raise invalid('end_ms')
                 parsed.append({'forget_id': forget_id, 'segment_uid': segment_uid, 'start_ms': start, 'end_ms': end})
             now = ctx.now()
-            _cipher(ctx, conn, account, now)  # The account's key exists before any forget seals or reopens data.
+            from .. import hosted_invites
+            owner = hosted_invites.owner_for_storage(conn, account)
+            accounts = (account,) if owner is None or owner == account else (account, owner)
+            for target in accounts:  # each key exists before any forget seals or reopens its data
+                _cipher(ctx, conn, target, now)
             answered = {}
             for item in parsed:
                 if item['forget_id'] not in answered:
-                    answered[item['forget_id']] = forget.apply(conn, ctx.config, account, item, now_ms=now)
+                    states = [forget.apply(conn, ctx.config, target, item, now_ms=now) for target in accounts]
+                    answered[item['forget_id']] = next((value for value in states if value != 'done'), 'done')
             LOG.info('processing forgets: %d received', len(parsed))
-            return account, answered
-        account, answered = await run(work)
+            return accounts, answered
+        accounts, answered = await run(work)
         if any(state != 'done' for state in answered.values()):
-            await run_in_threadpool(_purge_now, ctx, account)
-            answered = await run(lambda conn: _forget_states(conn, account, answered))
+            for target in accounts:
+                await run_in_threadpool(_purge_now, ctx, target)
+            answered = await run(lambda conn: _forget_states(conn, accounts, answered))
         return _answer(ctx, {'forgets': [{'forget_id': f, 'state': s} for f, s in answered.items()]})
 
     @app.get(PREFIX + '/usage')

@@ -93,6 +93,12 @@ def digest(descriptor) -> str:
     return hashlib.sha256(json.dumps(descriptor, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
+def _processing_accounts(conn, account_id):
+    from . import hosted_delete
+    scope = hosted_delete.processing_scope(conn, account_id)
+    return (scope,) if scope == account_id else (scope, account_id)
+
+
 def load(conn, cipher, account_id, conversation_id):
     row = conn.execute('SELECT descriptor FROM mirror_server_audio WHERE account_id = ? AND conversation_id = ?',
                        (account_id, conversation_id)).fetchone()
@@ -140,31 +146,43 @@ def phone_copy_playable(conn, account_id, conversation_id, descriptor) -> bool:
     low, high = descriptor['start_ms'], descriptor['end_ms']
     if any(a < high and b > low for a, b in descriptor['forgotten']):
         return False
+    accounts = _processing_accounts(conn, account_id)
     return not any(conn.execute('SELECT 1 FROM processing_forget WHERE account_id = ? AND segment_uid = ? '
-                                'AND start_ms < ? AND end_ms > ? LIMIT 1', (account_id, uid, high, low)).fetchone()
-                   for uid in descriptor['segments'])
+                                'AND start_ms < ? AND end_ms > ? LIMIT 1', (target, uid, high, low)).fetchone()
+                   for uid in descriptor['segments'] for target in accounts)
 
 
 def _overlapping(conn, account_id, descriptor, low, high, *, remote_ok):
-    """The descriptor's segment rows overlapping wall `[low, high)`, each checked to be readable: every chunk of its
-    current generation on this host, or (with `remote_ok`, a bucket configured) in the bucket."""
+    """The descriptor's segment rows overlapping wall `[low, high)`, each found in its owning processing scope and
+    checked to be readable: every chunk of its current generation on this host, or (with `remote_ok`) in the bucket."""
     readable = ('local', 'remote') if remote_ok else ('local',)
+    accounts = _processing_accounts(conn, account_id)
     rows = []
     for uid in descriptor['segments']:
-        row = conn.execute('SELECT start_ms, end_ms, generation, tier FROM processing_segment '
-                           'WHERE account_id = ? AND segment_uid = ?', (account_id, uid)).fetchone()
-        if row is None:
+        seen, chosen = False, None
+        for target in accounts:
+            row = conn.execute('SELECT start_ms, end_ms, generation, tier FROM processing_segment '
+                               'WHERE account_id = ? AND segment_uid = ?', (target, uid)).fetchone()
+            if row is None:
+                continue
+            seen = True
+            start, end, generation, tier = row
+            if end <= low or start >= high:
+                continue
+            chosen = (target, generation, tier)
+            break
+        if not seen:
             raise Unavailable()
-        start, end, generation, tier = row
-        if end <= low or start >= high:
+        if chosen is None:
             continue
+        target, generation, tier = chosen
         if tier not in (('hot', 'moving', 'remote') if remote_ok else ('hot',)):
             raise Unavailable()
         chunks = conn.execute('SELECT location FROM processing_chunk WHERE account_id = ? AND segment_uid = ? '
-                              'AND generation = ?', (account_id, uid, generation)).fetchall()
+                              'AND generation = ?', (target, uid, generation)).fetchall()
         if not chunks or any(location not in readable for (location,) in chunks):
             raise Unavailable()
-        rows.append((uid, generation))
+        rows.append((target, uid, generation))
     return rows
 
 
@@ -195,11 +213,9 @@ def windows(descriptor, start_offset, end_offset):
 @dataclass
 class Plan:
     """What one download reads, gathered inside the transaction; the decode runs after it, outside the write lock."""
-    key: object
-    account_id: str
     low: int
     high: int
-    segments: list  # SegmentInput
+    inputs: list  # (key, storage account, SegmentInput)
     forgotten: list
 
 
@@ -208,10 +224,11 @@ def plan(conn, config, account_id, descriptor, start_offset, end_offset) -> Plan
     if not 0 <= start_offset < end_offset <= duration or end_offset - start_offset > WINDOW_MS:
         raise Unavailable()
     low, high = descriptor['start_ms'] + start_offset, descriptor['start_ms'] + end_offset
-    key = stores.account_key(conn, config, account_id)
-    inputs = [stores.job_segment(conn, key, account_id, uid, generation)
-              for uid, generation in _overlapping(conn, account_id, descriptor, low, high, remote_ok=remote_ok())]
-    return Plan(key, account_id, low, high, inputs, [tuple(r) for r in descriptor['forgotten']])
+    inputs = []
+    for target, uid, generation in _overlapping(conn, account_id, descriptor, low, high, remote_ok=remote_ok()):
+        key = stores.account_key(conn, config, target)
+        inputs.append((key, target, stores.job_segment(conn, key, target, uid, generation)))
+    return Plan(low, high, inputs, [tuple(r) for r in descriptor['forgotten']])
 
 
 def read_segment(config, key, account_id, segment, remote) -> bytes:
@@ -261,10 +278,10 @@ def render(config, plan_: Plan) -> bytes:
     low, high = plan_.low, plan_.high
     total = (high - low) * SAMPLES_PER_MS
     pcm = array('h', bytes(2 * total))
-    remote = bucket_for(plan_.segments)
+    remote = bucket_for([segment for _, _, segment in plan_.inputs])
     try:
-        for segment in plan_.segments:
-            _place_segment(config, plan_, segment, remote, pcm)
+        for key, account_id, segment in plan_.inputs:
+            _place_segment(config, plan_, key, account_id, segment, remote, pcm)
     finally:
         close_bucket(remote)
     for a, b in plan_.forgotten:  # the phone's ranges again, over any frame another segment placed there
@@ -274,9 +291,9 @@ def render(config, plan_: Plan) -> bytes:
     return wav(pcm)
 
 
-def _place_segment(config, plan_, segment, remote, pcm):
+def _place_segment(config, plan_, key, account_id, segment, remote, pcm):
     forgotten = [opuslog.Range(int(a), int(b)) for a, b in list(segment.forgotten) + plan_.forgotten]
-    data = read_segment(config, plan_.key, plan_.account_id, segment, remote)
+    data = read_segment(config, key, account_id, segment, remote)
     try:
         _place(pcm, plan_.low, plan_.high, data, forgotten, segment.start_ms, segment.end_ms)
     except (opuslog.AudioError, opuslog.SpanExceeded, opuslog.OpusDecodeError) as error:

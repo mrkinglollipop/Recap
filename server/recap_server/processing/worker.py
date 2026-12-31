@@ -25,6 +25,7 @@ import importlib
 import importlib.util
 import json
 import logging
+import math
 import os
 import signal
 import sys
@@ -67,6 +68,17 @@ class AudioTooLarge(opuslog.AudioError):
 
 
 class AudioDigestMismatch(opuslog.AudioError):
+    pass
+
+
+class HostedAudioPause(Exception):
+    def __init__(self, error, reset_at_ms):
+        super().__init__(error)
+        self.error = error
+        self.reset_at_ms = reset_at_ms
+
+
+class HostedAudioTooLong(Exception):
     pass
 
 
@@ -127,6 +139,15 @@ class Backend:
 
     def fail(self, conn, account_id, job_id, code, now) -> str:  # failed at once with `code`
         raise NotImplementedError
+
+    def hosted_audio(self, conn, account_id, job_id, units_ms, now, *, cloud=False, dispatched_ms=None):
+        return None  # fakes/unmetered backends allow the speech stage
+
+    def hosted_audio_cost(self, conn, account_id, job_id, part, cost_microusd, now):
+        return None
+
+    def hosted_pause(self, conn, account_id, job_id, error, reset_at_ms, now):
+        return 'retry_wait'
 
     def recover_running(self, conn, now, *, charge: bool) -> list:  # every running job back to queued
         raise NotImplementedError
@@ -194,6 +215,18 @@ class ModuleBackend(Backend):
 
     def fail(self, conn, account_id, job_id, code, now):
         return self._call('queue', self.QUEUE['fail'], conn, account_id, job_id, code, now)
+
+    def hosted_audio(self, conn, account_id, job_id, units_ms, now, *, cloud=False, dispatched_ms=None):
+        from .. import hosted_audio
+        return hosted_audio.admit_job(conn, self.config, account_id, job_id, units_ms, now, cloud=cloud,
+                                      dispatched_ms=dispatched_ms)
+
+    def hosted_audio_cost(self, conn, account_id, job_id, part, cost_microusd, now):
+        from .. import hosted_audio
+        hosted_audio.settle_job_cost(conn, account_id, job_id, part, cost_microusd)
+
+    def hosted_pause(self, conn, account_id, job_id, error, reset_at_ms, now):
+        return self._call('queue', 'hosted_pause', conn, account_id, job_id, error, reset_at_ms, now)
 
     def recover_running(self, conn, now, *, charge):
         return self._call('queue', self.QUEUE['recover_running'], conn, now, charge=charge)
@@ -344,11 +377,13 @@ def default_namer(db_path, account_id, batches, *, config=None, segment_uid=None
 
 class JobRunner:
     def __init__(self, db_path, backend: Backend, clock, *, speech_loader, voice_loader,
-                 rss=rss_bytes, report=None, namer=default_namer, notify=None, busy_timeout_ms=None, voice_remote=None):
+                 rss=rss_bytes, report=None, namer=default_namer, notify=None, busy_timeout_ms=None,
+                 voice_remote=None, cloud_asr=False):
         self.db_path = db_path
         self.backend = backend
         self.clock = clock
         self.speech_loader = speech_loader
+        self.cloud_asr = cloud_asr
         self.voice_loader = voice_loader
         # `voice_relay.RemoteVoices` when a Mac is listed for voices: `(audio, segment, decoded, forgotten)` to
         # `(stamp, batches)`, or None and the voice stage runs here as before.
@@ -410,6 +445,17 @@ class JobRunner:
                 state = self.backend.fail(conn, account_id, job_id, result.CLOCK_MISMATCH, self.clock.now_ms())
                 self._notify(conn, account_id, state)
             return 'clock-mismatch'
+        except HostedAudioPause as pause:
+            with self._transaction() as conn:
+                state = self.backend.hosted_pause(conn, account_id, job_id, pause.error, pause.reset_at_ms,
+                                                  self.clock.now_ms())
+                self._notify(conn, account_id, state)
+            return 'hosted-pause'
+        except HostedAudioTooLong:
+            with self._transaction() as conn:
+                state = self.backend.fail(conn, account_id, job_id, 'audio-too-long', self.clock.now_ms())
+                self._notify(conn, account_id, state)
+            return 'audio-too-long'
         except Exception as error:
             LOG.warning('job %s failed: %s', job_id, type(error).__name__)
             with self._transaction() as conn:
@@ -540,8 +586,19 @@ class JobRunner:
             if out is not None:
                 LOG.info('job %s: speech reused from an earlier run', job.job_id)
                 return out
-        stt, pieces = self._stage('speech', self.speech_loader,
+        part = self._hosted_audio(job, decoded, forgotten, private)
+        loaded = []
+
+        def load_speech():
+            model = self.speech_loader()
+            if self.cloud_asr:
+                loaded.append(model)
+            return model
+
+        stt, pieces = self._stage('speech', load_speech,
                                   lambda m: asr.transcribe(m, decoded, forgotten, private=private))
+        if self.cloud_asr and part is not None:
+            self._hosted_speech_cost(job, loaded[0] if loaded else None, part)
         try:
             with self._transaction() as conn:
                 self.backend.save_speech(conn, key, account_id, job.job_id, fingerprint, encode_speech(stt, pieces),
@@ -549,6 +606,38 @@ class JobRunner:
         except Exception as error:  # noqa: BLE001 - the words are in hand; this run goes on without the copy
             LOG.warning('job %s: speech not saved: %s', job.job_id, type(error).__name__)
         return stt, pieces
+
+    def _hosted_audio(self, job: Job, decoded, forgotten, private=()):
+        """Count retained sound frames from decoded samples after silence removal, before any transcription call."""
+        units_ms = 0
+        dispatched_ms = 0
+        heard = False
+        for a, b in asr.spans(decoded.walls, forgotten):
+            samples = decoded.pcm[a * opuslog.FRAME_SAMPLES:b * opuslog.FRAME_SAMPLES]
+            if any(samples):
+                heard = True
+                if not (self.cloud_asr and asr.touches(decoded.walls, a, b, private)):
+                    dispatched_ms += (b - a) * opuslog.FRAME_MS
+                units_ms += round(cloud_asr.sound_seconds(samples) * 50) * opuslog.FRAME_MS
+        if not heard:
+            return None
+        units_ms = max(units_ms, 1)  # signal below the silence floor is still dispatched, with a 1 ms floor
+        with self._transaction() as conn:
+            outcome = self.backend.hosted_audio(conn, job.account_id, job.job_id, units_ms, self.clock.now_ms(),
+                                                cloud=self.cloud_asr, dispatched_ms=dispatched_ms)
+        if outcome == 'audio-too-long':
+            raise HostedAudioTooLong()
+        if isinstance(outcome, dict):
+            raise HostedAudioPause(outcome['error'], outcome.get('reset_at_ms'))
+        return outcome
+
+    def _hosted_speech_cost(self, job: Job, model, part):
+        known = getattr(model, 'cost_known', False)
+        usd = getattr(model, 'cost_usd', None)
+        cost = (math.ceil(usd * 1_000_000)
+                if known and isinstance(usd, (int, float)) and not isinstance(usd, bool) and usd >= 0 else None)
+        with self._transaction() as conn:
+            self.backend.hosted_audio_cost(conn, job.account_id, job.job_id, part, cost, self.clock.now_ms())
 
     def serve(self, sleep=time.sleep, should_stop=lambda: False):
         """Jobs one at a time until a restart is needed. Returns the process exit code."""
@@ -809,7 +898,7 @@ def _child_main(settings: Settings, channel):
     runner = JobRunner(config.database_path, ModuleBackend(config), SYSTEM,
                        speech_loader=settings.speech_loader(),
                        voice_loader=lambda: diarize.load(settings.models_dir),
-                       voice_remote=settings.voice_remote(),
+                       voice_remote=settings.voice_remote(), cloud_asr=settings.cloud is not None,
                        report=lambda *message: channel.send(message), notify=wake.enqueue,
                        namer=functools.partial(default_namer, config=config),
                        busy_timeout_ms=worker_busy_timeout_ms(config))

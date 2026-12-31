@@ -308,12 +308,13 @@ def _delete_enrollments(conn, vault, account_id, ids):
 
 
 def _referenced(conn, vault, account_id, *, besides):
-    """Enrollment ids any stored document of the account references, leaving out profile `besides`."""
+    """Enrollment ids any stored document of the logical account references, leaving out profile `besides`."""
     ids = set()
-    for key, blob in conn.execute('SELECT profile_key, body FROM processing_voice_profile WHERE account_id = ?',
-                                  (account_id,)).fetchall():
-        if key != besides:
-            ids |= _enrollment_ids(_unseal(vault, conn, account_id, blob))
+    for target in _accounts(conn, account_id):
+        for key, blob in conn.execute('SELECT profile_key, body FROM processing_voice_profile WHERE account_id = ?',
+                                      (target,)).fetchall():
+            if key != besides:
+                ids |= _enrollment_ids(_unseal(vault, conn, target, blob))
     return ids
 
 
@@ -403,7 +404,9 @@ def put_profile(conn, vault, account_id, doc, *, replace=False, now_ms):
     if previous is not None:
         dropped = _enrollment_ids(previous) - _enrollment_ids(doc)
         if dropped:
-            _delete_enrollments(conn, vault, account_id, dropped - _referenced(conn, vault, account_id, besides=None))
+            unreferenced = dropped - _referenced(conn, vault, account_id, besides=None)
+            for target in _accounts(conn, account_id):
+                _delete_enrollments(conn, vault, target, unreferenced)
     sweep_orphans(conn, vault, account_id, now_ms=now_ms)
     return True
 
@@ -417,7 +420,9 @@ def delete_profile(conn, vault, account_id, profile_key, *, now_ms=None):
         ids = _enrollment_ids(_unseal(vault, conn, account_id, row[0]))
         conn.execute('DELETE FROM processing_voice_profile WHERE account_id = ? AND profile_key = ?',
                      (account_id, profile_key))
-        _delete_enrollments(conn, vault, account_id, ids - _referenced(conn, vault, account_id, besides=profile_key))
+        unreferenced = ids - _referenced(conn, vault, account_id, besides=profile_key)
+        for target in _accounts(conn, account_id):
+            _delete_enrollments(conn, vault, target, unreferenced)
     if now_ms is not None:
         sweep_orphans(conn, vault, account_id, now_ms=now_ms)
     return row is not None
@@ -456,6 +461,28 @@ def _each_document(conn, vault, account_id):
         yield key, _unseal(vault, conn, account_id, blob)
 
 
+def _accounts(conn, account_id):
+    from .. import hosted_delete, hosted_invites
+    scope = hosted_delete.processing_scope(conn, account_id)
+    owner = hosted_invites.owner_for_storage(conn, account_id)
+    if owner is not None and owner != scope:
+        return (scope, owner)
+    return (scope,) if scope != account_id else (account_id,)
+
+
+def documents(conn, vault, account_id):
+    """One logical account's profiles, newest revision per key, across its sign-in and hosted scopes."""
+    chosen = {}
+    for target in _accounts(conn, account_id):
+        for key, blob in conn.execute('SELECT profile_key, body FROM processing_voice_profile WHERE account_id = ?',
+                                      (target,)).fetchall():
+            doc = _unseal(vault, conn, target, blob)
+            if key not in chosen or doc['revision'] > chosen[key][0]['revision']:
+                chosen[key] = (doc, target)
+    for key, (doc, target) in chosen.items():
+        yield target, key, doc
+
+
 def rebuild_after_forget(conn, config, account_id, profile_keys, *, now_ms, vault=None):
     """1.2's `forget.py` calls this after it has removed forgotten samples from these profiles, in its transaction, and
     reports the forget done only once it returns. Each named document is masked again against every forget tombstone
@@ -487,16 +514,21 @@ def listing(conn, vault, account_id, *, now_ms=None):
     """`GET /v1/processing/voices`: the library, each profile's revision, and how many samples the server could not
     re-fingerprint from its own audio (contract 4.5). With `now_ms` (the route's write transaction), orphaned
     enrollment audio is swept first."""
+    accounts = _accounts(conn, account_id)
     if now_ms is not None:
-        sweep_orphans(conn, vault, account_id, now_ms=now_ms)
-    profiles, unrebuildable = [], 0
-    for key, doc in _each_document(conn, vault, account_id):
+        for target in accounts:
+            sweep_orphans(conn, vault, target, now_ms=now_ms)
+    profiles, unrebuildable, library = [], 0, None
+    for target, key, doc in documents(conn, vault, account_id):
         profiles.append({'profile_key': key, 'revision': doc['revision']})
+        library = library or doc['library_id']
         for sample in doc['samples']:
-            if _audio_of(conn, account_id, sample) is None:
+            if _audio_of(conn, target, sample) is None:
                 unrebuildable += 1
+    if library is None:
+        library = next((found for target in accounts if (found := library_of(conn, target)) is not None), None)
     profiles.sort(key=lambda p: int(p['profile_key']))
-    return {'library_id': library_of(conn, account_id), 'profiles': profiles, 'unrebuildable': unrebuildable}
+    return {'library_id': library, 'profiles': profiles, 'unrebuildable': unrebuildable}
 
 
 def usage(conn, account_id):
@@ -726,7 +758,7 @@ def match_batches(profiles, batches, segment_uid=None):
 def load_profiles(conn, vault, account_id, embedding_model=None):
     """One account's profiles for one job, and the newest revision among them."""
     profiles, revision = [], 0
-    for _key, doc in _each_document(conn, vault, account_id):
+    for _target, _key, doc in documents(conn, vault, account_id):
         profiles.append(Profile.from_document(doc, embedding_model))
         revision = max(revision, doc['revision'])
     return profiles, revision
@@ -748,17 +780,23 @@ def name_turns(conn, account_id, batches, *, vault=None, config=None, segment_ui
 
 def _audio_of(conn, account_id, sample):
     """Where the server could take a sample's audio from, or None: a stored segment covering its turn, or the
-    enrollment's stored PCM."""
-    if sample['enrollment'] is not None:
-        row = conn.execute('SELECT file FROM processing_enrollment WHERE account_id = ? AND enrollment_id = ?',
-                           (account_id, sample['enrollment']['enrollment_id'])).fetchone()
-        return None if row is None else ('enrollment', row[0])
-    turn = sample['turn']
-    if turn is None:
-        return None
-    row = conn.execute('SELECT 1 FROM processing_segment WHERE account_id = ? AND segment_uid = ? AND start_ms <= ? '
-                       'AND end_ms >= ?', (account_id, turn['segment_uid'], turn['start_ms'], turn['end_ms'])).fetchone()
-    return None if row is None else ('segment', turn)
+    enrollment's stored PCM, across the sign-in and hosted processing scopes."""
+    for target in _accounts(conn, account_id):
+        if sample['enrollment'] is not None:
+            row = conn.execute('SELECT file FROM processing_enrollment WHERE account_id = ? AND enrollment_id = ?',
+                               (target, sample['enrollment']['enrollment_id'])).fetchone()
+            if row is not None:
+                return ('enrollment', row[0], target)
+            continue
+        turn = sample['turn']
+        if turn is None:
+            continue
+        row = conn.execute('SELECT 1 FROM processing_segment WHERE account_id = ? AND segment_uid = ? '
+                           'AND start_ms <= ? AND end_ms >= ?',
+                           (target, turn['segment_uid'], turn['start_ms'], turn['end_ms'])).fetchone()
+        if row is not None:
+            return ('segment', turn, target)
+    return None
 
 
 def rebuild(db_path, account_id, *, vault, embed, turn_audio, embedding_model, busy_timeout_ms=None):
@@ -785,7 +823,7 @@ def rebuild(db_path, account_id, *, vault, embed, turn_audio, embedding_model, b
             for sample in doc['samples']:
                 source = _audio_of(conn, account_id, sample)
                 if source is not None and source[0] == 'enrollment':
-                    source = ('pcm', vault.read_file(conn, account_id, source[1]))
+                    source = ('pcm', vault.read_file(conn, source[2], source[1]))
                 sources.append((sample, source))
             snapshot.append((key, revision, _canonical(doc), sources))
         conn.execute('COMMIT')
