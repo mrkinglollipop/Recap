@@ -21,6 +21,15 @@ final class HostedCloudUsageTests: XCTestCase {
         XCTAssertEqual(usage.status(for: .audio), .near)
     }
 
+    func testOperatorStopStillExplainsItselfWhenNoFeaturesAreAdvertised() throws {
+        let usage = try fixture(features: "[]", stop: #""hosted-disabled""#)
+        for feature in HostedCloudFeature.allCases {
+            XCTAssertEqual(usage.status(for: feature), .servicePaused)
+            XCTAssertNil(usage.requestLimit(for: feature))
+        }
+        XCTAssertEqual(HostedCloudUsageNotice.make(from: usage)?.title, "Recap Cloud paused")
+    }
+
     func testOperatorPauseAndUnknownFutureStopsFailClosedWithoutChangingUsage() throws {
         for stop in [#""spending-paused""#, #""a-new-stop""#] {
             let usage = try fixture(stop: stop)

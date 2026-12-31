@@ -85,8 +85,9 @@ struct HostedCloudUsage: Decodable, Equatable {
     }
 
     func status(for feature: HostedCloudFeature) -> Status {
-        guard let row = allowance(for: feature) else { return .unavailable }
+        // An account-wide stop still explains itself when the server advertises no features.
         if stopReason != nil { return .servicePaused }
+        guard let row = allowance(for: feature) else { return .unavailable }
         if row.remaining == 0 { return .paused(resetAt: row.resetAt) }
         return row.remaining <= row.limit / 5 ? .near : .available
     }
