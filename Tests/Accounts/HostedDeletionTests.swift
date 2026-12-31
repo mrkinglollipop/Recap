@@ -145,18 +145,19 @@ final class HostedDeletionTransportTests: XCTestCase {
     }
 
     @MainActor private final class Fixture {
-        let items = FakeArchiveSecItems()
-        let apple = FakeAccountApple()
-        let http = HostedDeletionHTTP()
+        let items: FakeArchiveSecItems
+        let apple: FakeAccountApple
+        let http: HostedDeletionHTTP
         let memberships: HostedCloudMembershipStore
         let receipts: HostedDeletionReceiptStore
         let ordinarySessionStore: AccountSessionStore
         let model: HostedDeletionModel
         init() throws {
-            memberships = HostedCloudMembershipStore(items: items)
-            receipts = HostedDeletionReceiptStore(items: items)
-            ordinarySessionStore = AccountSessionStore(items: items)
-            try ordinarySessionStore.save(AccountSession(token: "ordinary-token", accountID: "fixture-account", appleUser: "fixture-sub", created: false))
+            let items = FakeArchiveSecItems(), apple = FakeAccountApple(), http = HostedDeletionHTTP()
+            let memberships = HostedCloudMembershipStore(items: items)
+            let receipts = HostedDeletionReceiptStore(items: items)
+            let ordinary = AccountSessionStore(items: items)
+            try ordinary.save(AccountSession(token: "ordinary-token", accountID: "fixture-account", appleUser: "fixture-sub", created: false))
             try memberships.save(HostedCloudMembership(origin: URL(string: "https://cloud.example.com")!,
                 session: AccountSession(token: "hosted-token", accountID: "fixture-account", appleUser: "fixture-sub", created: true),
                 joinedAt: 1000, active: true))
@@ -164,6 +165,8 @@ final class HostedDeletionTransportTests: XCTestCase {
                             .response(204, nil, ""),
                             .response(202, "application/json", #"{"state":"deleting","finished_at_ms":null}"#),
                             .response(200, "application/json", #"{"state":"deleted","finished_at_ms":1800000000000}"#)]
+            self.items = items; self.apple = apple; self.http = http
+            self.memberships = memberships; self.receipts = receipts; self.ordinarySessionStore = ordinary
             model = HostedDeletionModel(membershipStore: memberships, receipts: receipts, apple: apple, http: http,
                                         now: { Date(timeIntervalSince1970: 1_800_000_000) },
                                         newReceipt: { String(repeating: "R", count: 43) })

@@ -21,7 +21,7 @@ import AuthenticationServices
     private let http: any AccountHTTPTransport
     private let now: () -> Date
     private let newReceipt: () throws -> String
-    var membershipChanged: () -> Void
+    var membershipChanged: @MainActor () -> Void
     private var busy = false
 
     init(membershipStore: HostedCloudMembershipStore = HostedCloudMembershipStore(),
@@ -29,7 +29,7 @@ import AuthenticationServices
          apple: any AppleAccountAuthorizing = AppleAccountAuthorization(),
          http: any AccountHTTPTransport = AccountURLSession(timeout: 20),
          now: @escaping () -> Date = Date.init,
-         newReceipt: @escaping () throws -> String = HostedDeletionClient.newReceipt,
+         newReceipt: @escaping () throws -> String = { try HostedDeletionClient.newReceipt() },
          membershipChanged: @escaping () -> Void = {}) {
         self.membershipStore = membershipStore; self.receipts = receipts; self.apple = apple; self.http = http
         self.now = now; self.newReceipt = newReceipt; self.membershipChanged = membershipChanged

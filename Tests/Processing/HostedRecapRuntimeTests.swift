@@ -31,7 +31,7 @@ import GRDB
         let jobs = try fixture.jobs(conversation)
         XCTAssertEqual(jobs.map(\.state), ["done"])
         XCTAssertEqual(try fixture.items(conversation).map(\.text), ["Hosted fixture recap"])
-        let stored = try fixture.database.queue.read { try Data.fetchOne($0, sql: "SELECT request_body FROM job WHERE id=?", arguments: [jobs[0].id]) }
+        let stored = try await fixture.database.queue.read { try Data.fetchOne($0, sql: "SELECT request_body FROM job WHERE id=?", arguments: [jobs[0].id]) }
         XCTAssertNil(stored, "The phone clears the stored request after apply.")
         let put = try XCTUnwrap(server.putRequests.first)
         XCTAssertEqual(put.value(forHTTPHeaderField: "Authorization"), "Bearer hosted-token")
@@ -71,17 +71,17 @@ import GRDB
         let recap = try XCTUnwrap(try fixture.jobs(conversation).first)
         try await sandbox.runtime.submit(recap, settings: { fixture.settings })
         try await sandbox.runtime.reconcile()
-        let itemIDs = try fixture.database.queue.read { try Int64.fetchAll($0, sql: "SELECT id FROM item ORDER BY id") }
+        let itemIDs = try await fixture.database.queue.read { try Int64.fetchAll($0, sql: "SELECT id FROM item ORDER BY id") }
         let itemRef = "i\(try XCTUnwrap(itemIDs.first))"
         server.dayResult = #"{"paragraph":"Fixture day.","remember":[],"sections":[{"title":"Fixture","lines":[{"text":"A hosted day line.","items":["#(itemRef)"]}]}]}"#
-        let day: String = try XCTUnwrap(try fixture.database.queue.read { try String.fetchOne($0, sql: "SELECT day FROM conversation WHERE id=?", arguments: [conversation]) })
-        let revision = try fixture.database.queue.read { db in
+        let day: String = try XCTUnwrap(try await fixture.database.queue.read { try String.fetchOne($0, sql: "SELECT day FROM conversation WHERE id=?", arguments: [conversation]) })
+        let revision = try await fixture.database.queue.read { db in
             try Int64.fetchOne(db, sql: "SELECT rev FROM rollup_input WHERE scope_key=?", arguments: [day]) ?? 0
         }
-        try fixture.database.queue.write { db in
+        try await fixture.database.queue.write { db in
             try ExtractionJobs.queue(db, kind: "day", target: day, rev: revision, reason: "stale", settings: fixture.settings.forKind("day"), now: fixture.now)
         }
-        let dayJob = try XCTUnwrap(try fixture.database.queue.read { db in
+        let dayJob = try XCTUnwrap(try await fixture.database.queue.read { db in
             try Row.fetchAll(db, sql: "SELECT * FROM job WHERE kind='day' AND target=? AND state='queued'", arguments: [day]).map(ProcessingQueue.Job.init).first
         })
         XCTAssertTrue(await sandbox.runtime.owns(dayJob))
@@ -89,7 +89,7 @@ import GRDB
         try await sandbox.runtime.reconcile()
         XCTAssertEqual(server.ackOutcomes, ["applied", "applied"])
         XCTAssertTrue(server.putKinds.contains("summary"))
-        let summary = try XCTUnwrap(try fixture.database.queue.read { db in
+        let summary = try XCTUnwrap(try await fixture.database.queue.read { db in
             try String.fetchOne(db, sql: "SELECT body FROM summary WHERE scope='day' AND scope_key=?", arguments: [day])
         })
         XCTAssertTrue(summary.contains("A hosted day line."))
