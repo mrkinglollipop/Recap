@@ -704,10 +704,21 @@ final class ServerProcessingEngine: @unchecked Sendable {
             return try owes || owesRelease || !rows(Self.hostedWork, hosted: scope).isEmpty
         }
         var canUpload = true
+        var forgetUnavailable = false
         if owes {
             // Forget always runs before new audio, including after leave or with On-Device Only.
-            do { try await HostedAudioStorage.sendForgets(database, target: scope, api: api) }
-            catch { canUpload = false }
+            let reach = ServerReachability(defaults: defaults, account: "hosted-forget:" + scope.key)
+            do {
+                try await reach.observe(.request, now: clock) {
+                    try await HostedAudioStorage.sendForgets(database, target: scope, api: api)
+                }
+            } catch let error as ServerProcessingError where error.meansUnavailable || error.status == 401 {
+                canUpload = false
+                forgetUnavailable = true
+            } catch {
+                canUpload = false
+                forgetUnavailable = reach.requestsDown(now: clock())
+            }
         }
         if owesRelease { try await settleHostedTakeBacks(api, scope: scope) }
         guard active, try !onDeviceOnly() else {
@@ -716,9 +727,13 @@ final class ServerProcessingEngine: @unchecked Sendable {
         }
         try await hostedUsePhoneWhenUnreachable(scope: scope, feature: featureReach, upload: uploadReach,
                                                jobs: jobsReach, result: resultReach)
+        let waiting = try rows("sp.state IN ('waiting','uploading')", hosted: scope)
+        if forgetUnavailable && !waiting.isEmpty {
+            try takeBackLocally(waiting, reason: "hosted-forget-unavailable")
+            await hooksReturned()
+        }
         var returnedToPhone = false
-        let uploads = canUpload ? try rows("sp.state IN ('waiting','uploading')", hosted: scope) : []
-        uploadLoop: for row in uploads {
+        uploadLoop: for row in canUpload ? waiting : [] {
             guard try due(row.segment) else { continue }
             if try await !database.queue.read({ try HostedAudioStorage.permits($0, segment: row.segment, joinedAt: member.joinedAt) }) {
                 try takeBackLocally([row], reason: "hosted-private")

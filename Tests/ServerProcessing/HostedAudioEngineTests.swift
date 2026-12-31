@@ -266,6 +266,22 @@ final class HostedAudioEngineTests: XCTestCase {
         XCTAssertEqual(f.server.uploadCalls, 6)
     }
 
+    func testHostedForgetOutageLetsNewAudioTranscribeOnThePhoneWithoutUploading() async throws {
+        let f = try makeHosted(personalCloudDraft: true)
+        _ = await f.engine.tick()
+        let segment = try f.segmentID()
+        try f.write { try f.repository.forget(segmentID: segment, start: start, end: start + 5_000, in: $0) }
+        let new = try f.addSegment(after: 3_600_000)
+        f.server.forgetsUnreachable = true
+        _ = await f.engine.tick()
+        f.advance(minutes: 16)
+        _ = await f.engine.tick()
+        try await f.coordinator.catchUp()
+        XCTAssertEqual(f.server.uploadCalls, 3)
+        XCTAssertEqual(try f.chunkEngines(), ["fake"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: new.url.path))
+    }
+
     func testForgetSurvivesOfflineLeaveAndEngineRestart() async throws {
         let f = try makeHosted()
         _ = await f.engine.tick()
