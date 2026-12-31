@@ -127,6 +127,7 @@ final class ConversationAudioSignals {
     private let tuning: ConversationBoundarySignals.Tuning
     /// Tests: called as each recording's decode starts.
     var onDecode: (() -> Void)?
+    var onDecodeFrame: (() -> Void)?
     /// SRV-BRK: saved marks (the server's, or this phone's own earlier decode). Only for the default threshold, which is
     /// the one the server measures with; nil keeps everything in memory, as the unit-test host does.
     private let marks: BoundaryMarks?
@@ -183,7 +184,7 @@ final class ConversationAudioSignals {
         onDecode?()
         do {
             var undecodable = false
-            let reader = try SegmentAudioReader(url: url, onUndecodable: { undecodable = true })
+            let reader = try SegmentAudioReader(url: url, onUndecodable: { undecodable = true }, onDecode: onDecodeFrame)
             var parts: [ConversationBoundarySignals.Activity] = []
             while let group = try reader.nextGroup(), let frame = group.last {
                 let start = Int64(clamping: frame.wallMilliseconds)

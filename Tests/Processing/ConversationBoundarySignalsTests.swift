@@ -53,6 +53,58 @@ final class ConversationBoundarySignalsTests: XCTestCase {
         try FileManager.default.removeItem(at:url)
         XCTAssertTrue(try db.queue.read { try signals.read($0,chunks:chunks) }.isEmpty)
     }
+    func testGrowingCaptureDoesNotDecodeThePrefixAgain() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let capture = try CaptureStore(directory: root, rotationSeconds: 3_600)
+        let encoder = try OpusFrameEncoder()
+        let wave: [Int16] = (0..<320).map { index in Int16(280 * sin(Double(index) * .pi / 20)) }
+        let spoken = try encoder.encode(wave)
+        let origin: UInt64 = 100_000
+        // A sub-window of a long capture, with a true pause and a packet loss spanning a replay checkpoint.
+        // Bursted arrival times require the wall clock, not just the last packet's arrival.
+        func append(_ first: Int, _ limit: Int) throws {
+            for index in first..<limit {
+                if (9_001..<9_004).contains(index) { continue }
+                let packet = (6_000..<9_000).contains(index) ? CaptureSilence.packet : spoken
+                let arrival = origin + UInt64(index / 4 * 80)
+                try capture.append(.init(arrivalUnixMilliseconds: arrival, packetID: UInt16(index),
+                                         streamID: index < 12_000 ? 1 : 2, source: .live, opus: packet))
+            }
+        }
+        try append(0, 9_001)
+        let url = try XCTUnwrap(capture.segmentURLs().first)
+        let database = try RecapDatabase(path: ":memory:")
+        try database.queue.write {
+            try $0.execute(sql: "INSERT INTO segment(id,start_time,audio_path,uid) VALUES(1,100,?,'growth-test')",
+                           arguments: [url.lastPathComponent])
+        }
+        let chunks = [ConversationBuilder.Chunk(id: 1, segmentID: 1, segmentUID: "growth-test", start: 219_000, end: 220_000),
+                      .init(id: 2, segmentID: 1, segmentUID: "growth-test", start: 280_000, end: 281_000)]
+        let signals = ConversationAudioSignals(root: root)
+        var decoded = 0
+        signals.onDecodeFrame = { decoded += 1 }
+        func read(_ signals: ConversationAudioSignals) throws -> [VAD.Activity] {
+            try database.queue.read { try signals.read($0, chunks: chunks) }
+        }
+        let first = try read(signals)
+        XCTAssertTrue(VAD.shouldSplit(after: 220_000, before: 280_000, activity: first))
+        let prefix = decoded
+
+        // Resume once while recording, then read more after a stream change.
+        for (lo, hi) in [(9_001, 12_003), (12_003, 15_000)] {
+            let before = decoded
+            try append(lo, hi)
+            let activity = try read(signals)
+            let original = try read(ConversationAudioSignals(root: root))
+            XCTAssertEqual(activity, original, "incremental decode must match a fresh stream, not a reset at the checkpoint")
+            XCTAssertLessThanOrEqual(decoded - before, hi - lo + 1, "only new packets and their loss concealment")
+        }
+        XCTAssertEqual(prefix, 9_001)
+        XCTAssertEqual(decoded, 15_000)
+        try capture.close()
+    }
+
     func testSignalSplitIsRecordedReversibleAndManualCombineWins() throws {
         let f = try QueueFixture()
         try f.chunk("a",t0,t0+10_000); try f.chunk("b",t0+70_000,t0+80_000)
