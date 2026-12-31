@@ -486,8 +486,10 @@ final class RollupScheduler {
         // An unrelated revision bump while a request is in flight cannot retire it or buy
         // another copy. Apply records the latest revision if its exact input still matches.
         var needsRevision = previous != nil && built.map { $0 >= rev } == true
-        for row in try Row.fetchAll(db, sql: "SELECT input_rev,request_body,state FROM job WHERE kind=? AND target=? AND desired=1 AND state IN ('queued','sending','batched','received','failed') AND request_body IS NOT NULL", arguments: [kind, key]) {
-            if let input = RefreshInputs.userInput(row["request_body"]), RefreshInputs.hash(input) == fingerprint {
+        for row in try Row.fetchAll(db, sql: "SELECT generation,input_rev,request_body,state FROM job WHERE kind=? AND target=? AND desired=1 AND state IN ('queued','sending','batched','received','failed') AND request_body IS NOT NULL", arguments: [kind, key]) {
+            let generation: String = row["generation"]
+            let source = try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key=?", arguments: ["rollup.fingerprint." + generation])
+            if source == fingerprint || (RefreshInputs.userInput(row["request_body"]).map(RefreshInputs.hash) == fingerprint) {
                 return (row["state"] as String) == "failed" ? .settled : .none
             }
             if (row["input_rev"] as Int64) >= rev { needsRevision = true }
