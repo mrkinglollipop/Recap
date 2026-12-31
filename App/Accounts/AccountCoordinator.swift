@@ -327,7 +327,7 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
             catch AccountError.deletionInProgress { throw HostedCloudJoinFailure.deletionInProgress }
             catch { throw HostedCloudJoinFailure.unavailable }
             guard attempt == generation else { try? await joinTransport.endSession(token: reply.token); throw HostedCloudJoinFailure.cancelled }
-            try await accept(reply, appleUser: credential.user, transport: joinTransport)
+            try await accept(reply, appleUser: credential.user, transport: joinTransport, issuingOrigin: configuration.origin)
             guard let signedIn = session, signedIn.accountID == reply.accountId else { throw HostedCloudJoinFailure.unavailable }
             let membership = HostedCloudMembership(origin: configuration.origin, session: signedIn,
                                                    joinedAt: Int64(now().timeIntervalSince1970 * 1000), active: true)
@@ -349,11 +349,13 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
         }
     }
 
-    private func accept(_ reply: AppleSignInReply, appleUser: String, transport: (any AccountTransport)? = nil) async throws {
+    private func accept(_ reply: AppleSignInReply, appleUser: String, transport: (any AccountTransport)? = nil,
+                        issuingOrigin: URL? = nil) async throws {
         guard !reply.token.isEmpty, !reply.accountId.isEmpty else { throw AccountError.response }
         let active = transport ?? self.transport
         let attempt = generation
-        let next = AccountSession(token: reply.token, accountID: reply.accountId, appleUser: appleUser, created: reply.created)
+        let next = AccountSession(token: reply.token, accountID: reply.accountId, appleUser: appleUser, created: reply.created,
+                                  issuingOrigin: issuingOrigin)
         let profile = try await database.queue.read { try Row.fetchOne($0, sql: "SELECT account_id FROM profile WHERE id=1") }
         guard attempt == generation else { try? await active.endSession(token: reply.token); return }
         if let profile, (profile["account_id"] as String?) != reply.accountId {
@@ -517,11 +519,15 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
     }
     private var onBundledServer = AccountConfiguration.usesBundledServer
     func resumeSetup() { recordingWithoutSetup = false; defaults.set(false, forKey: "account.recordNow") }
+    private func transport(for ending: AccountSession) -> any AccountTransport {
+        guard let origin = ending.issuingOrigin else { return transport }
+        return hostedTransport?(origin) ?? RecapAccountTransport(baseURL: origin)
+    }
     func signOut() async {
         guard !busy, let ending = session else { return }
         busy = true; defer { busy = false }
         do {
-            try await transport.endSession(token: ending.token)
+            try await transport(for: ending).endSession(token: ending.token)
             try clearSession()
         } catch { message = "Couldn’t sign out. Connect to the internet and try again." }
     }
@@ -556,7 +562,7 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
             case .revoked:
                 // Clear locally even offline. The server independently handles Apple's revocation notifications.
                 try clearSession()
-                try? await transport.endSession(token: checking.token)
+                try? await transport(for: checking).endSession(token: checking.token)
             case .notFound, .transferred: credentialWarning = "Check your Apple Account in Settings"
             case .authorized: credentialWarning = nil
             }

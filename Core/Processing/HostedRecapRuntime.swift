@@ -215,6 +215,12 @@ actor HostedRecapRuntime {
             try? await jobStore.close(storedID, scope: scope)
             return
         }
+        // A proxy 5xx may have arrived after admission committed. Keep the ID and recover by lookup;
+        // only explicit admission rejections below may release the reservation.
+        if [408, 425, 500, 502, 504].contains(status) { // ambiguous PUT outcome
+            try? queue.scheduleHostedPoll(hostedID: hostedID, until: now() + retryDelay)
+            return
+        }
         try? queue.releaseUnsentHosted(generation: generation)
         try? await jobStore.close(storedID, scope: scope)
         let delay: Int64

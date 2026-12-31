@@ -634,6 +634,31 @@ import GRDB
         XCTAssertEqual(queued.compactMap { $0["reason"] as String? }, ["stale"])
     }
 
+    func testAmbiguousPutFailureKeepsHostedIDForLookupAndSameIDReplay() async throws {
+        for status in [502, 504] {
+            let fixture = try QueueFixture()
+            let server = FakeHostedServer()
+            let sandbox = try Sandbox(fixture: fixture, server: server)
+            let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+            try sandbox.join(joinedAt: t0 - 1_000)
+            let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+            server.putRefusal = (status, "")
+            _ = await sandbox.runtime.submit(job, settings: { fixture.settings })
+            let firstID = try XCTUnwrap(server.putIDs.first)
+            XCTAssertEqual(server.putIDs.count, 1)
+            let membership = try XCTUnwrap(try sandbox.membership.read())
+            let scope = HostedJobScope(origin: sandbox.configuration.origin, accountID: membership.session.accountID)
+            let pending = try await sandbox.jobs.pendingIDs(scope: scope)
+            XCTAssertEqual(pending.count, 1, "HTTP \(status) may have committed; keep the hosted ID and outbox record.")
+            XCTAssertEqual(try fixture.jobs(conversation).map(\.state), ["sending"])
+            server.putRefusal = nil
+            fixture.now += 16_000
+            await sandbox.runtime.reconcile()
+            XCTAssertEqual(server.putIDs.count, 2)
+            XCTAssertEqual(server.putIDs[1], firstID, "Recovery after the API's own 404 replays the same ID.")
+        }
+    }
+
     @MainActor private final class Sandbox {
         let configuration: HostedCloudConfiguration
         let membership: HostedCloudMembershipStore

@@ -7,6 +7,8 @@ struct AccountSession: Codable, Equatable, CustomStringConvertible, CustomDebugS
     let accountID: String
     let appleUser: String
     let created: Bool
+    /// Set only for a hosted enrollment session, so sign-out and session revocation reach the server that issued it.
+    var issuingOrigin: URL? = nil
     var description: String { "Recap session" }
     var debugDescription: String { description }
 }
