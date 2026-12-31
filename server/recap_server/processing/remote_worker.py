@@ -543,7 +543,12 @@ class RemoteRunner:
                     if not self._started[server.name]:
                         server.state('start')
                         self._started[server.name] = True
-                    job = server.claim()
+                    try:
+                        job = server.claim()
+                    except ServerError:
+                        # The claim may have committed before its reply was lost; recover it when the server answers.
+                        server.mark_recover()
+                        raise
                 except ServerError as error:
                     self._down(server, error)
                     continue

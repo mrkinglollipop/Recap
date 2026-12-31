@@ -43,6 +43,7 @@ class FakeRecapServer:
         self.speech = {}
         self.paused = False
         self.claim_delay = 0.0
+        self.claim_then_delay = 0.0
         self.cancelled = set()
         self.recover_charged = 0
         self.lock = threading.Lock()
@@ -111,6 +112,7 @@ class FakeRecapServer:
         if path == '/v1/worker/claim':
             if self.claim_delay:
                 time.sleep(self.claim_delay)
+            selected = None
             with self.lock:
                 if self.paused:
                     return 200, {'job': None}
@@ -118,9 +120,14 @@ class FakeRecapServer:
                     job = self.jobs[job_id]
                     if job['state'] == 'queued':
                         job['state'] = 'running'
-                        return 200, {'job': {key: job[key] for key in
-                                             ('job_id', 'account_id', 'segment_uid', 'upload_id', 'generation', 'kind')}}
+                        selected = {key: job[key] for key in
+                                    ('job_id', 'account_id', 'segment_uid', 'upload_id', 'generation', 'kind')}
+                        break
+            if selected is None:
                 return 200, {'job': None}
+            if self.claim_then_delay:
+                time.sleep(self.claim_then_delay)
+            return 200, {'job': selected}
         match = re.fullmatch(r'/v1/worker/jobs/([0-9a-f-]{36})/(input|audio|renew|speech|complete|fail)', path)
         if match:
             job_id, action = match.groups()
@@ -652,3 +659,26 @@ def test_supervisor_heartbeats_other_servers_while_a_job_runs(tmp_path):
             assert any(r['path'].endswith('/renew') for r in first.requests)
         finally:
             supervisor.close()
+
+
+def test_lost_claim_reply_is_recovered_before_polling_again(tmp_path):
+    with FakeRecapServer(FIRST_KEY, 'first') as first, FakeRecapServer(SECOND_KEY, 'second') as second:
+        job = first.add_job(frames=150)
+        first.claim_then_delay = 0.4
+        settings = settings_for(tmp_path, [('first', first.url, FIRST_KEY), ('second', second.url, SECOND_KEY)],
+                                timeout=0.15)
+        calls = []
+        r = rw.RemoteRunner(settings, speech_loader=lambda: FakeSpeech(calls), voice_loader=lambda: FakeVoice(),
+                            clock=lambda: 1000.0)
+        try:
+            assert r.claim_next() is None  # first's claim reply timed out; its commit is still running
+            assert first.jobs[job['job_id']]['state'] == 'running'
+            assert (settings.state_dir / 'first' / 'recover').is_file()
+            first.claim_then_delay = 0.0
+            r._down_until['first'] = 0.0
+            found = r.claim_next()
+            assert found is not None and found[0].name == 'first' and found[1].job_id == job['job_id']
+            assert r.run_job(*found) == 'done'
+            assert set(first.results) == {job['job_id']}
+        finally:
+            r.close()
