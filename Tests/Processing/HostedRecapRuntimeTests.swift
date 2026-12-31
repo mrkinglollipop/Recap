@@ -259,6 +259,49 @@ import GRDB
         XCTAssertEqual(server.putIDs.count, 2, "The proper API 404 then allows the same ID after the backoff.")
     }
 
+    func testOnDeviceOnlyStopsRecoveryResubmission() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        server.putBehavior = .loseWithoutAdmission
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+        try sandbox.join(joinedAt: t0 - 1_000)
+        let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+        _ = await sandbox.runtime.submit(job, settings: { fixture.settings })
+        XCTAssertEqual(server.putIDs.count, 1)
+        fixture.now += 16_000
+        let localOnly = HostedRecapRuntime(queue: fixture.queue, configuration: sandbox.configuration,
+                                           membershipStore: sandbox.membership, jobStore: sandbox.jobs, http: server,
+                                           now: { fixture.now }, onDeviceOnly: { true })
+        await localOnly.reconcile()
+        XCTAssertEqual(server.putIDs.count, 1, "On-Device Only must stop a lost-reply recovery PUT.")
+        XCTAssertEqual(server.requests.filter { $0.url?.path.hasPrefix("/v1/hosted/jobs/") == true }.count, 1)
+    }
+
+    func testPendingSuccessorMappingRecoversAfterSaveBeforeRebind() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+        try sandbox.join(joinedAt: t0 - 1_000)
+        let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+        _ = await sandbox.runtime.submit(job, settings: { fixture.settings })
+        XCTAssertEqual(server.putIDs.count, 1)
+        let membership = try XCTUnwrap(try sandbox.membership.read())
+        let scope = HostedJobScope(origin: sandbox.configuration.origin, accountID: membership.session.accountID)
+        let originalID = try XCTUnwrap(UUID(uuidString: server.putIDs[0]))
+        let original = try XCTUnwrap(try await sandbox.jobs.read(originalID, scope: scope))
+        let successor = try XCTUnwrap(try await sandbox.jobs.replacement(for: originalID, scope: scope, current: original.target,
+                                                                       serverState: .expired, serverError: "result-expired"))
+        let resumed = HostedRecapRuntime(queue: fixture.queue, configuration: sandbox.configuration,
+                                         membershipStore: sandbox.membership, jobStore: sandbox.jobs, http: server,
+                                         now: { fixture.now })
+        await resumed.reconcile()
+        XCTAssertEqual(server.putIDs.count, 2)
+        XCTAssertEqual(server.putIDs[1], successor.id.uuidString.lowercased())
+        XCTAssertNotNil(try fixture.queue.hostedNeed(forHostedID: successor.id))
+    }
+
     @MainActor private final class Sandbox {
         let configuration: HostedCloudConfiguration
         let membership: HostedCloudMembershipStore
