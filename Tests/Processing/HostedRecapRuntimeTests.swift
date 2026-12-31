@@ -290,9 +290,11 @@ import GRDB
         let membership = try XCTUnwrap(try sandbox.membership.read())
         let scope = HostedJobScope(origin: sandbox.configuration.origin, accountID: membership.session.accountID)
         let originalID = try XCTUnwrap(UUID(uuidString: server.putIDs[0]))
-        let original = try XCTUnwrap(try await sandbox.jobs.read(originalID, scope: scope))
-        let successor = try XCTUnwrap(try await sandbox.jobs.replacement(for: originalID, scope: scope, current: original.target,
-                                                                       serverState: .expired, serverError: "result-expired"))
+        let storedOriginal = try await sandbox.jobs.read(originalID, scope: scope)
+        let original = try XCTUnwrap(storedOriginal)
+        let storedSuccessor = try await sandbox.jobs.replacement(for: originalID, scope: scope, current: original.target,
+                                                                 serverState: .expired, serverError: "result-expired")
+        let successor = try XCTUnwrap(storedSuccessor)
         let resumed = HostedRecapRuntime(queue: fixture.queue, configuration: sandbox.configuration,
                                          membershipStore: sandbox.membership, jobStore: sandbox.jobs, http: server,
                                          now: { fixture.now })
