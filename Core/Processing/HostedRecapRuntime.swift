@@ -121,6 +121,7 @@ actor HostedRecapRuntime {
     }
 
     private func advance(_ stored: HostedStoredJob, scope: HostedJobScope, allowSubmit: Bool) async throws -> HostedJobCollector.Progress {
+        let membershipStore = self.membershipStore
         let remote = HostedJobClient(configuration: configuration, http: http) { _ in
             (try? membershipStore.read()) ?? nil
         }
