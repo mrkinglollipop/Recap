@@ -513,8 +513,7 @@ struct RecapsList: View {
     }
     private func openHostedUsage() {
         settingsRequest += 1
-        settingsTarget = SettingsTarget(page: .hostedUsage, request: settingsRequest)
-        openSettings()
+        presentSettings(SettingsTarget(page: .hostedUsage, request: settingsRequest))
     }
     private func openIncomingImport() {
         guard !sample, library == nil, sidebarState.wrappedValue.consumeImportRequest(importRouter.request) else { return }
