@@ -21,6 +21,8 @@ def main(argv=None):
     commands.add_parser('migrate', help='create the database if needed and apply migrations')
     commands.add_parser('pending-migrations', help='list migrations not yet applied (changes nothing)')
     commands.add_parser('rotate-epoch', help='give the database a new epoch (after a restore)')
+    restore = commands.add_parser('restore', help='replace the stopped database from a backup, discarding hosted state; stop the service first (Linux open-file check refuses if detected)')
+    restore.add_argument('backup', help='SQLite backup file to restore')
     invite = commands.add_parser('hosted-invite-create', help='create a single-use hosted invitation')
     invite.add_argument('--expires-in-hours', type=int, default=168, help='1 to 720 hours (default 168)')
     revoke = commands.add_parser('hosted-invite-revoke', help='revoke an unused hosted invitation')
@@ -127,6 +129,24 @@ def main(argv=None):
             return
         finally:
             mirror_audio_bucket.close(remote)
+    if args.command == 'restore':
+        from pathlib import Path
+        from . import hosted_restore
+        if not config.data_dir.is_dir():
+            sys.exit('RECAP_DATA_DIR must be an existing directory.')
+        try:
+            previous, checkpointed = hosted_restore.restore_backup(config, Path(args.backup))
+        except hosted_restore.RestoreError as error:
+            sys.exit(str(error))
+        print('Restored.')
+        if previous is not None and not checkpointed and previous.exists():
+            print(f'Warning: live database could not be checkpointed; moved it aside unchanged at {previous}')
+        elif previous is not None and not checkpointed:
+            print(f'Warning: no live database file was present; moved leftover sidecars aside unchanged at '
+                  f'{previous} (sidecars -wal and -shm)')
+        elif previous is not None:
+            print(f'Previous database saved at {previous}')
+        return
     if args.command == 'rotate-epoch':
         from . import db, epoch
         if not config.database_path.is_file():
