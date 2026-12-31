@@ -85,7 +85,7 @@ struct AISettingsScreen: View {
                 // A bulk, paid action: last, behind its own plan-and-price screen (RedoAllRecapsScreen).
                 NavigationLink("Redo All Recaps") { RedoAllRecapsScreen(provider: provider) }
             } header: { Text("Your Recaps").textCase(nil) } footer: {
-                Text("Both show the price before anything runs.")
+                Text(activeOwnModelTitle == nil ? "Both show the price before anything runs." : "Your computer writes these recaps. No paid key is used.")
             }.disabled(provider.onDeviceOnly)
             // The single-row pages share one section, each with its current value and no footer.
             // Each other AI step has its own model, one row in.

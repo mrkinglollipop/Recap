@@ -86,6 +86,9 @@ import GRDB
         if case .conversation = improveScope { return progress.blocksOtherWrites }
         return progress.running
     }
+    func canImprove(_ plan: ImprovePlan) -> Bool {
+        plan.settings.provider == ProcessingProvider.ownModel.rawValue || settings.improveKeySaved
+    }
     func beginImprove() {
         refresh()
         guard let plan, !busy, !improveBlocked else { return }
