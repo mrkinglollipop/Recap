@@ -58,6 +58,12 @@ struct HostedCloudUsageScreen: View {
     @State private var window: UIWindow?
     @State private var confirmLeave = false
     @State private var confirmDeletion = false
+    @State private var turnOnInvitation: TurnOnPresentation?
+
+    private struct TurnOnPresentation: Identifiable {
+        let id = UUID()
+        let view: HostedInvitationView
+    }
 
     var body: some View {
         List {
@@ -114,9 +120,11 @@ struct HostedCloudUsageScreen: View {
             }
             if let cloud = hostedContext?.model {
                 HostedCloudManagementSection(cloud: cloud, window: window,
-                                             confirmLeave: $confirmLeave, confirmDeletion: $confirmDeletion)
+                                             confirmLeave: $confirmLeave, confirmDeletion: $confirmDeletion,
+                                             turnOn: { presentTurnOn(cloud) })
             }
-        }.background(WindowAnchor { window = $0 }.frame(width: 0, height: 0).accessibilityHidden(true))
+        }.sheet(item: $turnOnInvitation) { $0.view }
+        .background(WindowAnchor { window = $0 }.frame(width: 0, height: 0).accessibilityHidden(true))
         .listStyle(.insetGrouped).recapGroupedList()
         .navigationTitle("Recap Cloud").navigationBarTitleDisplayMode(.inline)
         .task { if model.state == .loading { await model.refresh() } }
@@ -142,6 +150,11 @@ struct HostedCloudUsageScreen: View {
         } message: {
             Text("This deletes what Recap Cloud stored on its server. Your recordings, recaps, account and saved keys on this iPhone stay. You’ll confirm with Apple first.")
         }
+    }
+
+    private func presentTurnOn(_ cloud: HostedCloudModel) {
+        guard let invitation = cloud.turnOnInvitation() else { return }
+        turnOnInvitation = TurnOnPresentation(view: invitation)
     }
 
     private func month(_ usage: HostedCloudUsage) -> some View {
@@ -176,10 +189,12 @@ private struct HostedCloudManagementSection: View {
     let window: UIWindow?
     @Binding var confirmLeave: Bool
     @Binding var confirmDeletion: Bool
+    let turnOn: () -> Void
     @ObservedObject private var deletion: HostedDeletionModel
 
-    init(cloud: HostedCloudModel, window: UIWindow?, confirmLeave: Binding<Bool>, confirmDeletion: Binding<Bool>) {
-        self.cloud = cloud; self.window = window
+    init(cloud: HostedCloudModel, window: UIWindow?, confirmLeave: Binding<Bool>, confirmDeletion: Binding<Bool>,
+         turnOn: @escaping () -> Void) {
+        self.cloud = cloud; self.window = window; self.turnOn = turnOn
         _confirmLeave = confirmLeave; _confirmDeletion = confirmDeletion
         _deletion = ObservedObject(wrappedValue: cloud.deletion)
     }
@@ -205,6 +220,9 @@ private struct HostedCloudManagementSection: View {
                                 .frame(minHeight: RecapStyle.minimumTapTarget)
                             if cloud.isActive {
                                 Button("Leave Recap Cloud") { confirmLeave = true }
+                                    .frame(minHeight: RecapStyle.minimumTapTarget)
+                            } else if deletion.phase == .idle {
+                                Button("Turn Recap Cloud Back On", action: turnOn)
                                     .frame(minHeight: RecapStyle.minimumTapTarget)
                             }
                         }
@@ -247,6 +265,8 @@ private struct HostedCloudManagementSection: View {
             VStack(alignment: .leading, spacing: RecapSpacing.xSmall) {
                 Label("Hosted data deleted", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
                 Text("Your recordings, recaps, account and saved keys on this iPhone stay.")
+                    .font(.subheadline).foregroundStyle(.recapQuiet)
+                Text("A new invitation is needed to use Recap Cloud again.")
                     .font(.subheadline).foregroundStyle(.recapQuiet)
             }.accessibilityElement(children: .combine)
         case .expired:

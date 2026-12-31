@@ -7,6 +7,7 @@ struct HostedCloudMembership: Codable, Equatable {
     let origin: URL
     let session: AccountSession
     /// Milliseconds since the epoch on this iPhone, in the same clock domain as conversation start times.
+    /// Turning hosted processing back on moves this forward so recordings made while it was off stay off it.
     let joinedAt: Int64
     var active: Bool
 
@@ -20,6 +21,10 @@ struct HostedCloudMembership: Codable, Equatable {
 
 enum HostedCloudJoinFailure: Error, Equatable {
     case existingSetup, invalidInvitation, cancelled, deletionInProgress, unavailable
+}
+
+enum HostedCloudRejoinFailure: Error, Equatable {
+    case notEnrolled, cancelled, differentAccount, unavailable
 }
 
 /// One device-only item, separate from the normal account and provider keys. Keep the hosted credential

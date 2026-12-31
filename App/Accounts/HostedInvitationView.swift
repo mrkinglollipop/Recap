@@ -3,11 +3,13 @@ import SwiftUI
 /// Collects consent before giving the code to the enrollment service. No recording, account setup,
 /// or provider choice belongs to this view.
 struct HostedInvitationView: View {
-    enum Failure: Error, Equatable { case serverConnected, invalidInvitation, cancelled }
+    enum Failure: Error, Equatable { case serverConnected, invalidInvitation, notEnrolled, differentAccount, unavailable, cancelled }
+    enum Purpose: Equatable { case join, turnOn }
     private enum Page { case code, review, success }
 
     let configuration: HostedCloudConfiguration
     let eligible: Bool
+    let purpose: Purpose
     let redeem: (String, UIWindow) async throws -> Void
     let finished: () -> Void
     let onDeviceOnlyAfterJoin: () -> Bool
@@ -22,17 +24,18 @@ struct HostedInvitationView: View {
     @State private var issue: Failure?
     @State private var unavailable = false
 
-    init(configuration: HostedCloudConfiguration, initialCode: String? = nil, eligible: Bool,
+    init(configuration: HostedCloudConfiguration, initialCode: String? = nil, purpose: Purpose = .join, eligible: Bool,
          redeem: @escaping (String, UIWindow) async throws -> Void, finished: @escaping () -> Void,
          onDeviceOnlyAfterJoin: @escaping () -> Bool = { false }) {
         self.configuration = configuration
         self.eligible = eligible
+        self.purpose = purpose
         self.redeem = redeem
         self.finished = finished
         self.onDeviceOnlyAfterJoin = onDeviceOnlyAfterJoin
-        let invite = initialCode.flatMap(HostedCloudConfiguration.invitationCode)
+        let invite = purpose == .join ? initialCode.flatMap(HostedCloudConfiguration.invitationCode) : nil
         _code = State(initialValue: invite ?? "")
-        _page = State(initialValue: invite == nil ? .code : .review)
+        _page = State(initialValue: purpose == .turnOn ? .review : (invite == nil ? .code : .review))
     }
 
     var body: some View {
@@ -52,12 +55,12 @@ struct HostedInvitationView: View {
             .navigationTitle("Recap Cloud")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if eligible && issue != .serverConnected && page == .review {
+                if purpose == .join && eligible && issue != .serverConnected && page == .review {
                     ToolbarItem(placement: .topBarLeading) {
                         Button("Back", systemImage: "chevron.left", action: editCode).disabled(busy)
                     }
                 }
-                if page == .code || !eligible || issue == .serverConnected {
+                if page == .code || (purpose == .turnOn && page == .review) || !eligible || issue == .serverConnected {
                     ToolbarItem(placement: .cancellationAction) {
                         Button("Close", systemImage: "xmark", role: .close) { dismiss() }.disabled(busy)
                     }
@@ -91,11 +94,14 @@ struct HostedInvitationView: View {
 
     private var terms: some View {
         Group {
-            intro("Try Recap Cloud", detail: "We do the processing for you. No server or AI keys to set up.")
+            intro(termsTitle, detail: "We do the processing for you. No server or AI keys to set up.")
             Section {
                 RecapRows {
                     term("About one month free", detail: "Nothing is charged during the test.")
                     term("Your main phone", detail: "If you already use Recap on another phone, joining makes this one your main Recap Cloud phone.")
+                    if purpose == .turnOn {
+                        term("While it was off", detail: "Recordings made while Recap Cloud was off stay off it.")
+                    }
                     term("About $19 a month later", detail: "Only if you choose to subscribe.")
                 }
             }
@@ -110,19 +116,39 @@ struct HostedInvitationView: View {
                 Text(configuration.processingDisclosure)
             } header: { Text("Where recordings are processed").textCase(nil) }
                 .listRowBackground(Color.clear)
+            if issue == .notEnrolled {
+                Section {
+                    Label("This account isn’t in the free test anymore. Ask for a new invitation.", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.recapQuiet).accessibilityAddTraits(.updatesFrequently)
+                }.listRowBackground(Color.clear)
+            }
+            if issue == .differentAccount {
+                Section {
+                    Label("Sign in with the Apple Account you used to join Recap Cloud.", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.recapQuiet).accessibilityAddTraits(.updatesFrequently)
+                }.listRowBackground(Color.clear)
+            }
             if unavailable {
                 Section {
-                    Label("Couldn’t join Recap Cloud. Try again when connected.", systemImage: "exclamationmark.triangle")
+                    Label(unavailableText, systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.recapQuiet).accessibilityAddTraits(.updatesFrequently)
                 }.listRowBackground(Color.clear)
             }
             if busy {
-                Section { ProgressView("Joining the free test…") }.listRowBackground(Color.clear)
+                Section { ProgressView(busyTitle) }.listRowBackground(Color.clear)
             } else {
-                primary("Join the Free Test", action: join).disabled(window == nil)
+                primary(primaryTitle, action: join).disabled(window == nil)
             }
         }
     }
+
+    private var termsTitle: LocalizedStringKey { purpose == .turnOn ? "Turn Recap Cloud Back On" : "Try Recap Cloud" }
+    private var primaryTitle: LocalizedStringKey { purpose == .turnOn ? "Turn Recap Cloud Back On" : "Join the Free Test" }
+    private var busyTitle: LocalizedStringKey { purpose == .turnOn ? "Turning on Recap Cloud…" : "Joining the free test…" }
+    private var unavailableText: LocalizedStringKey {
+        purpose == .turnOn ? "Couldn’t turn on Recap Cloud. Try again when connected." : "Couldn’t join Recap Cloud. Try again when connected."
+    }
+    private var successTitle: LocalizedStringKey { purpose == .turnOn ? "You’re back in" : "You’re in" }
 
     private var serverConnected: some View {
         Group {
@@ -133,7 +159,7 @@ struct HostedInvitationView: View {
 
     private var success: some View {
         Group {
-            intro("You’re in", detail: Self.successDetail(onDeviceOnly: onDeviceOnlyAfterJoin()))
+            intro(successTitle, detail: Self.successDetail(onDeviceOnly: onDeviceOnlyAfterJoin()))
             primary("Done") { finished(); dismiss() }
         }
     }
@@ -144,7 +170,7 @@ struct HostedInvitationView: View {
             : "Recap Cloud is on. You won’t be charged during the test."
     }
 
-    private func intro(_ title: String, detail: String) -> some View {
+    private func intro(_ title: LocalizedStringKey, detail: String) -> some View {
         Section {
             VStack(alignment: .leading, spacing: RecapSpacing.small) {
                 if page == .success {
@@ -190,15 +216,27 @@ struct HostedInvitationView: View {
     }
 
     private func join() {
-        guard eligible, !busy, let window, let entered = HostedCloudConfiguration.invitationCode(code) else { return }
-        unavailable = false; busy = true
+        guard eligible, !busy, let window else { return }
+        let entered: String
+        if purpose == .turnOn { entered = "" }
+        else {
+            guard let value = HostedCloudConfiguration.invitationCode(code) else { return }
+            entered = value
+        }
+        issue = nil; unavailable = false; busy = true
         Task {
             defer { busy = false }
             do {
                 try await redeem(entered, window)
-                code = ""; page = .success; focusHeading = true
+                if purpose == .join { code = "" }
+                page = .success; focusHeading = true
             } catch Failure.invalidInvitation {
-                issue = .invalidInvitation; page = .code; focusCode = true
+                if purpose == .turnOn { issue = .notEnrolled }
+                else { issue = .invalidInvitation; page = .code; focusCode = true }
+            } catch Failure.notEnrolled {
+                issue = .notEnrolled
+            } catch Failure.differentAccount {
+                issue = .differentAccount
             } catch Failure.serverConnected {
                 issue = .serverConnected; focusHeading = true
             } catch Failure.cancelled {
