@@ -355,19 +355,23 @@ actor TemplateIdeaDrafter {
 
     /// Nil when nothing may or need be sent; the editor then opens with the idea's own name and context.
     func draft(_ idea: TemplateIdea) async -> TemplateIdeaDraft? {
-        await run(system: Self.system, cacheKey: idea.key, fallbackName: idea.suggestedName, fallbackContext: idea.suggestedContext) { db in
+        await run(system: Self.system, cacheKey: idea.key, fallbackName: idea.suggestedName, fallbackContext: idea.suggestedContext) { db, hosted in
             var inputs: [[String: String]] = []
             for id in idea.conversationIDs where inputs.count < Self.maxInputs {
                 guard try !RuleProcessingIntervals.conversation(db, id: id).isKeptPrivate,
                       let row = try Row.fetchOne(db, sql: """
-                        SELECT CASE WHEN json_valid(body) THEN json_extract(body,'$.title') END AS title,
+                        SELECT run_id,CASE WHEN json_valid(body) THEN json_extract(body,'$.title') END AS title,
                                CASE WHEN json_valid(body) THEN json_extract(body,'$.gist') END AS gist
                         FROM summary WHERE scope='conversation' AND scope_key=?
                         """, arguments: [String(id)]) else { continue }
+                if let hosted {
+                    guard try hosted.includes(db, conversation: id), let run: Int64 = row["run_id"],
+                          try hosted.includes(db, ProcessingQueue.recordedInputs(db, run: run)) else { continue }
+                }
                 inputs.append(["title": (row["title"] as String?) ?? "", "summary": (row["gist"] as String?) ?? ""])
             }
             guard inputs.count >= 2 else { return nil }
-            return try JSONSerialization.data(withJSONObject: ["recurs": idea.title, "recordings": inputs], options: [.sortedKeys])
+            return try JSONSerialization.data(withJSONObject: ["recurs": hosted == nil ? idea.title : "Recording theme", "recordings": inputs], options: [.sortedKeys])
         }
     }
 
@@ -376,27 +380,29 @@ actor TemplateIdeaDrafter {
         let name = TemplateIdeas.clean(name), purpose = TemplateIdeas.clean(purpose)
         guard !(name + purpose).isEmpty else { return nil }
         return await run(system: Self.suggestSystem, cacheKey: "suggest", fallbackName: String(name.unicodeScalars.prefix(RecapTemplates.maxNameScalars)),
-                         fallbackContext: purpose) { _ in
+                         fallbackContext: purpose) { _, _ in
             try JSONSerialization.data(withJSONObject: ["name": name, "what_it_is_for": purpose], options: [.sortedKeys])
         }
     }
 
     /// The one call: cached reply for the same input and model, else the spending check, a counted attempt, the request.
     private func run(system: String, cacheKey: String, fallbackName: String, fallbackContext: String,
-                     input makeInput: @escaping (Database) throws -> Data?) async -> TemplateIdeaDraft? {
+                     input makeInput: @escaping (Database, HostedConversationEligibility?) throws -> Data?) async -> TemplateIdeaDraft? {
         guard !defaults.bool(forKey: "processing.onDeviceOnly") else { return nil }
         // AI › Other Uses › Ideas: defaults to Sonnet on Claude unless the owner selects another model.
         let settings = ConversationBuilder.JobSettings.forUse(.ideas, defaults: defaults)
         let model = settings.model
         let stamp = now(), threshold = SpendThreshold(defaults: defaults).microUSD
-        let hosted = await client.hostedSummaryActive(schemaName: "template_idea")
+        let route = client.claimSummaryRoute(schemaName: "template_idea")
+        let hosted: HostedConversationEligibility?
+        if case .hosted(let membership) = route { hosted = .init(joinedAt: membership.joinedAt) } else { hosted = nil }
         let prepared: (String, String, Int64)?
         do {
             prepared = try await database.queue.write { db -> (String, String, Int64)? in
-                guard let data = try makeInput(db) else { return nil }
+                guard let data = try makeInput(db, hosted) else { return nil }
                 let fingerprint = SHA256.hash(data: data + Data((system + model).utf8)).map { String(format: "%02x", $0) }.joined()
                 if let cached = Self.cached(db, key: cacheKey, fingerprint: fingerprint) { throw Cached(draft: cached) }
-                if !hosted, try SpendLedger.over(db, now: stamp, timeZone: .current, threshold: threshold,
+                if !route.usesHostedAllowance, try SpendLedger.over(db, now: stamp, timeZone: .current, threshold: threshold,
                                                  reserved: SpendHolds.inFlight(db)) { return nil }
                 // Counted with the other template calls under Summaries.
                 try db.execute(sql: "INSERT INTO template_result_attempt(started_at,model,provider) VALUES(?,?,?)", arguments: [stamp, model, settings.provider])
@@ -415,16 +421,22 @@ actor TemplateIdeaDrafter {
         let snapshot = ProviderModel.storedSnapshot(model: model, defaults: defaults)
         request.supportedParameters = snapshot?.supportedParameters ?? []
         request.reasoning = snapshot?.reasoning
+        request.hostedSourceCheck = { [database] eligibility in
+            let latest = try database.queue.read { db in try makeInput(db, eligibility) }
+            guard latest == Data(input.utf8) else { throw HostedSummaryError.unverifiableSource }
+        }
+        request.hostedWorkID = cacheKey
+        request.hostedSummaryValidation = { Self.validated($0, name: fallbackName, context: fallbackContext) != nil }
         var reply: StructuredResult?
         var failure: Error?
-        do { reply = try await client.summarize(request) } catch { failure = error }
+        do { reply = try await client.summarize(request, route: route) } catch { failure = error }
         let paid = failure as? ProviderFailure
         let unsent = reply == nil && ((paid?.error ?? failure as? ProviderError) == .authentication
-            || failure.map(HostedSummaryError.isUnsent) == true
+            || failure.map(HostedSummaryError.releaseWriterClaim) == true
             || (failure is URLError && ProcessingTransport.classify(failure!, cancelled: false) == .offline))
         let draft = reply.flatMap { $0.outcome == .completed ? Self.validated($0.json, name: fallbackName, context: fallbackContext) : nil }
         let ended = now()
-        try? await database.queue.write { db in
+        let committed: Void? = try? await database.queue.write { db in
             if unsent {
                 try db.execute(sql: "DELETE FROM template_result_attempt WHERE id=?", arguments: [attempt])
                 return
@@ -438,6 +450,7 @@ actor TemplateIdeaDrafter {
                 try AccountSettings.set(db, value: data, forKey: Self.cachePrefix + cacheKey)
             }
         }
+        if committed != nil, draft != nil, let reply { await client.didSaveSummary(reply, route: route) }
         return draft
     }
 

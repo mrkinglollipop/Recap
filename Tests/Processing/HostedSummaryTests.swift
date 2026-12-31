@@ -18,7 +18,9 @@ final class HostedSummaryTests: XCTestCase {
     ])
 
     private func request(_ schemaName: String = "topic_summary", input: String = "Fixture input.", system: String = "Fixture system.") -> StructuredRequest {
-        StructuredRequest(model: "fixture-model", system: system, input: input, schemaName: schemaName, schema: Self.schema)
+        var request = StructuredRequest(model: "fixture-model", system: system, input: input, schemaName: schemaName, schema: Self.schema)
+        request.hostedSourceCheck = { _ in } // Only synthetic, explicitly supplied text in transport tests.
+        return request
     }
 
     private func changedUsage(used: Int = 0, reset: Int64? = nil, stop: String? = nil, limit: [String: Any]? = nil) throws -> String {
@@ -116,6 +118,37 @@ final class HostedSummaryTests: XCTestCase {
         XCTAssertTrue(hosted is HostedSummaryRouter)
     }
 
+    func testHostedTopicClaimDoesNotFallBackToPersonalAfterLeaving() async throws {
+        let fixture = try QueueFixture()
+        let topics = PeopleTopicsStore(database: fixture.database, now: { fixture.now })
+        let topic = try topics.createTopic(title: "Fixture")
+        let defaults = try AccountSettings(database: fixture.database)
+        let h = try Harness(info: configInfo, now: { fixture.now })
+        let service = TopicSummaryService(database: fixture.database, defaults: defaults, client: h.router,
+                                          now: { fixture.now }, beforeSend: { try! h.store.leave() })
+        do {
+            _ = try await service.regenerate(topic: topic, automatic: true)
+            XCTFail("A hosted claim must stop when the membership ends")
+        } catch let error as HostedSummaryError {
+            XCTAssertTrue(error.unsent)
+        }
+        XCTAssertTrue(h.server.putRequests.isEmpty)
+        XCTAssertTrue(h.personal.requests.isEmpty)
+        let attempts = try await fixture.database.queue.read { try Int.fetchOne($0, sql: "SELECT count(*) FROM topic_summary_attempt") }
+        XCTAssertEqual(attempts, 0)
+    }
+
+    func testOnDeviceOnlyDoesNotSendToPersonalClientWithoutMembership() async throws {
+        let h = try Harness(info: configInfo, active: false, onDeviceOnly: { true })
+        do {
+            _ = try await h.router.summarize(request())
+            XCTFail("On-Device Only must stop personal requests too")
+        } catch let error as HostedSummaryError {
+            XCTAssertTrue(error.unsent)
+        }
+        XCTAssertTrue(h.server.putRequests.isEmpty)
+        XCTAssertTrue(h.personal.requests.isEmpty)
+    }
     // MARK: - Limits
 
     func testPausedSummaryAllowanceUsesExistingWordingAndSendsNothing() async throws {
@@ -217,6 +250,35 @@ final class HostedSummaryTests: XCTestCase {
         XCTAssertTrue(h.personal.requests.isEmpty)
     }
 
+    func testLostAcknowledgementReopensSavedSummaryWithoutRepurchasing() async throws {
+        let h = try Harness(info: configInfo)
+        h.server.dayResult = #"{"summary":"Keep this result."}"#
+        h.server.loseAcknowledgementOnce = true
+        do {
+            _ = try await h.router.summarize(request())
+        } catch {
+            XCTAssertTrue(h.personal.requests.isEmpty)
+        }
+        h.server.usageJSON = try changedUsage(used: 400)
+        let saved = try await h.router.summarize(request())
+        XCTAssertEqual(saved.json?["summary"]?.string, "Keep this result.")
+        XCTAssertEqual(h.server.putIDs.count, 1)
+        XCTAssertEqual(h.server.requests.filter { $0.url?.path.hasSuffix("/result/1") == true }.count, 1)
+        XCTAssertEqual(h.server.ackOutcomes, ["applied", "applied"])
+    }
+
+    func testRetryAfterLongerThanBackgroundBudgetYieldsWithoutPolling() async throws {
+        let h = try Harness(info: configInfo)
+        h.server.retryAfterOnAdmission = "60"
+        do {
+            _ = try await h.router.summarize(request())
+            XCTFail("Should leave the summary pending until Retry-After")
+        } catch let error as HostedSummaryError {
+            XCTAssertFalse(error.unsent, "The original summary was admitted")
+        }
+        XCTAssertEqual(h.server.putIDs.count, 1)
+        XCTAssertEqual(h.server.requests.filter { $0.httpMethod == "GET" && $0.url?.path.hasPrefix("/v1/hosted/jobs/") == true }.count, 0)
+    }
     // MARK: - Writer integration
 
     func testTopicSummaryWriterUsesHostedSummaryAndRollsBackWhenPaused() async throws {
@@ -230,7 +292,8 @@ final class HostedSummaryTests: XCTestCase {
         let h = try Harness(info: configInfo, now: { fixture.now })
         h.server.dayResult = #"{"summary":"Hosted topic line."}"#
         let service = TopicSummaryService(database: fixture.database, defaults: defaults, client: h.router, now: { fixture.now })
-        XCTAssertTrue(try await service.regenerate(topic: topic))
+        let updated = try await service.regenerate(topic: topic)
+        XCTAssertTrue(updated)
         XCTAssertEqual(try store.topic(topic)?.summary, "Hosted topic line.")
         XCTAssertEqual(h.server.putKinds, ["summary"])
         XCTAssertTrue(h.personal.requests.isEmpty)
@@ -238,13 +301,37 @@ final class HostedSummaryTests: XCTestCase {
         let paused = try Harness(info: configInfo, now: { fixture.now })
         paused.server.usageJSON = try changedUsage(used: 400, reset: 1_799_971_200_000)
         let pausedService = TopicSummaryService(database: fixture.database, defaults: defaults, client: paused.router, now: { fixture.now })
-        try fixture.database.queue.write { try $0.execute(sql: "UPDATE thread SET title='Deck changed' WHERE id=?", arguments: [topic]) }
-        do { _ = try await pausedService.regenerate(topic: topic); XCTFail("Expected paused summary") }
+        let pausedTopic = try store.createTopic(title: "Fixture paused topic")
+        do { _ = try await pausedService.regenerate(topic: pausedTopic); XCTFail("Expected paused summary") }
         catch let error as HostedSummaryError { XCTAssertTrue(error.unsent) }
         XCTAssertTrue(paused.server.putRequests.isEmpty)
         XCTAssertTrue(paused.personal.requests.isEmpty)
     }
 
+    func testTopicSummaryOmitsPreJoinRecapButStillSendsPostJoinRecap() async throws {
+        let fixture = try QueueFixture()
+        let later = t0 + 86_400_000
+        let old = try fixture.conversation([("Old fixture", t0, t0 + 10_000)])
+        let current = try fixture.conversation([("New fixture", later, later + 10_000)])
+        try fixture.extract(old, extraction(title: "Old topic title", gist: "Older-only fixture words", items: []))
+        try fixture.extract(current, extraction(title: "New topic title", gist: "Eligible fixture words", items: []))
+        let topics = PeopleTopicsStore(database: fixture.database, now: { fixture.now })
+        let topic = try topics.createTopic(title: "Topic fixture")
+        try topics.add(conversation: old, toTopic: topic)
+        try topics.add(conversation: current, toTopic: topic)
+        let defaults = try AccountSettings(database: fixture.database)
+        let h = try Harness(info: configInfo, joinedAt: t0 + 60_000, now: { fixture.now })
+        h.server.dayResult = #"{"summary":"Summary of the newer recording."}"#
+        let service = TopicSummaryService(database: fixture.database, defaults: defaults, client: h.router, now: { fixture.now })
+
+        let saved = try await service.regenerate(topic: topic)
+        XCTAssertTrue(saved)
+        let wire = String(decoding: try XCTUnwrap(h.server.putRequests.first?.httpBody), as: UTF8.self)
+        XCTAssertTrue(wire.contains("Eligible fixture words"))
+        XCTAssertFalse(wire.contains("Older-only fixture words"))
+        XCTAssertEqual(try topics.topic(topic)?.summary,
+                       "Summary of the newer recording. Conversations from before you joined Recap Cloud aren’t included.")
+    }
     func testTopicGrouperOrganizeRoutesToHostedSummary() async throws {
         let fixture = try QueueFixture()
         let store = PeopleTopicsStore(database: fixture.database, now: { fixture.now })

@@ -6,8 +6,16 @@ import Foundation
 struct HostedSummaryError: Error, LocalizedError, Equatable {
     let message: String
     let unsent: Bool
+    var pending = false
     var errorDescription: String? { message }
-    static func isUnsent(_ error: Error) -> Bool { (error as? HostedSummaryError)?.unsent == true }
+    static let unverifiableSource = Self(message: "These sources couldn’t be checked for Recap Cloud. Nothing was sent.", unsent: true)
+    static let routeChanged = Self(message: "Processing settings changed. This summary wasn’t sent.", unsent: true)
+
+    static func releaseWriterClaim(_ error: Error) -> Bool {
+        guard let hosted = error as? HostedSummaryError else { return false }
+        // Work admitted by the relay stays in its outbox. Only the writer’s local claim is released.
+        return hosted.unsent || hosted.pending
+    }
 }
 
 /// Keeps a summary request inside the relay's advertised input, output and byte limits without changing prompts.
@@ -126,10 +134,10 @@ final class HostedSummaryExecutor: @unchecked Sendable {
     let timeout: Duration
 
     init(configuration: HostedCloudConfiguration, membershipStore: HostedCloudMembershipStore, jobStore: HostedJobStore,
-         http: any AccountHTTPTransport = AccountURLSession(timeout: 20),
+         http: any AccountHTTPTransport = AccountURLSession(timeout: 8),
          now: @escaping () -> Int64 = { Int64((Date().timeIntervalSince1970 * 1000).rounded()) },
          onDeviceOnly: @escaping @Sendable () -> Bool = { false },
-         pollInterval: Duration = .milliseconds(250), timeout: Duration = .seconds(300)) {
+         pollInterval: Duration = .seconds(1), timeout: Duration = .seconds(10)) {
         self.configuration = configuration; self.membershipStore = membershipStore; self.jobStore = jobStore
         self.http = http; self.now = now; self.onDeviceOnly = onDeviceOnly
         self.pollInterval = pollInterval; self.timeout = timeout
@@ -153,68 +161,136 @@ final class HostedSummaryExecutor: @unchecked Sendable {
         "\(notice.title). \(notice.detail)"
     }
 
-    func summarize(_ request: StructuredRequest) async throws -> StructuredResult {
-        let membership: HostedCloudMembership
-        do {
-            guard let current = try membershipStore.read(), current.origin == configuration.origin, current.active else {
-                throw HostedSummaryError(message: "Recap Cloud is off.", unsent: true)
-            }
-            membership = current
-        } catch let error as HostedSummaryError {
-            throw error
-        } catch {
-            throw HostedSummaryError(message: "Couldn’t check Recap Cloud on this iPhone. Try again.", unsent: true)
-        }
-        try Task.checkCancellation()
-        let usage: HostedCloudUsage
-        do {
-            usage = try await HostedCloudUsageClient(http: http).read(configuration: configuration, membership: membership, onDeviceOnly: onDeviceOnly())
-        } catch HostedCloudUsageClient.Failure.signedOut {
-            throw HostedSummaryError(message: "Recap Cloud is paused until you sign in again on this iPhone.", unsent: true)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            throw HostedSummaryError(message: "Couldn’t reach Recap Cloud. Check your connection and try again.", unsent: true)
-        }
-        switch usage.status(for: .summary) {
-        case .servicePaused:
-            throw HostedSummaryError(message: Self.noticeMessage(HostedCloudUsageNotice.servicePaused()), unsent: true)
-        case .paused(let reset):
-            throw HostedSummaryError(message: Self.noticeMessage(HostedCloudUsageNotice.paused(.summary, resetAt: reset)), unsent: true)
-        case .unavailable:
-            throw HostedSummaryError(message: "Background summaries aren’t available in Recap Cloud right now.", unsent: true)
-        case .available, .near:
-            break
-        }
-        guard let limit = usage.requestLimit(for: .summary),
-              let body = HostedSummaryFitting.body(for: request, limits: limit),
-              let envelope = try? HostedChatWire.envelope(kind: .summary, requestBodies: [body]),
-              envelope.count <= limit.maxBodyBytes else {
-            throw HostedSummaryError(message: "This summary is too large for Recap Cloud.", unsent: true)
-        }
+    /// Background wakes can close a durable receipt without revisiting the writer or submitting a job.
+    func retryAcknowledgements(membership: HostedCloudMembership) async {
         let scope = HostedJobScope(origin: membership.origin, accountID: membership.session.accountID)
-        let target = HostedJobTarget(key: "summary-writer:\(request.schemaName):\(Self.digest(body))", version: "1")
+        let mode = onDeviceOnly, memberships = membershipStore
+        guard !mode(), (try? memberships.read()) == membership,
+              let jobs = try? await jobStore.nextSummaryAcknowledgements(scope: scope, limit: 4) else { return }
+        let remote = HostedJobClient(configuration: configuration, http: http) { _ in
+            guard !mode(), (try? memberships.read()) == membership else { return nil }
+            return membership
+        }
+        for job in jobs {
+            guard !Task.isCancelled, let outcome = job.outcome else { return }
+            do {
+                try await remote.acknowledge(job, outcome: outcome)
+            } catch HostedJobClient.Failure.refused(status: 410, code: "result-expired") {
+                // The checked result or discard is already durable on the phone.
+            } catch {
+                return
+            }
+            try? await jobStore.close(job.id, scope: scope)
+        }
+    }
+
+    private static func result(_ json: ProviderJSON, id: UUID) -> StructuredResult {
+        StructuredResult(json: json, usage: ProviderUsage(), cost: ProviderCost(microUSD: 0, source: .priceTable),
+                         responseID: id.uuidString, outcome: .completed, stopReason: "stop")
+    }
+
+    private static let stillWorking = HostedSummaryError(
+        message: "Recap Cloud is still writing this summary. Check back later.", unsent: false, pending: true)
+
+    private static func retryAfter(_ value: String?, now: Int64) -> Duration? {
+        guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        if let seconds = Int64(value), seconds >= 0 {
+            return .seconds(min(seconds, Int64.max / 1000))
+        }
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.timeZone = TimeZone(secondsFromGMT: 0)
+        format.dateFormat = "EEE, dd MMM yyyy HH:mm:ss z"
+        guard let date = format.date(from: value) else { return nil }
+        return .seconds(max(0, date.timeIntervalSince1970 - Double(now) / 1000))
+    }
+
+    func summarize(_ request: StructuredRequest, membership: HostedCloudMembership) async throws -> StructuredResult {
+        try Task.checkCancellation()
+        guard !onDeviceOnly(), (try? membershipStore.read()) == membership else { throw HostedSummaryError.routeChanged }
+        let eligibility = HostedConversationEligibility(joinedAt: membership.joinedAt)
+        guard let check = request.hostedSourceCheck else { throw HostedSummaryError.unverifiableSource }
+        try check(eligibility)
+        let scope = HostedJobScope(origin: membership.origin, accountID: membership.session.accountID)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let requestIdentity: [String: ProviderJSON] = [
+            "system": .string(request.system), "input": .string(request.input),
+            "schema": request.schema, "schemaText": .string(request.schemaText ?? ""),
+            "cap": .string(String(request.effectiveOutputCap)), "work": .string(request.hostedWorkID ?? "")
+        ]
+        let fingerprint = Self.digest(try encoder.encode(requestIdentity))
+        let target = HostedJobTarget(key: "summary-writer:\(request.schemaName):\(fingerprint)", version: "2:\(membership.joinedAt)")
         let stored: HostedStoredJob
-        do {
-            stored = try await jobStore.prepare(scope: scope, target: target, kind: .summary, body: envelope)
-        } catch {
-            throw HostedSummaryError(message: "Couldn’t prepare this summary. Try again.", unsent: true)
+        if let existing = try await jobStore.currentSummary(scope: scope, target: target) {
+            // Quota and service pauses block new admissions, not delivery of a previously admitted result.
+            stored = existing
+        } else {
+            guard !onDeviceOnly(), (try? membershipStore.read()) == membership else { throw HostedSummaryError.routeChanged }
+            let usage: HostedCloudUsage
+            do {
+                usage = try await HostedCloudUsageClient(http: http).read(configuration: configuration, membership: membership, onDeviceOnly: onDeviceOnly())
+            } catch HostedCloudUsageClient.Failure.signedOut {
+                throw HostedSummaryError(message: "Recap Cloud is paused until you sign in again on this iPhone.", unsent: true)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw HostedSummaryError(message: "Couldn’t reach Recap Cloud. Check your connection and try again.", unsent: true)
+            }
+            switch usage.status(for: .summary) {
+            case .servicePaused:
+                throw HostedSummaryError(message: Self.noticeMessage(HostedCloudUsageNotice.servicePaused()), unsent: true)
+            case .paused(let reset):
+                throw HostedSummaryError(message: Self.noticeMessage(HostedCloudUsageNotice.paused(.summary, resetAt: reset)), unsent: true)
+            case .unavailable:
+                throw HostedSummaryError(message: "Background summaries aren’t available in Recap Cloud right now.", unsent: true)
+            case .available, .near:
+                break
+            }
+            guard let limit = usage.requestLimit(for: .summary),
+                  let body = HostedSummaryFitting.body(for: request, limits: limit),
+                  let envelope = try? HostedChatWire.envelope(kind: .summary, requestBodies: [body]),
+                  envelope.count <= limit.maxBodyBytes else {
+                throw HostedSummaryError(message: "This summary is too large for Recap Cloud.", unsent: true)
+            }
+            do {
+                stored = try await jobStore.prepare(scope: scope, target: target, kind: .summary, body: envelope)
+            } catch {
+                throw HostedSummaryError(message: "Couldn’t prepare this summary. Try again.", unsent: true)
+            }
         }
         let configuration = self.configuration
         let membershipStore = self.membershipStore
         let onDeviceOnly = self.onDeviceOnly
-        let remote = HostedJobClient(configuration: configuration, http: http) { job in
+        if stored.closed, let result = stored.summaryResult { return Self.result(result, id: stored.id) }
+        if stored.outcome == nil, let nextPollAt = stored.nextPollAt, nextPollAt > now() { throw Self.stillWorking }
+        var remote = HostedJobClient(configuration: configuration, http: http) { job in
             guard !onDeviceOnly() else { return nil }
-            guard let current = try membershipStore.read(), current.origin == configuration.origin,
+            guard let current = try membershipStore.read(), current == membership,
                   current.session.accountID == job.scope.accountID else { return nil }
+            try check(eligibility)
+            guard !onDeviceOnly(), (try? membershipStore.read()) == current else { return nil }
             return current
         }
+        var retryHeader: String?
+        remote.onResponse = { retryHeader = $0.value(forHTTPHeaderField: "Retry-After") }
         let collector = HostedJobCollector(store: jobStore, remote: remote)
         let clock = ContinuousClock()
         let deadline = clock.now + timeout
         var currentID = stored.id
-        var captured: ProviderJSON?
         var discarded = false
+        var backoff = min(pollInterval, .seconds(8))
+
+        func pauseBeforePoll() async throws {
+            let timestamp = now()
+            let delay = max(backoff, Self.retryAfter(retryHeader, now: timestamp) ?? .zero)
+            let seconds = min(delay.components.seconds, (Int64.max - timestamp) / 1000 - 1)
+            let milliseconds = seconds * 1000 + delay.components.attoseconds / 1_000_000_000_000_000
+            try await jobStore.deferPoll(currentID, scope: scope, until: timestamp + milliseconds)
+            guard delay < clock.now.duration(to: deadline) else { throw Self.stillWorking }
+            backoff = min(backoff * 2, .seconds(8))
+            try await Task.sleep(for: delay)
+        }
 
         func settleRefusal(_ status: Int, _ code: String?) async throws -> Bool {
             switch (status, code) {
@@ -237,27 +313,30 @@ final class HostedSummaryExecutor: @unchecked Sendable {
             try Task.checkCancellation()
             let membershipNow: HostedCloudMembership?
             do { membershipNow = try membershipStore.read() } catch { membershipNow = nil }
-            let active = !onDeviceOnly() && membershipNow?.active == true && membershipNow?.origin == configuration.origin
+            guard !onDeviceOnly(), membershipNow == membership else { throw HostedSummaryError.routeChanged }
+            retryHeader = nil
             let progress: HostedJobCollector.Progress
             do {
-                progress = try await collector.advance(id: currentID, scope: scope, now: now(), allowSubmit: active,
+                progress = try await collector.advance(id: currentID, scope: scope, now: now(),
                     need: { _ in .needed },
-                    applyIfCurrentOnce: { _, parts in
+                    applyIfCurrentOnce: { job, parts in
                         guard parts.count == 1, let json = try? JSONDecoder().decode(ProviderJSON.self, from: Data(parts[0].utf8)),
-                              case .object = json else {
+                              case .object = json, request.hostedSummaryValidation?(json) != false else {
                             discarded = true
                             return .discarded
                         }
-                        captured = json
+                        // Persist payload and outcome atomically under the job ID before the collector can acknowledge.
+                        try await self.jobStore.recordSummaryResult(json, id: job.id, scope: job.scope)
                         return .applied
                     })
+            } catch let failure as HostedSummaryError {
+                throw failure
             } catch HostedJobClient.Failure.noAccess {
                 throw HostedSummaryError(message: "Recap Cloud is paused.", unsent: stored.firstAttemptAt == nil)
             } catch let failure as HostedJobClient.Failure {
                 if case HostedJobClient.Failure.refused(let status, let code) = failure {
                     _ = try await settleRefusal(status, code)
-                    if clock.now >= deadline { throw HostedSummaryError(message: "Recap Cloud is taking longer than expected. Try again.", unsent: false) }
-                    try await Task.sleep(for: pollInterval)
+                    try await pauseBeforePoll()
                     continue loop
                 }
                 throw HostedSummaryError(message: "Recap Cloud sent an unreadable reply. Try again.", unsent: false)
@@ -268,10 +347,8 @@ final class HostedSummaryExecutor: @unchecked Sendable {
             }
             switch progress {
             case .closed:
-                if let captured {
-                    return StructuredResult(json: captured, usage: ProviderUsage(),
-                                            cost: ProviderCost(microUSD: 0, source: .priceTable), responseID: currentID.uuidString,
-                                            outcome: .completed, stopReason: "stop")
+                if let saved = try await jobStore.read(currentID, scope: scope)?.summaryResult {
+                    return Self.result(saved, id: currentID)
                 }
                 throw HostedSummaryError(message: "Recap Cloud sent an unreadable reply. Try again.", unsent: discarded)
             case .failed(let reason):
@@ -282,12 +359,10 @@ final class HostedSummaryExecutor: @unchecked Sendable {
                 try? await jobStore.close(currentID, scope: scope)
                 throw HostedSummaryError(message: "Recap Cloud is paused.", unsent: true)
             case .pending:
-                if clock.now >= deadline { throw HostedSummaryError(message: "Recap Cloud is taking longer than expected. Try again.", unsent: false) }
-                try await Task.sleep(for: pollInterval)
+                try await pauseBeforePoll()
             case .refused(let status, let code):
                 _ = try await settleRefusal(status, code)
-                if clock.now >= deadline { throw HostedSummaryError(message: "Recap Cloud is taking longer than expected. Try again.", unsent: false) }
-                try await Task.sleep(for: pollInterval)
+                try await pauseBeforePoll()
             }
         }
     }
@@ -301,6 +376,8 @@ final class HostedSummaryRouter: TopicSummaryClient, @unchecked Sendable {
     let configuration: HostedCloudConfiguration
     let membershipStore: HostedCloudMembershipStore
     let onDeviceOnly: @Sendable () -> Bool
+    private static let storesLock = NSLock()
+    private static var stores: [URL: HostedJobStore] = [:]
 
     init(personal: TopicSummaryClient, hosted: HostedSummaryExecutor, configuration: HostedCloudConfiguration,
          membershipStore: HostedCloudMembershipStore, onDeviceOnly: @escaping @Sendable () -> Bool) {
@@ -308,22 +385,51 @@ final class HostedSummaryRouter: TopicSummaryClient, @unchecked Sendable {
         self.membershipStore = membershipStore; self.onDeviceOnly = onDeviceOnly
     }
 
-    func hostedSummaryActive(schemaName: String) async -> Bool {
-        if schemaName == "topic_tidy" || onDeviceOnly() { return false }
-        guard let membership = (try? membershipStore.read()) ?? nil, membership.origin == configuration.origin, membership.active else { return false }
-        return true
+    func claimSummaryRoute(schemaName: String) -> SummaryRoute {
+        guard !onDeviceOnly() else { return .blocked }
+        // Whole-library Topic Tidy is outside hosted v1; it keeps the existing own-key path.
+        if schemaName == "topic_tidy" { return .personal }
+        do {
+            guard let membership = try membershipStore.read(), membership.origin == configuration.origin,
+                  membership.active else { return .personal }
+            return .hosted(membership)
+        } catch {
+            // An unreadable membership must not become permission to use a personal key.
+            return .blocked
+        }
     }
 
     func summarize(_ request: StructuredRequest) async throws -> StructuredResult {
-        // Whole-library Topic Tidy is outside hosted v1; it keeps the existing own-key path.
-        if request.schemaName == "topic_tidy" || onDeviceOnly() { return try await personal.summarize(request) }
-        let membership: HostedCloudMembership?
-        do { membership = try membershipStore.read() }
-        catch { return try await hosted.summarize(request) }
-        guard let membership, membership.origin == configuration.origin, membership.active else {
-            return try await personal.summarize(request)
+        try await summarize(request, route: claimSummaryRoute(schemaName: request.schemaName))
+    }
+
+    func summarize(_ request: StructuredRequest, route: SummaryRoute) async throws -> StructuredResult {
+        try Task.checkCancellation()
+        func authorize() throws {
+            guard route != .blocked, route == claimSummaryRoute(schemaName: request.schemaName) else {
+                throw HostedSummaryError.routeChanged
+            }
         }
-        return try await hosted.summarize(request)
+        try authorize()
+        switch route {
+        case .blocked:
+            throw HostedSummaryError.routeChanged
+        case .personal:
+            return try await personal.summarize(request, authorizing: authorize)
+        case .hosted(let membership):
+            return try await hosted.summarize(request, membership: membership)
+        }
+    }
+
+    func retrySummaryAcknowledgements() async {
+        guard case .hosted(let membership) = claimSummaryRoute(schemaName: "topic_summary") else { return }
+        await hosted.retryAcknowledgements(membership: membership)
+    }
+
+    func didSaveSummary(_ result: StructuredResult, route: SummaryRoute) async {
+        guard case .hosted(let membership) = route, let id = result.responseID.flatMap(UUID.init(uuidString:)) else { return }
+        let scope = HostedJobScope(origin: membership.origin, accountID: membership.session.accountID)
+        try? await hosted.jobStore.consumeSummaryResult(id, scope: scope)
     }
 
     /// Wraps a personal client when this build has a hosted address and a durable storage root; otherwise returns it unchanged.
@@ -332,7 +438,13 @@ final class HostedSummaryRouter: TopicSummaryClient, @unchecked Sendable {
                      info: [String: Any] = Bundle.main.infoDictionary ?? [:]) -> TopicSummaryClient {
         guard let configuration = HostedCloudConfiguration(info: info), let root = database.storageRoot else { return personal }
         let store = HostedCloudMembershipStore()
-        let jobStore = HostedJobStore(root: root.appendingPathComponent("hosted-summary-jobs", isDirectory: true))
+        let outbox = root.appendingPathComponent("hosted-summary-jobs", isDirectory: true).standardizedFileURL
+        let jobStore = storesLock.withLock {
+            if let existing = stores[outbox] { return existing }
+            let store = HostedJobStore(root: outbox)
+            stores[outbox] = store
+            return store
+        }
         let onDeviceOnly: @Sendable () -> Bool = { defaults.bool(forKey: "processing.onDeviceOnly") }
         let executor = HostedSummaryExecutor(configuration: configuration, membershipStore: store, jobStore: jobStore,
                                              now: now, onDeviceOnly: onDeviceOnly)

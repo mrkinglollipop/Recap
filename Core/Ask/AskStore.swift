@@ -216,7 +216,7 @@ final class AskStore {
                        engine: String = "", attachments: [AskAttachment] = [], hosted: Bool = false) throws -> (threadID: Int64, exchangeID: Int64, exchangeUID: String) {
         try atomically(db) {
             let question = question.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !question.isEmpty, ["", "cloud", "device"].contains(engine) else { throw StoreError.invalidInput }
+            guard !question.isEmpty, ["", "cloud", "device"].contains(engine), !hosted || engine == "cloud" else { throw StoreError.invalidInput }
             let columns = try Self.columns(of: scope)
             let at = now()
             let uid = makeUID()
@@ -232,10 +232,11 @@ final class AskStore {
             }
             try db.execute(sql: """
                 INSERT INTO ask_exchange(uid,thread_id,scope_kind,scope_start,scope_end,scope_topic_id,scope_person_id,scope_label,
-                  question,engine,hosted,asked_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                  question,engine,asked_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)
                 """, arguments: [uid, thread, columns.kind, columns.start, columns.end, columns.topic, columns.person, scopeLabel,
-                                 question, engine, hosted ? 1 : 0, at])
+                                 question, engine, at])
             let exchange = db.lastInsertedRowID
+            if hosted { try db.execute(sql: "UPDATE ask_exchange SET hosted=1 WHERE id=?", arguments: [exchange]) }
             for (position, attachment) in attachments.enumerated() {
                 try db.execute(sql: "INSERT INTO ask_attachment(exchange_id,position,uid,name,mime_type,bytes) VALUES(?,?,?,?,?,?)",
                                arguments: [exchange, position, attachment.id, attachment.name, attachment.mimeType, attachment.bytes])
@@ -421,7 +422,7 @@ final class AskStore {
             return Exchange(id: id, uid: row["uid"], threadID: row["thread_id"], scopeKind: row["scope_kind"], scopeStart: row["scope_start"], scopeEnd: row["scope_end"],
                             scopeTopicID: row["scope_topic_id"], scopePersonID: row["scope_person_id"], scopeLabel: row["scope_label"],
                             question: row["question"], answer: row["answer"], state: row["state"], engine: row["engine"],
-                            hosted: ((row["hosted"] as Int64?) ?? 0) != 0,
+                            hosted: row.hasColumn("hosted") && (row["hosted"] as Int64) == 1,
                             sentLines: row["sent_lines"], askedAt: row["asked_at"], answeredAt: row["answered_at"],
                             sources: try readSources(db, table: "ask_exchange_source", owner: "exchange_id", id: id), attachments: try attachments(db, exchangeID: id),
                             answeringModel: attempt?["model"], answeringProvider: provider.flatMap(ProcessingProvider.init(rawValue:)),

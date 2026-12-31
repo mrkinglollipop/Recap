@@ -70,7 +70,13 @@ private actor AskDeviceTools {
 }
 
 struct AskService {
-    struct ExchangeID { let threadID: Int64; let id: Int64; let uid: String }
+    struct ExchangeID {
+        let threadID: Int64
+        let id: Int64
+        let uid: String
+        var membership: HostedCloudMembership? = nil
+        var submittedOnDevice: Bool? = nil
+    }
     let database: RecapDatabase
     let asks: AskStore
     let http: any AskHTTP
@@ -89,15 +95,15 @@ struct AskService {
     private func write<T>(_ body: (Database) throws -> T) throws -> T { try database.queue.write(body) }
     func start(question: String, scope: AskStore.Scope, label: String, threadID: Int64? = nil, attachments: [AskAttachment] = []) throws -> ExchangeID {
         let onDevice = isOnDeviceOnly()
-        var hostedExchange = false
-        if !onDevice, let hosted, let membership = try? hosted.membershipStore.read(), membership.active,
-           membership.origin == hosted.configuration.origin {
-            hostedExchange = true
+        var membership: HostedCloudMembership?
+        if !onDevice, let hosted, let current = try hosted.membershipStore.read(),
+           current.active, current.origin == hosted.configuration.origin {
+            membership = current
         }
         return try database.queue.write { db in
             let ids = try asks.beginExchange(db, threadID: threadID, question: question, scope: scope, scopeLabel: label,
-                                             engine: onDevice ? "device" : "cloud", attachments: attachments, hosted: hostedExchange)
-            return .init(threadID: ids.threadID, id: ids.exchangeID, uid: ids.exchangeUID)
+                                             engine: onDevice ? "device" : "cloud", attachments: attachments, hosted: membership != nil)
+            return .init(threadID: ids.threadID, id: ids.exchangeID, uid: ids.exchangeUID, membership: membership, submittedOnDevice: onDevice)
         }
     }
     func run(_ exchange: ExchangeID, question: String, scope: AskStore.Scope, model: String = "x-ai/grok-4.7", snapshot: ProviderModel? = nil,
@@ -107,16 +113,24 @@ struct AskService {
         var hostedExchangeID: UUID?
         do {
             let label = try read { try String.fetchOne($0, sql: "SELECT scope_label FROM ask_exchange WHERE id=? AND uid=?", arguments: [exchange.id, exchange.uid]) ?? "" }
-            let onDevice = isOnDeviceOnly()
+            let onDevice = exchange.submittedOnDevice == true || isOnDeviceOnly()
             var hostedContext: HostedAskContext?
-            if !onDevice, let hosted {
+            if let membership = exchange.membership, let hosted {
                 if let uuid = UUID(uuidString: exchange.uid), uuid.uuidString.lowercased() == exchange.uid {
                     do {
+                        guard !onDevice, (try? hosted.membershipStore.read()) == membership else {
+                            let message = onDevice ? "On-Device Only was turned on. Your question was stopped."
+                                : "Recap Cloud is off. Your question was stopped."
+                            throw HostedAskFailure(message: message, notice: nil)
+                        }
+                        try AskPrompt(database: database).checkHostedScope(scope, joinedAt: membership.joinedAt)
                         if let context = try await HostedAskWire.route(configuration: hosted.configuration, membershipStore: hosted.membershipStore,
-                                                                        http: http, exchangeID: uuid, onDeviceOnly: isOnDeviceOnly) {
+                                                                        http: http, exchangeID: uuid, onDeviceOnly: isOnDeviceOnly, claimed: membership) {
                             hostedContext = context
                             hostedAccountID = context.accountID
                             hostedExchangeID = uuid
+                        } else {
+                            throw HostedAskFailure(message: "Recap Cloud is off. Your question was stopped.", notice: nil)
                         }
                     } catch let failure as HostedAskFailure {
                         let result = recordHostedFailure(failure, exchange: exchange, hostedExchangeID: uuid)
@@ -154,13 +168,14 @@ struct AskService {
             let recapActions = AskRecapActions(database: database, defaults: defaults, keys: keys, onDeviceOnly: { isOnDeviceOnly() })
             var tools = AskTools(database: database, asks: asks, recapActions: recapActions, phoneActions: phoneActions, defaults: defaults)
             let result: AskToolLoop.Outcome
-            if !onDevice, let semanticSearch {
+            if !onDevice, hostedContext == nil, let semanticSearch {
                 tools.semanticSearch = .init(client: semanticSearch, question: question, scope: scope,
                     permitsNetwork: { [isOnDeviceOnly, isOffline] in !isOnDeviceOnly() && !isOffline() })
             }
             if let hostedContext {
+                tools.hostedEligibility = .init(joinedAt: hostedContext.joinedAt)
                 result = await HostedAskLoop(database: database, asks: asks, tools: tools, http: http, hosted: hostedContext, progress: progress)
-                    .run(exchangeID: exchange.id, exchangeUID: exchange.uid, request: request)
+                    .run(exchangeID: exchange.id, exchangeUID: exchange.uid, request: request, scope: scope)
             } else if onDevice {
                 let context = AskDeviceTools(tools: tools, exchangeID: exchange.id, uid: exchange.uid)
                 do {

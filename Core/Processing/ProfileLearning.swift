@@ -184,16 +184,33 @@ enum ProfileLearning {
 
     /// nil when the conversation is gone or has no transcript lines. Lines and speaker labels come from the
     /// same reader the recap uses (`ConversationTranscript.read`).
-    static func input(_ db: Database, database: RecapDatabase, conversationID id: Int64, timeZone: TimeZone) throws -> Input? {
+    static func input(_ db: Database, database: RecapDatabase, conversationID id: Int64, timeZone: TimeZone,
+                      hosted: HostedConversationEligibility? = nil) throws -> Input? {
         guard let conversation = try Row.fetchOne(db, sql: "SELECT start_time,end_time FROM conversation WHERE id=? AND state!='merged'", arguments: [id]),
               let transcript = try ConversationTranscript.read(db, conversationID: id, store: ProcessingStore(database: database)),
               !transcript.lines.isEmpty else { return nil }
         let lines = transcript.lines
-        let candidates = try candidates(db, conversationID: id, lines: lines)
+        var candidates = try candidates(db, conversationID: id, lines: lines)
+        if let hosted {
+            guard (conversation["start_time"] as Int64) > hosted.joinedAt else {
+                throw HostedSummaryError(message: HostedConversationEligibility.beforeJoinNotice, unsent: true)
+            }
+            guard try hosted.includes(db, conversation: id),
+                  try lines.allSatisfy({ try hosted.safeSpan(db, start: $0.startTime, end: $0.endTime, segment: $0.segmentID) }) else {
+                throw HostedSummaryError(message: HostedConversationEligibility.privateNotice, unsent: true)
+            }
+            let corpus = " " + lines.map { PeopleTopicsStore.key($0.text) }.joined(separator: " ") + " "
+            candidates = candidates.compactMap { candidate in
+                let name = PeopleTopicsStore.key(candidate.name)
+                guard !name.isEmpty, corpus.contains(" " + name + " ") else { return nil }
+                return .init(id: candidate.id, name: candidate.name, aliases: [], isPet: candidate.isPet)
+            }
+        }
         let sent = lines.map { line -> ProfileExtractionContract.Line in
             // As in the recap request: a line the owner marked as not a person says so, with no speaker.
             if let reason = line.nonPersonReason { return .init(speaker: nil, text: "[non-person \(reason.rawValue)] \(line.text)") }
-            return .init(speaker: line.speaker, text: line.text)
+            let speaker = hosted == nil || candidates.contains(where: { $0.name == line.speaker }) ? line.speaker : nil
+            return .init(speaker: speaker, text: line.text)
         }
         let start = Date(timeIntervalSince1970: Double(conversation["start_time"] as Int64) / 1000)
         let end = Date(timeIntervalSince1970: Double(conversation["end_time"] as Int64) / 1000)
@@ -408,7 +425,9 @@ actor ProfileLearningService {
         let model = AIPreferences.model(for: .people, defaults)
         guard cloudAllowed, let provider = AIModels.vendor(of: model) else { return false }
         let item = "profile:\(id)"
-        let hosted = await client.hostedSummaryActive(schemaName: "profile_facts")
+        let route = client.claimSummaryRoute(schemaName: "profile_facts")
+        let hosted: HostedConversationEligibility?
+        if case .hosted(let membership) = route { hosted = .init(joinedAt: membership.joinedAt) } else { hosted = nil }
         let claimed: Claimed? = try write { db in
             guard let job = try Row.fetchOne(db, sql: "SELECT * FROM profile_learning_job WHERE conversation_id=? AND state='queued'", arguments: [id]),
                   let current = try Int64.fetchOne(db, sql: "SELECT transcript_rev FROM conversation WHERE id=? AND state!='merged'", arguments: [id]) else { return nil }
@@ -423,11 +442,11 @@ actor ProfileLearningService {
             }
             if attempts > 0, let last: Int64 = job["attempted_at"], stamp - last < ProfileLearning.retryDelay { return nil }
             guard try !RuleProcessingIntervals.conversation(db, id: id).isKeptPrivate else { return nil }
-            guard let input = try ProfileLearning.input(db, database: database, conversationID: id, timeZone: timeZone), !input.candidates.isEmpty else {
+            guard let input = try ProfileLearning.input(db, database: database, conversationID: id, timeZone: timeZone, hosted: hosted), !input.candidates.isEmpty else {
                 try db.execute(sql: "UPDATE profile_learning_job SET state='skipped',updated_at=? WHERE conversation_id=?", arguments: [stamp, id])
                 return nil
             }
-            if !hosted, try SpendLedger.over(db, now: stamp, timeZone: timeZone, threshold: SpendThreshold(defaults: defaults).microUSD,
+            if !route.usesHostedAllowance, try SpendLedger.over(db, now: stamp, timeZone: timeZone, threshold: SpendThreshold(defaults: defaults).microUSD,
                                              reserved: SpendHolds.inFlight(db)) { return nil }
             let fingerprint = RefreshInputs.hash(model + "\nprofile-prompt-v\(ProfileExtractionContract.promptVersion)\n" + input.text)
             guard try RefreshInputs.purchase(db, item: item, fingerprint: fingerprint, now: stamp) else { return nil }
@@ -438,11 +457,19 @@ actor ProfileLearningService {
             return Claimed(input: input, rev: rev, generation: job["generation"], attempt: db.lastInsertedRowID, fingerprint: fingerprint)
         }
         guard let claimed else { return false }
-        let request = ProfileLearning.request(model: model, provider: provider, input: claimed.input,
+        var request = ProfileLearning.request(model: model, provider: provider, input: claimed.input,
                                               effort: AIPreferences.effortChoice(.people, defaults) ?? .medium)
+        request.hostedSourceCheck = { [database, timeZone] eligibility in
+            let current = try database.queue.read { db in
+                try ProfileLearning.input(db, database: database, conversationID: id, timeZone: timeZone, hosted: eligibility)
+            }
+            guard current?.text == claimed.input.text else { throw HostedSummaryError.unverifiableSource }
+        }
+        request.hostedWorkID = item
+        request.hostedSummaryValidation = { ProfileLearning.facts($0) != nil }
         var result: StructuredResult?
         do {
-            let reply = try await client.summarize(request)
+            let reply = try await client.summarize(request, route: route)
             result = reply
             guard reply.outcome == .completed, let decoded = ProfileLearning.facts(reply.json) else { throw Failure.invalidReply }
             var validated = ProfileLearning.validate(decoded.facts, input: claimed.input, conversationID: id, transcriptRev: claimed.rev)
@@ -475,6 +502,7 @@ actor ProfileLearningService {
                     + "skipped \(outcome.skipped) already \(outcome.alreadyApplied) dropped \(validated.droppedCount) [\(dropped)]"
                 ProfileLearning.log.info("Profile job \(id, privacy: .public): \(summary, privacy: .public)")
             }
+            await client.didSaveSummary(reply, route: route)
             return true
         } catch {
             let paid = error as? ProviderFailure
@@ -483,7 +511,7 @@ actor ProfileLearningService {
             // and charged the request, so it stays a counted attempt with unknown cost, as the recap queue's `.lost`;
             // otherwise repeated timeouts could buy the same read again and again.
             let unsent = (paid?.error ?? error as? ProviderError) == .authentication
-                || HostedSummaryError.isUnsent(error)
+                || HostedSummaryError.releaseWriterClaim(error)
                 || (error is URLError && ProcessingTransport.classify(error, cancelled: false) == .offline)
             do {
                 try write { db in

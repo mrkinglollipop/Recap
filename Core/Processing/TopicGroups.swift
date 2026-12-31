@@ -269,12 +269,19 @@ actor TopicGrouper {
         return entry
     }
 
-    static func input(_ db: Database) throws -> Input {
+    static func input(_ db: Database, hosted: HostedConversationEligibility? = nil) throws -> Input {
         var topics: [Int64] = [], fixed: [Int64: String] = [:], rows: [[String: String]] = []
         for row in try eligibleTopics(db) {
             let id: Int64 = row["id"]
+            if let hosted {
+                // Automatic topic names and cached summaries do not have a reliable source history.
+                guard row["owner_named"] as Bool else { continue }
+                let members = try Int64.fetchAll(db, sql: "SELECT conversation_id FROM conversation_thread WHERE thread_id=?", arguments: [id])
+                guard try members.allSatisfy({ try hosted.includes(db, conversation: $0) }) else { continue }
+            }
             topics.append(id)
             var entry = Self.entry(row)
+            if hosted != nil { entry.removeValue(forKey: "summary") }
             if (row["group_owner"] as Bool), let group = row["group_name"] as String?, !TopicGroups.clean(group).isEmpty {
                 fixed[id] = TopicGroups.clean(group)
                 entry["fixed_group"] = fixed[id]
@@ -291,6 +298,12 @@ actor TopicGrouper {
             let input = try Self.input(db)
             guard input.topics.count >= TopicGroups.minimumTopics else { throw Failure.tooFew }
             return input
+        }, hostedInput: { db, eligibility in
+            let input = try Self.input(db, hosted: eligibility)
+            guard input.topics.count >= TopicGroups.minimumTopics else {
+                throw HostedSummaryError(message: HostedConversationEligibility.beforeJoinNotice, unsent: true)
+            }
+            return input
         }) { json, context in
             TopicGroupProposal.validated(json, topics: context.topics, fixed: context.fixed)
         }
@@ -300,22 +313,29 @@ actor TopicGrouper {
     func propose<Context: TopicProposalInput, Proposal: Codable>(
         system: String, schemaName: String, schema: ProviderJSON, cacheKey: String,
         outputCap: Int, effort: ProcessingEffort, input: @escaping (Database) throws -> Context,
-        validate: (ProviderJSON?, Context) -> Proposal?
+        hostedInput: ((Database, HostedConversationEligibility) throws -> Context)? = nil,
+        validate: @escaping (ProviderJSON?, Context) -> Proposal?
     ) async throws -> Proposal {
         guard !defaults.bool(forKey: "processing.onDeviceOnly") else { throw Failure.disabled }
         // AI › Other Uses › Ideas: defaults to Sonnet on Claude unless the owner selects another model.
         let settings = ConversationBuilder.JobSettings.forUse(.ideas, defaults: defaults)
         let model = settings.model
         let stamp = now(), threshold = SpendThreshold(defaults: defaults).microUSD
-        let hosted = await client.hostedSummaryActive(schemaName: schemaName)
+        let route = client.claimSummaryRoute(schemaName: schemaName)
         let prepared: Prepared<Context, Proposal> = try await database.queue.write { db in
-            let payload = try input(db)
+            let payload: Context
+            if case .hosted(let membership) = route {
+                guard let hostedInput else { throw HostedSummaryError.unverifiableSource }
+                payload = try hostedInput(db, .init(joinedAt: membership.joinedAt))
+            } else {
+                payload = try input(db)
+            }
             let fingerprint = SHA256.hash(data: payload.data + payload.local + Data((system + model).utf8)).map { String(format: "%02x", $0) }.joined()
             if let data = try? AccountSettings.object(db, forKey: cacheKey) as? Data,
                let cache = try? JSONDecoder().decode(Cache<Proposal>.self, from: data), cache.fingerprint == fingerprint {
                 return .cached(cache.proposal)
             }
-            if !hosted, try SpendLedger.over(db, now: stamp, timeZone: .current, threshold: threshold,
+            if !route.usesHostedAllowance, try SpendLedger.over(db, now: stamp, timeZone: .current, threshold: threshold,
                                              reserved: SpendHolds.inFlight(db)) { throw Failure.allowance }
             // Counted with the other small organizing calls (template ideas, Suggest Sections) under Summaries.
             try db.execute(sql: "INSERT INTO template_result_attempt(started_at,model,provider) VALUES(?,?,?)", arguments: [stamp, model, settings.provider])
@@ -334,15 +354,23 @@ actor TopicGrouper {
         let snapshot = ProviderModel.storedSnapshot(model: model, defaults: defaults)
         request.supportedParameters = snapshot?.supportedParameters ?? []
         request.reasoning = snapshot?.reasoning
+        if let hostedInput {
+            request.hostedSourceCheck = { [database] eligibility in
+                let latest = try database.queue.read { db in try hostedInput(db, eligibility) }
+                guard latest.data == payload.data, latest.local == payload.local else { throw HostedSummaryError.unverifiableSource }
+            }
+        }
+        request.hostedWorkID = cacheKey
+        request.hostedSummaryValidation = { validate($0, payload) != nil }
         var reply: StructuredResult?
         var failure: Error?
-        do { reply = try await client.summarize(request) } catch { failure = error }
+        do { reply = try await client.summarize(request, route: route) } catch { failure = error }
         let paid = failure as? ProviderFailure
         let offline = (failure as? URLError).map { ProcessingTransport.classify($0, cancelled: false) == .offline } ?? false
-        let unsent = reply == nil && ((paid?.error ?? failure as? ProviderError) == .authentication || failure.map(HostedSummaryError.isUnsent) == true || offline)
+        let unsent = reply == nil && ((paid?.error ?? failure as? ProviderError) == .authentication || failure.map(HostedSummaryError.releaseWriterClaim) == true || offline)
         let proposal = reply.flatMap { $0.outcome == .completed ? validate($0.json, payload) : nil }
         let ended = now()
-        try? await database.queue.write { db in
+        let committed: Void? = try? await database.queue.write { db in
             if unsent {
                 try db.execute(sql: "DELETE FROM template_result_attempt WHERE id=?", arguments: [attempt])
                 return
@@ -356,6 +384,7 @@ actor TopicGrouper {
                 try AccountSettings.set(db, value: data, forKey: cacheKey)
             }
         }
+        if committed != nil, proposal != nil, let reply { await client.didSaveSummary(reply, route: route) }
         if let failure { throw failure }
         guard let proposal else { throw Failure.invalidReply }
         return proposal

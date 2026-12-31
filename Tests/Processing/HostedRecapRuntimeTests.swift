@@ -779,6 +779,8 @@ final class FakeHostedServer: AccountHTTPTransport, @unchecked Sendable {
     var terminalExpired: String?
     var putRefusal: (status: Int, code: String)?
     var invalidResult = false
+    var loseAcknowledgementOnce = false
+    var retryAfterOnAdmission: String?
     var transientFailure: String?
     var putIDs: [String] = []
     var putRequests: [URLRequest] = []
@@ -789,8 +791,10 @@ final class FakeHostedServer: AccountHTTPTransport, @unchecked Sendable {
     var requests: [URLRequest] = []
     private let lock = NSLock()
 
-    private func capped(_ request: URLRequest, status: Int, body: String, type: String = "application/json") -> (Data, URLResponse) {
-        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": type])!
+    private func capped(_ request: URLRequest, status: Int, body: String, type: String = "application/json", retryAfter: String? = nil) -> (Data, URLResponse) {
+        var headers = ["Content-Type": type]
+        headers["Retry-After"] = retryAfter
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
         return (Data(body.utf8), response)
     }
 
@@ -827,7 +831,7 @@ final class FakeHostedServer: AccountHTTPTransport, @unchecked Sendable {
                         return capped(request, status: 200, body: jobJSON(id: id, kind: existing.kind, state: "queued"))
                     }
                     jobs[id] = (body, kind, "queued", kind == "recap" ? recapResult : dayResult)
-                    return capped(request, status: 202, body: jobJSON(id: id, kind: kind, state: "queued"))
+                    return capped(request, status: 202, body: jobJSON(id: id, kind: kind, state: "queued"), retryAfter: retryAfterOnAdmission)
                 }
             }
             if method == "GET", pieces.count == 4 {
@@ -862,6 +866,11 @@ final class FakeHostedServer: AccountHTTPTransport, @unchecked Sendable {
             if method == "POST", pieces.count == 5, pieces[4] == "ack" {
                 let object = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
                 ackOutcomes.append(object?["outcome"] as? String ?? "")
+                if loseAcknowledgementOnce {
+                    loseAcknowledgementOnce = false
+                    jobs[id]?.state = "acknowledged"
+                    throw URLError(.networkConnectionLost)
+                }
                 return capped(request, status: 204, body: "")
             }
             if method == "DELETE" {

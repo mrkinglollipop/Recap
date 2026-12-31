@@ -14,16 +14,39 @@ struct HostedAskLoop {
     private static let maximumRounds = 12
     private static let hostedModel = "Recap Cloud"
 
-    func run(exchangeID: Int64, exchangeUID: String, request: AskWireRequest) async -> AskToolLoop.Outcome {
+    func run(exchangeID: Int64, exchangeUID: String, request: AskWireRequest, scope: AskStore.Scope) async -> AskToolLoop.Outcome {
         var prior: [ProviderToolTurn] = [], state = AskTools.State(), text = "", steps: [AskActivity.Step] = []
         var active: Int64?, activeReceipt: AskToolLoop.Receipt?
         var streaming = false, rounds = 0
-        let toolDefinitions = AskTools.definitions
+        let toolDefinitions = tools.availableDefinitions
+        let eligibility = HostedConversationEligibility(joinedAt: hosted.joinedAt)
+        let omittedOlder = (try? read { db in
+            try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM conversation WHERE start_time<=? AND state!='merged')",
+                              arguments: [hosted.joinedAt])
+        }) == true
+
+        func recheckEvidence() throws {
+            try AskPrompt(database: database).checkHostedScope(scope, joinedAt: hosted.joinedAt)
+            try read { db in
+                let changed = HostedAskFailure(message: "A conversation changed. Your question was stopped.", notice: nil)
+                for id in state.hostedConversations where try !eligibility.includes(db, conversation: id) { throw changed }
+                for run in state.hostedSummaryRuns where try !eligibility.includes(db, ProcessingQueue.recordedInputs(db, run: run)) {
+                    throw changed
+                }
+                for anchor in state.refs.values {
+                    guard try eligibility.safeSpan(db, start: anchor.startTime, end: anchor.endTime, segment: anchor.segmentID) else { throw changed }
+                }
+            }
+        }
         let maxTokens = max(1, min(16_000, hosted.limit.maxOutputTokens))
         let hostedExchangeID = hosted.exchangeID
 
         func outcome(_ value: AskToolLoop.State, _ receipt: AskToolLoop.Receipt? = nil) -> AskToolLoop.Outcome {
-            .init(state: value, text: text, refs: state.refs, finalAttempt: receipt, hostedExchangeID: hostedExchangeID)
+            let displayed: String
+            if case .answered = value, omittedOlder {
+                displayed = HostedConversationEligibility.beforeJoinNotice + "\n\n" + text
+            } else { displayed = text }
+            return .init(state: value, text: displayed, refs: state.refs, finalAttempt: receipt, hostedExchangeID: hostedExchangeID)
         }
         func report(_ phrase: String) async {
             await progress(.init(phrase: phrase, costMicroUSD: 0, hasUnknownCost: false, steps: steps, isStreaming: streaming))
@@ -95,13 +118,12 @@ struct HostedAskLoop {
                 rounds += 1
                 try Task.checkCancellation()
                 let sendGate = hosted.gate()
-                guard case .proceed(let token) = sendGate else {
+                guard case .proceed = sendGate else {
                     if case .stopped(let failure) = sendGate { throw failure }
                     throw HostedAskFailure(message: "Recap Cloud is off. Your question was stopped.", notice: nil)
                 }
                 guard try read(exists) else { return outcome(.exchangeGone) }
                 let body = try preparedBody()
-                let wire = HostedAskWire.request(context: hosted, token: token, round: roundNumber, body: body)
                 active = try write { db in
                     guard try exists(db) else { throw AskStore.StoreError.notFound }
                     return try asks.beginAttempt(db, exchangeID: exchangeID, exchangeUID: exchangeUID, provider: "hosted", model: Self.hostedModel)
@@ -109,11 +131,13 @@ struct HostedAskLoop {
                 activeReceipt = nil
                 await report("Thinking")
                 try Task.checkCancellation()
+                try recheckEvidence()
                 let sendGateAgain = hosted.gate()
-                guard case .proceed(_) = sendGateAgain else {
+                guard case .proceed(let token) = sendGateAgain else {
                     if case .stopped(let failure) = sendGateAgain { throw failure }
                     throw HostedAskFailure(message: "Recap Cloud is off. Your question was stopped.", notice: nil)
                 }
+                let wire = HostedAskWire.request(context: hosted, token: token, round: roundNumber, body: body)
                 let baseText = text
                 var decoder = AskSSEDecoder(), stream = HostedChatStream(), data = Data()
                 var lastUpdate = ContinuousClock.now - .seconds(1)
@@ -218,6 +242,7 @@ struct HostedAskLoop {
                         if case .stopped(let failure) = answerGate { throw failure }
                         throw HostedAskFailure(message: "Recap Cloud is off. Your question was stopped.", notice: nil)
                     }
+                    try recheckEvidence()
                     outputs.append(.init(callID: call.callID, output: result))
                     if let step = AskActivity.step(call: call, output: result) { steps.append(step) }
                 }

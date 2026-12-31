@@ -66,12 +66,14 @@ enum HostedAskWire {
     static let note = "\nWeb search isn’t available in Recap Cloud. Answer from the phone’s records and tools."
 
     static func route(configuration: HostedCloudConfiguration, membershipStore: HostedCloudMembershipStore,
-                      http: any AskHTTP, exchangeID: UUID, onDeviceOnly: @escaping @Sendable () -> Bool) async throws -> HostedAskContext? {
+                      http: any AskHTTP, exchangeID: UUID, onDeviceOnly: @escaping @Sendable () -> Bool,
+                      claimed: HostedCloudMembership? = nil) async throws -> HostedAskContext? {
         if onDeviceOnly() { return nil }
         let membership: HostedCloudMembership?
         do { membership = try membershipStore.read() }
         catch { throw HostedAskFailure(message: "Couldn’t check Recap Cloud on this iPhone. Try again.", notice: nil) }
-        guard let membership, membership.origin == configuration.origin, membership.active else { return nil }
+        guard let membership, membership.origin == configuration.origin, membership.active,
+              claimed == nil || claimed == membership else { return nil }
         try Task.checkCancellation()
         let usage: HostedCloudUsage
         do {

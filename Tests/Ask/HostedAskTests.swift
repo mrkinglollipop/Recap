@@ -25,7 +25,7 @@ final class HostedAskTests: XCTestCase {
 
     private func makeService(_ fixture: AskToolFixture, _ http: any AskHTTP, _ route: HostedAskRoute,
                          onDevice: @escaping @Sendable () -> Bool = { false }) -> AskService {
-        AskService(database: fixture.database, asks: fixture.asks, http: http, keys: AskToolFixture.Keys(),
+        AskService(database: fixture.database, asks: AskStore(database: fixture.database), http: http, keys: AskToolFixture.Keys(),
                    provider: .openrouter, isOnDeviceOnly: onDevice, hosted: route)
     }
 
@@ -45,7 +45,7 @@ final class HostedAskTests: XCTestCase {
 
     // MARK: - Real migrations, upgrades and backups
 
-    func testUpgradeAndOldBackupKeepExistingAskAnswersAndStoreTheHostedMark() async throws {
+    func testUpgradeAndOldBackupKeepExistingAskAnswersAndStoreTheHostedMark() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("hosted-ask-upgrade-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -58,19 +58,30 @@ final class HostedAskTests: XCTestCase {
             try db.execute(sql: """
                 INSERT INTO ask_exchange(id,uid,thread_id,scope_kind,question,answer,state,engine,asked_at,answered_at) VALUES
                   (1,'11111111-1111-4111-8111-111111111111',1,'everything','Old personal question','Old personal answer fixture','answered','cloud',10,11),
-                  (2,'22222222-2222-4222-8222-222222222222',1,'everything','Old device question','Old device answer fixture','answered','device',12,13)
+                  (2,'22222222-2222-4222-8222-222222222222',1,'everything','Old device question','Old device answer fixture','answered','device',12,13);
+                INSERT INTO segment(id,start_time,uid) VALUES(7,1,'fixture-segment');
+                INSERT INTO ask_exchange_source(exchange_id,ref,segment_id,start_time,end_time,quote)
+                  VALUES(1,'a1',7,1000,2000,'Old source fixture');
+                INSERT INTO ask_action(uid,exchange_id,kind,title) VALUES('fixture-action',2,'reminder','Old action fixture');
                 """)
         }
         try old.backup(to: URL(fileURLWithPath: backupPath))
         try old.queue.close()
 
-        let upgraded = try RecapDatabase(path: path)
+        var statements: [String] = []
+        let upgraded = try RecapDatabase(path: path, onStatement: { statements.append($0) })
+        XCTAssertFalse(statements.contains { $0.lowercased().contains("foreign_key_check") },
+                       "An additive migration should not validate every existing foreign key")
         try upgraded.queue.read { db in
             XCTAssertTrue(try db.columns(in: "ask_exchange").map(\.name).contains("hosted"))
             let rows = try Row.fetchAll(db, sql: "SELECT answer,engine,hosted FROM ask_exchange ORDER BY id")
             XCTAssertEqual(rows.map { $0["answer"] as String }, ["Old personal answer fixture", "Old device answer fixture"])
             XCTAssertEqual(rows.map { $0["engine"] as String }, ["cloud", "device"])
             XCTAssertEqual(rows.map { $0["hosted"] as Int64 }, [0, 0])
+            XCTAssertEqual(try Int64.fetchAll(db, sql: "SELECT id FROM ask_exchange ORDER BY id"), [1, 2])
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT quote FROM ask_exchange_source WHERE exchange_id=1"), "Old source fixture")
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT title FROM ask_action WHERE exchange_id=2"), "Old action fixture")
+            XCTAssertTrue(try Row.fetchAll(db, sql: "PRAGMA foreign_key_check").isEmpty)
         }
         let asks = AskStore(database: upgraded, now: { 100 }, makeUID: { "33333333-3333-4333-8333-333333333333" })
         try upgraded.queue.write { db in
@@ -91,6 +102,10 @@ final class HostedAskTests: XCTestCase {
             let rows = try Row.fetchAll(db, sql: "SELECT answer,engine,hosted FROM ask_exchange ORDER BY id")
             XCTAssertEqual(rows.map { $0["answer"] as String }, ["Old personal answer fixture", "Old device answer fixture"])
             XCTAssertEqual(rows.map { $0["hosted"] as Int64 }, [0, 0])
+            XCTAssertEqual(try Int64.fetchAll(db, sql: "SELECT id FROM ask_exchange ORDER BY id"), [1, 2])
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT quote FROM ask_exchange_source WHERE exchange_id=1"), "Old source fixture")
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT title FROM ask_action WHERE exchange_id=2"), "Old action fixture")
+            XCTAssertTrue(try Row.fetchAll(db, sql: "PRAGMA foreign_key_check").isEmpty)
             XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM ask_exchange WHERE hosted=1"), 0)
         }
         try upgraded.queue.close(); try restored.queue.close()
@@ -242,7 +257,7 @@ final class HostedAskTests: XCTestCase {
     func testKeptPrivateAndPrivateConversationsStayOutOfHostedToolAnswers() async throws {
         let fixture = try AskToolFixture(), server = HostedAskFakeServer()
         // The fixture conversation 1 spans t1 - 60 s ... t1 + 20 min; a private rule covers it.
-        try fixture.database.queue.write { db in
+        try await fixture.database.queue.write { db in
             try db.execute(sql: "INSERT INTO rule_processing_interval(rule_id,start_time,end_time,private_level,priority) VALUES('fixture-private',?,?,'noCloudAIOrClaude',0)",
                            arguments: [MadeFixture.t1 - 60_000, MadeFixture.t1 + 1_200_000])
         }
@@ -275,11 +290,43 @@ final class HostedAskTests: XCTestCase {
 
     // MARK: - Pre-join and personal-key history
 
+    func testAskFromPreJoinConversationExplainsWithoutSending() async throws {
+        let fixture = try AskToolFixture(), server = HostedAskFakeServer()
+        let span = try await fixture.database.queue.read { db in
+            let row = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT start_time,end_time FROM conversation WHERE id=1"))
+            return (row["start_time"] as Int64, row["end_time"] as Int64)
+        }
+        let scope = AskStore.Scope.conversation(start: span.0, end: span.1)
+        let service = makeService(fixture, server, try route(try joined(at: span.1 + 1)))
+        server.rounds = [try textResult("Must not be sent")]
+        let exchange = try service.start(question: "What is it about?", scope: scope, label: "Private fixture title")
+        guard case .hostedFailed(let failure) = await service.run(exchange, question: "What is it about?", scope: scope) else {
+            return XCTFail("Expected local notice before any send")
+        }
+        XCTAssertEqual(failure.message, "Conversations from before you joined Recap Cloud aren’t included.")
+        XCTAssertTrue(server.requests.isEmpty)
+    }
+
+    func testEverythingToolCannotReadPreJoinConversation() async throws {
+        let fixture = try AskToolFixture(), server = HostedAskFakeServer()
+        let joinedAt = try await fixture.database.queue.read { db in
+            try XCTUnwrap(Int64.fetchOne(db, sql: "SELECT end_time FROM conversation WHERE id=1")) + 1
+        }
+        server.rounds = [try toolRound("read", try AskTools.json(AskToolFixture.read)), try textResult("No matching records")]
+        let service = makeService(fixture, server, try route(try joined(at: joinedAt)))
+        let exchange = try service.start(question: "What do you have?", scope: .everything, label: "Everything")
+        _ = await service.run(exchange, question: "What do you have?", scope: .everything)
+        XCTAssertEqual(server.putBodies.count, 2)
+        let bytes = try JSONSerialization.data(withJSONObject: XCTUnwrap(server.putBodies.last))
+        XCTAssertFalse(String(decoding: bytes, as: UTF8.self).contains("banana"))
+        let answer = try XCTUnwrap(fixture.asks.exchanges(threadID: exchange.threadID).last?.answer)
+        XCTAssertTrue(answer.contains("Conversations from before you joined Recap Cloud aren’t included."))
+    }
     func testPreJoinAndPersonalKeyThreadHistoryIsNotSentToHostedRelay() async throws {
         let fixture = try AskToolFixture(), server = HostedAskFakeServer()
         server.rounds = [try textResult("Hosted follow-up")]
         let threadID = fixture.exchange.threadID
-        try fixture.database.queue.write { db in
+        try await fixture.database.queue.write { db in
             try db.execute(sql: "UPDATE ask_exchange SET asked_at=4000, engine='cloud', state='answered', answer='Personal-key prior secret' WHERE id=?", arguments: [fixture.exchange.id])
         }
         let service = makeService(fixture, server, try route(try joined(at: 4_500)))
@@ -290,7 +337,7 @@ final class HostedAskTests: XCTestCase {
         XCTAssertFalse(wire.contains("Personal-key prior secret"), "A chat begun with a personal key never sends its history to hosted")
     }
 
-    func testHostedFollowUpKeepsHostedHistoryOnly() async throws {
+    func testHostedFollowUpKeepsEarlierAnswerOnThePhone() async throws {
         let fixture = try AskToolFixture(), server = HostedAskFakeServer()
         server.rounds = [try textResult("Hosted first answer fixture"), try textResult("Hosted second answer")]
         let service = makeService(fixture, server, try route(try joined(at: 4_500)))
@@ -299,7 +346,8 @@ final class HostedAskTests: XCTestCase {
         let second = try service.start(question: "Second hosted question", scope: .everything, label: "Everything", threadID: first.threadID)
         guard case .answered = await service.run(second, question: "Second hosted question", scope: .everything) else { return XCTFail("Expected second answer") }
         let wire = String(decoding: try JSONSerialization.data(withJSONObject: try XCTUnwrap(server.putBodies[1])), as: UTF8.self)
-        XCTAssertTrue(wire.contains("Hosted first answer fixture"))
+        XCTAssertFalse(wire.contains("Hosted first answer fixture"))
+        XCTAssertEqual(try fixture.asks.exchanges(threadID: first.threadID).first?.answer, "Hosted first answer fixture")
     }
 
     func testLeavingReturnsNewQuestionsToTheExistingPersonalPath() async throws {

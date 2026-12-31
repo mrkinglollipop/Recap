@@ -45,6 +45,21 @@ struct AskPrompt {
     Combining also joins any conversations between the selected two; explain that after it is done.
     File tools only propose: create, rename and delete require a card tap. place_import accepts only attachment ids explicitly selected by the owner, including pasted transcripts; it does no cloud processing. Files already confirmed survive a cancellation. For code files not returned by the server, call save_file.
     """
+    func checkHostedScope(_ scope: AskStore.Scope, joinedAt: Int64) throws {
+        guard case .conversation(let start, let end) = scope else { return }
+        guard start > joinedAt else {
+            throw HostedAskFailure(message: HostedConversationEligibility.beforeJoinNotice, notice: nil)
+        }
+        let eligibility = HostedConversationEligibility(joinedAt: joinedAt)
+        let allowed = try database.queue.read { db in
+            let matches = try Int64.fetchAll(db, sql: "SELECT id FROM conversation WHERE start_time=? AND end_time=? AND state!='merged'",
+                                             arguments: [start, end])
+            guard !matches.isEmpty else { return false }
+            return try matches.allSatisfy { try eligibility.includes(db, conversation: $0) }
+        }
+        guard allowed else { throw HostedAskFailure(message: HostedConversationEligibility.privateNotice, notice: nil) }
+    }
+
     /// `hostedAfter` keeps a Recap Cloud prompt to this phone's hosted exchanges started after joining:
     /// questions asked before joining or in a chat begun with a personal key never travel to the hosted relay.
     func request(question: String, scope: AskStore.Scope, threadID: Int64?, excluding exchangeID: Int64? = nil,
@@ -77,6 +92,8 @@ struct AskPrompt {
                 for row in try Row.fetchAll(db, sql: historySQL, arguments: historyArguments) {
                     let id: Int64 = row["id"]
                     if let exchangeID, id > exchangeID { continue }
+                    // Previously shared artifacts do not prove their source is still eligible.
+                    if hostedAfter != nil, id != exchangeID { continue }
                     let files = try store.attachments(db, exchangeID: id)
                     attachments += files
                     let names = files.map { $0.name + " (attachment_id: " + $0.id + ")" }
@@ -90,25 +107,28 @@ struct AskPrompt {
                 let filesSQL = "SELECT m.uid,m.title,m.kind FROM made_item m JOIN ask_exchange e ON e.id=m.exchange_id WHERE e.thread_id=? AND m.retained_until IS NULL"
                     + (hostedAfter == nil ? "" : " AND e.asked_at > ? AND e.hosted=1") + " ORDER BY m.created_at,m.id"
                 let filesArguments: StatementArguments = hostedAfter.map { [threadID, $0] } ?? [threadID]
-                for row in try Row.fetchAll(db, sql: filesSQL, arguments: filesArguments) {
+                for row in try hostedAfter == nil ? Row.fetchAll(db, sql: filesSQL, arguments: filesArguments) : [] {
                     history += "\nFile: \(row["uid"] as String) · \(row["title"] as String) · \(row["kind"] as String)"
                 }
             }
             var hint: String
             // ASK-6: a kept-private conversation or topic on screen is named as such, without its ids, recap or title;
             // the screen's own label (its title) is left out too. Ask's tools leave its contents out.
-            var screenHint = screenHint
+            var screenHint = hostedAfter == nil ? screenHint : ""
             switch scope {
             case .everything: hint = "Everything"
             case .conversation(let start, let end):
                 let ids = try Int64.fetchAll(db, sql: "SELECT id FROM conversation WHERE start_time=? AND end_time=?", arguments: [start, end])
-                let summary = try String.fetchAll(db, sql: "SELECT body FROM summary WHERE scope='conversation' AND CAST(scope_key AS INTEGER) IN (SELECT id FROM conversation WHERE start_time=? AND end_time=?)", arguments: [start, end]).joined(separator: "\n")
+                let summary = try hostedAfter == nil ? String.fetchAll(db, sql: "SELECT body FROM summary WHERE scope='conversation' AND CAST(scope_key AS INTEGER) IN (SELECT id FROM conversation WHERE start_time=? AND end_time=?)", arguments: [start, end]).joined(separator: "\n") : ""
                 hint = "The owner is looking at conversation ids \(ids), span \(start)..\(end). \(summary)"
                 if try RuleProcessingIntervals.policy(db, start: start, end: end).isKeptPrivate { hint = "The owner is looking at a kept-private conversation."; screenHint = "" }
             case .topic(let id):
+                if hostedAfter != nil { hint = "The owner is looking at a topic."; break }
                 hint = "The owner is looking at topic \(id): \(try String.fetchOne(db, sql: "SELECT title FROM thread WHERE id=?", arguments: [id]) ?? "")."
                 if try RuleProcessingIntervals.topicIsPrivate(db, id: id) { hint = "The owner is looking at a kept-private topic."; screenHint = "" }
-            case .person(let id): hint = "The owner is looking at person \(id): \(try String.fetchOne(db, sql: "SELECT name FROM person WHERE id=?", arguments: [id]) ?? "")."
+            case .person(let id):
+                if hostedAfter != nil { hint = "The owner is looking at a person."; break }
+                hint = "The owner is looking at person \(id): \(try String.fetchOne(db, sql: "SELECT name FROM person WHERE id=?", arguments: [id]) ?? "")."
             }
             return AskWireRequest(model: model, instructions: Self.instructions + "\nTime zone: \(timeZone.identifier)\nDATABASE:\n" + schema.joined(separator: "\n") + "\n" + glossary,
                                   input: "Current date and time: \(Date().formatted(.iso8601))\nScreen hint: \(hint) \(screenHint)\nTHREAD:\n\(history)\nOwner: \(question)", attachments: attachments)

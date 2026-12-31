@@ -346,12 +346,28 @@ actor TemplateResultService {
     private var onDeviceOnly: Bool { defaults.bool(forKey: "processing.onDeviceOnly") }
 
     /// The exact text sent for this conversation and outline, and the transcript-only fingerprint.
-    nonisolated static func input(_ db: Database, database: RecapDatabase, conversationID: Int64, outline: String, timeZone: TimeZone = .current) throws -> Input? {
+    nonisolated static func input(_ db: Database, database: RecapDatabase, conversationID: Int64, outline: String, timeZone: TimeZone = .current,
+                                  hosted: HostedConversationEligibility? = nil) throws -> Input? {
         guard let row = try Row.fetchOne(db, sql: "SELECT start_time,end_time FROM conversation WHERE id=?", arguments: [conversationID]),
               let transcript = try ConversationTranscript.read(db, conversationID: conversationID, store: ProcessingStore(database: database)),
               !transcript.lines.isEmpty else { return nil }
+        if let hosted {
+            guard (row["start_time"] as Int64) > hosted.joinedAt else {
+                throw HostedSummaryError(message: HostedConversationEligibility.beforeJoinNotice, unsent: true)
+            }
+            guard try hosted.includes(db, conversation: conversationID),
+                  try transcript.lines.allSatisfy({ try hosted.safeSpan(db, start: $0.startTime, end: $0.endTime, segment: $0.segmentID) }) else {
+                throw HostedSummaryError(message: HostedConversationEligibility.privateNotice, unsent: true)
+            }
+        }
         let built = try LocalExtractionInput.build(startTime: row["start_time"], endTime: row["end_time"], timeZone: timeZone,
                                                    lines: transcript.lines, template: outline)
+        if hosted != nil {
+            // The supplied outline is formatting; don't include cached recaps, extracted items, or saved names.
+            return Input(text: built.text, fingerprint: RefreshInputs.hash(built.text),
+                         purchaseFingerprint: RefreshInputs.hash(built.text + "\ntemplate-prompt-v\(TemplateResults.promptVersion)"),
+                         lines: built.sourceMap)
+        }
         func field(_ value: String) -> String {
             value.replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: "\r", with: "\\r").replacingOccurrences(of: "\n", with: "\\n")
@@ -415,14 +431,16 @@ actor TemplateResultService {
         let stamp = now(), settings = ConversationBuilder.JobSettings.current(defaults: defaults).firstRecapSettings
         let model = settings.model
         let item = "template:\(conversationID):\(template.uid)"
-        let hosted = await client.hostedSummaryActive(schemaName: "template_result")
+        let route = client.claimSummaryRoute(schemaName: "template_result")
+        let hosted: HostedConversationEligibility?
+        if case .hosted(let membership) = route { hosted = .init(joinedAt: membership.joinedAt) } else { hosted = nil }
         enum Claim { case saved(TemplateResultRecord), call(Input, Int64) }
         let claim: Claim = try write { db in
             guard try !RuleProcessingIntervals.conversation(db, id: conversationID).isKeptPrivate else { throw Failure.keptPrivate }
-            guard let input = try Self.input(db, database: database, conversationID: conversationID, outline: template.outline) else { throw Failure.noTranscript }
+            guard let input = try Self.input(db, database: database, conversationID: conversationID, outline: template.outline, hosted: hosted) else { throw Failure.noTranscript }
             if !force, let saved = try TemplateResults.load(db, conversationID: conversationID, templateUID: template.uid),
                saved.fingerprint == input.fingerprint { return .saved(saved) }
-            if !hosted, try SpendLedger.over(db, now: stamp, timeZone: .current, threshold: SpendThreshold(defaults: defaults).microUSD,
+            if !route.usesHostedAllowance, try SpendLedger.over(db, now: stamp, timeZone: .current, threshold: SpendThreshold(defaults: defaults).microUSD,
                                              reserved: SpendHolds.inFlight(db)) { throw Failure.allowance }
             guard try RefreshInputs.purchase(db, item: item, fingerprint: input.purchaseFingerprint, now: stamp) else { throw Failure.repeated }
             try db.execute(sql: "INSERT INTO template_result_attempt(started_at,model,provider) VALUES(?,?,?)", arguments: [stamp, model, settings.provider])
@@ -435,6 +453,14 @@ actor TemplateResultService {
         let tier = TemplateResults.tier(template)
         var request = StructuredRequest(model: model, system: TemplateResults.system + "\n" + TemplateResults.instructions(for: tier), input: input.text,
                                         schemaName: "template_result", schema: TemplateResults.schema)
+        request.hostedSourceCheck = { [database] eligibility in
+            let current = try database.queue.read { db in
+                try Self.input(db, database: database, conversationID: conversationID, outline: template.outline, hosted: eligibility)
+            }
+            guard current?.text == input.text else { throw HostedSummaryError.unverifiableSource }
+        }
+        request.hostedWorkID = item
+        request.hostedSummaryValidation = { TemplateResults.validate($0, headings: template.headings, lines: input.lines, tier: tier) != nil }
         request.outputCap = TemplateResults.outputCap(for: tier)
         request.provider = ProcessingProvider(rawValue: settings.provider)
         let accountEffort = ProcessingEffort(rawValue: settings.effort)
@@ -445,10 +471,10 @@ actor TemplateResultService {
         request.reasoning = snapshot?.reasoning
         var result: StructuredResult?
         do {
-            var reply = try await client.summarize(request); result = reply
+            var reply = try await client.summarize(request, route: route); result = reply
             if reply.stopReason == "max_tokens" {
                 request.outputCap = TemplateResults.outputCap(for: tier) * 2
-                let retry = try await client.summarize(request)
+                let retry = try await client.summarize(request, route: route)
                 reply = Self.combined(reply, retry)
                 result = reply
                 if retry.stopReason == "max_tokens" { throw Failure.tooLong }
@@ -463,9 +489,10 @@ actor TemplateResultService {
                 try Self.finish(db, attempt: attempt, at: now(), cost: reply.cost, usage: reply.usage, responseID: reply.responseID)
                 // A conversation deleted or forgotten during the call keeps nothing.
                 guard try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM conversation WHERE id=?)", arguments: [conversationID]) == true,
-                      try Self.input(db, database: database, conversationID: conversationID, outline: template.outline)?.fingerprint == input.fingerprint else { return }
+                      try Self.input(db, database: database, conversationID: conversationID, outline: template.outline, hosted: hosted)?.fingerprint == input.fingerprint else { return }
                 try TemplateResults.save(db, record)
             }
+            await client.didSaveSummary(reply, route: route)
             return record
         } catch {
             let paid = error as? ProviderFailure
@@ -473,7 +500,7 @@ actor TemplateResultService {
             // `.offline`: no connection, no host, DNS). A timeout or a dropped connection may come after Claude read and
             // charged the request, so it stays a counted attempt with unknown cost, as in ProfileLearning.
             let unsent = (paid?.error ?? error as? ProviderError) == .authentication
-                || HostedSummaryError.isUnsent(error)
+                || HostedSummaryError.releaseWriterClaim(error)
                 || (error is URLError && ProcessingTransport.classify(error, cancelled: false) == .offline)
             try? write { db in
                 if unsent && result == nil {
