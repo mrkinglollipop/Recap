@@ -26,7 +26,12 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
     /// K4: Signed-in iPhones, Claude connections and account-event banners. Nil when the transport has no such routes.
     private(set) var devices: AccountDevicesModel?
     /// Nil on a server chosen on the sign-in page: passkeys work only on the build's own domain.
-    var passkeys: PasskeysModel? { serverHost == nil && AccountConfiguration.usesBundledServer ? passkeyModel : nil }
+    var passkeys: PasskeysModel? { canUseBundledPasskeys ? passkeyModel : nil }
+    private var canUseBundledPasskeys: Bool {
+        guard serverHost == nil, AccountConfiguration.usesBundledServer else { return false }
+        do { return try hostedMembership.read().map { $0.origin == AccountConfiguration.bundledServerURL } ?? true }
+        catch { return false }
+    }
     private var passkeyModel: PasskeysModel?
     /// The server chosen on the sign-in page, or nil for the build's own (RecapServerChoice).
     @Published private(set) var serverHost: String? = RecapServerChoice.host
@@ -230,8 +235,8 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
         let attempt = generation
         defer { busy = false }
         do {
-            let membership = try hostedMembership.read()
-            let origin = membership?.active == true && RecapServerChoice.state == .build ? membership?.origin : nil
+            // Leaving pauses hosted processing; it does not change the account's issuing server.
+            let origin = RecapServerChoice.state == .build ? try hostedMembership.read()?.origin : nil
             let signInTransport: any AccountTransport = origin.map { hostedTransport?($0) ?? RecapAccountTransport(baseURL: $0) } ?? transport
             let nonce: AppleNonce
             do { nonce = try await signInTransport.nonce() }
@@ -263,7 +268,7 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
     /// a Recap passkey is already on this iPhone or in iCloud Keychain, so a returning owner signs in with
     /// the passkey they have; with none, nothing appears and no message is shown.
     func signInWithPasskey(anchor: UIWindow, quietly: Bool = false) async {
-        guard !busy, serverHost == nil, AccountConfiguration.usesBundledServer, let passkeyTransport = transport as? any PasskeyTransport else { return }
+        guard !busy, canUseBundledPasskeys, let passkeyTransport = transport as? any PasskeyTransport else { return }
         var prefetched: PasskeyAssertionOptions?
         if quietly {
             guard step == .signIn, session == nil, !quietPasskeyTried else { return }
@@ -271,7 +276,7 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
             // Fetched before showing any progress: offline or slow, the sign-in buttons stay as they are.
             let asked = generation
             guard let options = try? await passkeyTransport.passkeySignInOptions(), !busy, step == .signIn, session == nil,
-                  asked == generation, serverHost == nil, AccountConfiguration.usesBundledServer else { return }
+                  asked == generation, canUseBundledPasskeys else { return }
             prefetched = options
         }
         busy = true; message = nil; signInFailure = nil
@@ -399,7 +404,8 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
         session = next; credentialWarning = nil; lastCredentialCheck = nil
         resumeNeeded = false
         // Keep a hosted member's bearer current after signing back in to the same account; inactive stays inactive.
-        if let membership = try? hostedMembership.read(), membership.session.accountID == next.accountID {
+        if let membership = try? hostedMembership.read(), membership.session.accountID == next.accountID,
+           (issuingOrigin ?? AccountConfiguration.serverURL) == membership.origin {
             let refreshed = HostedCloudMembership(origin: membership.origin, session: next,
                                                   joinedAt: membership.joinedAt, active: membership.active)
             try? hostedMembership.save(refreshed)
@@ -552,10 +558,11 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
     private var onBundledServer = AccountConfiguration.usesBundledServer
     func resumeSetup() { recordingWithoutSetup = false; defaults.set(false, forKey: "account.recordNow") }
     private func transport(for ending: AccountSession) throws -> any AccountTransport {
-        let membership = try hostedMembership.read()
-        let legacyOrigin = membership?.session.token == ending.token ? membership?.origin : nil
-        guard let origin = ending.issuingOrigin ?? legacyOrigin else { return transport }
-        return hostedTransport?(origin) ?? RecapAccountTransport(baseURL: origin)
+        if let origin = ending.issuingOrigin {
+            return hostedTransport?(origin) ?? RecapAccountTransport(baseURL: origin)
+        }
+        guard let membership = try hostedMembership.read(), membership.session.token == ending.token else { return transport }
+        return hostedTransport?(membership.origin) ?? RecapAccountTransport(baseURL: membership.origin)
     }
     func signOut() async {
         guard !busy, let ending = session else { return }

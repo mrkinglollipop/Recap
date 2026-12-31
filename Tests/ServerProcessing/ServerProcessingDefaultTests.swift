@@ -17,6 +17,21 @@ final class ServerProcessingDefaultTests: XCTestCase {
         try f.database.queue.read { try AccountSettings.object($0, forKey: ServerProcessingMode.settingKey) as? String }
     }
 
+    func testHostedAccountDoesNotUseTheLegacyRecordingUploadMode() throws {
+        let f = try neverChose()
+        var hosted = ServerProcessingFixture.session
+        hosted.issuingOrigin = URL(string: "https://cloud.example.org")
+        f.defaults.set(true, forKey: ServerProcessingEngine.readyKey(account))
+        let hostedMode = try f.write { db in
+            try ServerProcessingEngine.modeInForce(db, defaults: f.defaults, session: { hosted })
+        }
+        let ordinaryMode = try f.write { db in
+            try ServerProcessingEngine.modeInForce(db, defaults: f.defaults, session: { ServerProcessingFixture.session })
+        }
+        XCTAssertEqual(hostedMode, .iphone)
+        XCTAssertEqual(ordinaryMode, .serverOnly)
+    }
+
     func testTheRule() {
         XCTAssertEqual(ServerProcessingMode.resolved(nil, serverReady: false, onDeviceOnly: false), .iphone, "no choice, no ready server: as today")
         XCTAssertEqual(ServerProcessingMode.resolved(nil, serverReady: true, onDeviceOnly: false), .serverOnly, "no choice, ready server")

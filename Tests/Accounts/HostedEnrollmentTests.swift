@@ -95,7 +95,8 @@ import XCTest
 
     func testSigningBackIntoTheSameAccountRefreshesTheHostedBearerOnly() async throws {
         let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
-        let f = try Fixture()
+        let hosted = FakeAccountTransport()
+        let f = try Fixture(hosted: hosted)
         let original = HostedCloudMembership(origin: configuration.origin, session: AccountSession(token: "old", accountID: "fixture-account", appleUser: "fixture-sub", created: false),
                                              joinedAt: 1000, active: false)
         try HostedCloudMembershipStore(items: f.items).save(original)
@@ -104,6 +105,43 @@ import XCTest
         XCTAssertEqual(refreshed.session.token, "fixture-session")
         XCTAssertEqual(refreshed.joinedAt, 1000)
         XCTAssertFalse(refreshed.active, "Signing in does not rejoin after leaving.")
+        XCTAssertEqual(hosted.bodies.count, 1, "Leaving pauses processing, not the account binding.")
+        XCTAssertTrue(f.remote.bodies.isEmpty)
+    }
+
+    func testAccountAPIsUseTheSavedIssuerAndOrdinaryServerChoiceStillWins() async throws {
+        let hosted = try XCTUnwrap(HostedCloudConfiguration(info: info)).origin
+        let bundled = URL(string: "https://recap.example.org")!
+        let items = FakeArchiveSecItems()
+        let sessions = AccountSessionStore(items: items)
+        let membership = HostedCloudMembershipStore(items: items)
+        let fixture = AccountSession(token: "fixture-session", accountID: "fixture-account", appleUser: "fixture-sub", created: false)
+        func destination(_ choice: RecapServerChoice.State) -> URL {
+            AccountConfiguration.resolveServerURL(choice: choice, bundled: bundled) {
+                try AccountConfiguration.savedSession(sessions: sessions, membership: membership)?.issuingOrigin
+            }
+        }
+        XCTAssertEqual(destination(.build), bundled)
+        try sessions.save(fixture)
+        XCTAssertEqual(destination(.build), bundled)
+        let http = FakeAccountHTTP()
+        http.responses = [(200, #"{"keys":[],"current":null,"objects":[]}"#),
+                          (200, #"{"accountId":"fixture-account","writer":true,"deletion":{},"events":[]}"#)]
+        var choice = RecapServerChoice.State.build
+        let account = RecapAccountTransport(http: http, selectedServer: { destination(choice) })
+        var enrolled = fixture
+        enrolled.issuingOrigin = hosted
+        try sessions.save(enrolled)
+        _ = try await account.registry(token: enrolled.token)
+        _ = try await account.overview(token: enrolled.token)
+        XCTAssertEqual(http.requests.map { $0.url?.host }, [hosted.host, hosted.host])
+        choice = .chosen("custom.example.org")
+        XCTAssertEqual(account.baseURL, URL(string: "https://custom.example.org"))
+        try sessions.save(fixture)
+        try membership.save(HostedCloudMembership(origin: hosted, session: fixture, joinedAt: 1, active: false))
+        XCTAssertEqual(destination(.build), hosted, "A legacy saved hosted bearer remains issuer-bound after leaving.")
+        try sessions.remove()
+        XCTAssertEqual(destination(.build), bundled, "A retained membership alone never diverts an ordinary account transport.")
     }
 
     func testOrdinarySignInAndSignOutStayOnTheOrdinaryServerWhileJoinUsesTheHostedOrigin() async throws {

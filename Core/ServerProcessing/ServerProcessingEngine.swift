@@ -136,7 +136,7 @@ final class ServerProcessingEngine: @unchecked Sendable {
     /// The app's engine for the coordinator's repository; nil in tests and in a build without the Recap server.
     static func live(repository: TranscriptRepository) -> ServerProcessingEngine? {
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil, AccountConfiguration.enabled else { return nil }
-        let session: () -> AccountSession? = { try? AccountSessionStore().read() }
+        let session: () -> AccountSession? = { try? AccountConfiguration.savedSession() }
         let engine = ServerProcessingEngine(repository: repository, session: session,
                                             voiceprints: ServerVoiceprintLink.updater(database: repository.database, session: session))
         // Chunks go as background upload tasks, so iOS keeps sending them while Recap is suspended.
@@ -213,21 +213,25 @@ final class ServerProcessingEngine: @unchecked Sendable {
             let onDeviceOnly = try ServerProcessingMode.onDeviceOnly(db)
             return (stored, onDeviceOnly)
         }
-        if onDeviceOnly { return .iphone }
-        if let choice = ServerProcessingMode.choice(stored) { return choice }
-        let ready = session().map { Self.serverReady(defaults: defaults, account: $0.accountID) } ?? false
-        return ServerProcessingMode.resolved(nil, serverReady: ready, onDeviceOnly: false)
+        return Self.resolveMode(stored, onDeviceOnly: onDeviceOnly, account: session(), defaults: defaults)
     }
+
     /// The mode in force, read inside a database transaction with the app's session: the phone passes' conditions
     /// (`ServerProcessingSchema.diarizationCondition`, `SpeakerHold`) follow the default as the engine does.
     static func modeInForce(_ db: Database, defaults: UserDefaults = .standard,
-                            session: () -> AccountSession? = { try? AccountSessionStore().read() }) throws -> ServerProcessingMode {
+                            session: () -> AccountSession? = { try? AccountConfiguration.savedSession() }) throws -> ServerProcessingMode {
         let stored = try AccountSettings.object(db, forKey: ServerProcessingMode.settingKey) as? String
-        if try ServerProcessingMode.onDeviceOnly(db) { return .iphone }  // On-Device Only wins (STT-3)
-        if let choice = ServerProcessingMode.choice(stored) { return choice }
-        return ServerProcessingMode.resolved(nil, serverReady: session().map { serverReady(defaults: defaults, account: $0.accountID) } ?? false,
-                                             onDeviceOnly: false)
+        return resolveMode(stored, onDeviceOnly: try ServerProcessingMode.onDeviceOnly(db), account: session(), defaults: defaults)
     }
+
+    private static func resolveMode(_ stored: String?, onDeviceOnly: Bool, account: AccountSession?,
+                                    defaults: UserDefaults) -> ServerProcessingMode {
+        // Hosted recap enrollment does not opt anyone into the legacy recording upload pipeline.
+        guard account?.issuingOrigin == nil else { return .iphone }
+        let ready = account.map { serverReady(defaults: defaults, account: $0.accountID) } ?? false
+        return ServerProcessingMode.resolved(stored, serverReady: ready, onDeviceOnly: onDeviceOnly)
+    }
+
     /// This iPhone's last answer from the account's server: it processes for this app (contract 9). Kept per device.
     static func availableKey(_ account: String) -> String { "serverProcessing.available." + account }
     /// Set once, per device and account, the first time the server said it processes for this app while its worker was
@@ -493,6 +497,7 @@ final class ServerProcessingEngine: @unchecked Sendable {
         HeatActivity.mark("server_round", started: true) // Wall time of one upload/poll round (cloud-only audit).
         defer { HeatActivity.mark("server_round", started: false) }
         tidy()
+        guard session()?.issuingOrigin == nil else { return false }
         // An owner who never chose: the default follows whether this account's server has been ready here
         // (`serverReady`), so until it has, ask it first. Until it says yes, nothing changes: This iPhone only.
         // With On-Device Only on the default stays This iPhone only whatever the server says, so it is not asked.
