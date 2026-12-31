@@ -14,7 +14,7 @@ import XCTest
     func testInvitedSignInStoresMembershipAndLeavesThePhoneLibraryAndKeysUntouched() async throws {
         let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
         let f = try Fixture()
-        try f.db.queue.write { db in
+        try await f.db.queue.write { db in
             try db.execute(sql: "INSERT INTO conversation(id,start_time,end_time,day,state) VALUES(41,900,950,'1970-01-01','closed')")
         }
         try KeyStore(secItems: f.items).save("fixture-personal-key", for: .openrouter)
@@ -52,7 +52,7 @@ import XCTest
     func testExistingProfileOrSignedInAccountRefusesBeforeApple() async throws {
         let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
         let f = try Fixture()
-        try f.db.queue.write { db in
+        try await f.db.queue.write { db in
             try db.execute(sql: "INSERT INTO profile(id,uid,display_name,color,created_at,account_id,upload_on_cellular) VALUES(1,'uid','Name','Cyan',1,'fixture-account',1)")
         }
         do {

@@ -17,13 +17,14 @@ import GRDB
         let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
         try sandbox.join(joinedAt: t0 - 1_000)
         let job = try XCTUnwrap(try fixture.jobs(conversation).first)
-        XCTAssertTrue(await sandbox.runtime.owns(job))
+        let owned = await sandbox.runtime.owns(job)
+        XCTAssertTrue(owned)
         let processing = FakeProcessingHTTP { _, _ in XCTFail("A hosted recap must not touch the personal-key upload path"); return (Data(), 500, [:]) }
         let transport = ProcessingTransport(queue: fixture.queue, http: processing, keys: FakeKeys(), pauses: fixture.pauses,
                                             isOnDeviceOnly: { false }, now: { fixture.now }, hostedRecaps: sandbox.runtime)
         try await transport.launch()
         XCTAssertEqual(server.putIDs.count, 1)
-        XCTAssertEqual(server.acks, [])
+        XCTAssertEqual(server.ackOutcomes, [])
         try await transport.launch()
         XCTAssertEqual(server.putIDs.count, 1)
         XCTAssertEqual(server.ackOutcomes, ["applied"])
@@ -55,10 +56,12 @@ import GRDB
         let conversation = try fixture.conversation([("Before joining", t0, t0 + 5_000)])
         try sandbox.join(joinedAt: t0 + 1_000)
         let job = try XCTUnwrap(try fixture.jobs(conversation).first)
-        XCTAssertFalse(await sandbox.runtime.owns(job), "A conversation that started before joining is never uploaded.")
+        let owned = await sandbox.runtime.owns(job)
+        XCTAssertFalse(owned, "A conversation that started before joining is never uploaded.")
         let onDevice = HostedRecapRuntime(queue: fixture.queue, configuration: sandbox.configuration, membershipStore: sandbox.membership,
                                           jobStore: sandbox.jobs, http: server, now: { fixture.now }, onDeviceOnly: { true })
-        XCTAssertFalse(await onDevice.owns(job))
+        let ownedOnDevice = await onDevice.owns(job)
+        XCTAssertFalse(ownedOnDevice)
         XCTAssertTrue(server.requests.isEmpty)
     }
 
@@ -86,7 +89,8 @@ import GRDB
             try Row.fetchAll(db, sql: "SELECT * FROM job WHERE kind='day' AND target=? AND state='queued'", arguments: [day]).map(ProcessingQueue.Job.init).first
         }
         let dayJob = try XCTUnwrap(dayJobValue)
-        XCTAssertTrue(await sandbox.runtime.owns(dayJob))
+        let ownsDay = await sandbox.runtime.owns(dayJob)
+        XCTAssertTrue(ownsDay)
         try await sandbox.runtime.submit(dayJob, settings: { fixture.settings })
         try await sandbox.runtime.reconcile()
         XCTAssertEqual(server.ackOutcomes, ["applied", "applied"])
