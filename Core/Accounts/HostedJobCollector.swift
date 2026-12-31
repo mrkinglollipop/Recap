@@ -19,7 +19,7 @@ actor HostedJobCollector {
         guard advancing.insert(id).inserted else { return .pending }
         defer { advancing.remove(id) }
         guard let job = try await store.read(id, scope: scope), !job.closed else { return .closed }
-        if let outcome = job.outcome { return try await acknowledge(job, outcome: outcome) }
+        if let outcome = job.outcome { return try await acknowledge(job, outcome: outcome, terminalFailure: job.terminalFailure) }
 
         let receipt: HostedJobReceipt
         if job.firstAttemptAt == nil {
@@ -57,7 +57,8 @@ actor HostedJobCollector {
                let successor = try await store.outputRunawayRetry(for: id, scope: scope, current: job.target) {
                 return .replacement(successor.id)
             }
-            _ = try await close(job)
+            let failure = reason ?? "hosted_failed"
+            _ = try await close(job, terminalFailure: failure)
             return .failed(reason)
         case .acknowledged, .cancelled:
             return try await close(job)
@@ -69,7 +70,8 @@ actor HostedJobCollector {
             }
             return try await close(job)
         case .ready:
-            let outcome: HostedJobOutcome
+            var outcome: HostedJobOutcome
+            var terminalFailure: String?
             switch try await need(job) {
             case .obsolete: outcome = .discarded
             case .alreadyApplied: outcome = .applied
@@ -82,23 +84,26 @@ actor HostedJobCollector {
                     outcome = try await applyIfCurrentOnce(job, parts)
                 } catch HostedJobClient.Failure.invalidResult {
                     outcome = .discarded
+                    terminalFailure = "hosted_invalid_result"
                 } catch HostedJobClient.Failure.refused(status: 410, code: _) {
                     // The receipt may have expired after lookup. Follow it again before considering replacement.
                     return .pending
                 }
             }
-            try await store.recordOutcome(outcome, id: id, scope: scope)
-            return try await acknowledge(job, outcome: outcome)
+            try await store.recordOutcome(outcome, id: id, scope: scope, terminalFailure: terminalFailure)
+            return try await acknowledge(job, outcome: outcome, terminalFailure: terminalFailure)
         }
     }
 
-    private func acknowledge(_ job: HostedStoredJob, outcome: HostedJobOutcome) async throws -> Progress {
+    private func acknowledge(_ job: HostedStoredJob, outcome: HostedJobOutcome, terminalFailure: String? = nil) async throws -> Progress {
         do {
             try await remote.acknowledge(job, outcome: outcome)
         } catch HostedJobClient.Failure.refused(status: 410, code: "result-expired") {
             // The local outcome is already durable; do not ask for a new result.
         }
-        return try await close(job)
+        try await store.close(job.id, scope: job.scope, terminalFailure: terminalFailure)
+        if let terminalFailure { return .failed(terminalFailure) }
+        return .closed
     }
 
     private func discardPending(_ job: HostedStoredJob) async throws -> Progress {
@@ -106,8 +111,8 @@ actor HostedJobCollector {
         return try await close(job)
     }
 
-    private func close(_ job: HostedStoredJob) async throws -> Progress {
-        try await store.close(job.id, scope: job.scope)
+    private func close(_ job: HostedStoredJob, terminalFailure: String? = nil) async throws -> Progress {
+        try await store.close(job.id, scope: job.scope, terminalFailure: terminalFailure)
         return .closed
     }
 }

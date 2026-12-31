@@ -202,6 +202,17 @@ actor HostedRecapRuntime {
                     try? queue.rebindHosted(generation: route.generation, to: successor.id)
                     continue
                 }
+                if let stored = try? await jobStore.read(route.id, scope: scope), stored.closed {
+                    // A kill after the collector closed this terminal record but before the queue
+                    // rows changed leaves the reservation visible here; finish that transition now.
+                    if let failure = stored.terminalFailure {
+                        try? queue.failHosted(generation: route.generation, reason: failure)
+                    } else {
+                        try? queue.releaseUnsentHosted(generation: route.generation)
+                    }
+                    try? queue.clearHosted(hostedID: route.id)
+                    continue
+                }
                 if (try? await jobStore.read(route.id, scope: scope)) == nil,
                    let snapshot = try? queue.hostedSnapshot(hostedID: route.id) {
                     let kind: HostedJobKind = snapshot.kind == "extract" ? .recap : .summary

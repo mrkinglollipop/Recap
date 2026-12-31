@@ -28,6 +28,9 @@ struct HostedStoredJob: Codable, Equatable {
     var submissionCount = 0
     var serverAccepted = false
     var outcome: HostedJobOutcome?
+    /// Set before a terminal failure closes the record, so a kill before the queue rows are
+    /// failed can finish that transition on the next reconcile.
+    var terminalFailure: String? = nil
     var closed = false
 }
 
@@ -101,19 +104,21 @@ actor HostedJobStore {
         try save(job)
     }
 
-    func recordOutcome(_ outcome: HostedJobOutcome, id: UUID, scope: HostedJobScope) throws {
+    func recordOutcome(_ outcome: HostedJobOutcome, id: UUID, scope: HostedJobScope, terminalFailure: String? = nil) throws {
         guard var job = try read(id, scope: scope), !job.closed else { return }
         if let recorded = job.outcome {
             guard recorded == outcome else { throw Failure.conflictingBody }
-            return
+        } else {
+            job.outcome = outcome
+            job.body = nil
         }
-        job.outcome = outcome
-        job.body = nil
+        if let terminalFailure { job.terminalFailure = terminalFailure }
         try save(job)
     }
 
-    func close(_ id: UUID, scope: HostedJobScope) throws {
+    func close(_ id: UUID, scope: HostedJobScope, terminalFailure: String? = nil) throws {
         guard var job = try read(id, scope: scope), !job.closed else { return }
+        if let terminalFailure { job.terminalFailure = terminalFailure }
         job.closed = true
         job.body = nil
         try save(job)
