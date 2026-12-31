@@ -1366,7 +1366,7 @@ final class RecapDatabase {
         }
         // Like hosted, a personal destination is marked separately; engine remains 'cloud'.
         // The UUID identifies a configuration, never an address, model name or credential.
-        migrator.registerMigration("own-model-ask-exchanges") { db in
+        migrator.registerMigration("own-model-ask-exchanges", foreignKeyChecks: .immediate) { db in
             try db.execute(sql: "ALTER TABLE ask_exchange ADD COLUMN own_model_selection TEXT")
         }
         if let migration { try migrator.migrate(opened, upTo: migration) } else { try migrator.migrate(opened) }
