@@ -75,6 +75,24 @@ final class OwnModelQueueTests: XCTestCase {
         XCTAssertEqual(job.error, "Kept private")
         XCTAssertNil(job.requestBody)
     }
+    func testPersonalModelBlocksNewServerRecapSendsWithoutChangingTheTranscriptionMode() throws {
+        let fixture = try QueueFixture()
+        let defaults = try AccountSettings(database: fixture.database)
+        let selection = OwnModelSelection(defaults: defaults, items: FakeArchiveSecItems())
+        let session = AccountSession(token: "fixture", accountID: "fixture", appleUser: "fixture", created: false)
+        fixture.testPilot.value = .on
+        XCTAssertTrue(defaults.set(ServerProcessingMode.serverOnly.rawValue, forKey: ServerProcessingMode.settingKey))
+        func enabled() throws -> Bool {
+            try fixture.database.queue.read { try ServerFirstRecapPolicy.dispatchEnabled($0, session: { session }) }
+        }
+        XCTAssertTrue(try enabled())
+        try selection.activate(endpoint: OwnModelEndpoint("https://computer.example.com"), model: .init(id: "fixture"), key: nil)
+        XCTAssertFalse(try enabled())
+        XCTAssertEqual(try fixture.database.queue.read { try ServerProcessingEngine.modeInForce($0, session: { session }) }, .serverOnly)
+        try selection.deactivate()
+        XCTAssertTrue(try enabled())
+    }
+
     func testOnDeviceOnlyDoesNotPrepareOrReachPersonalModel() async throws {
         let fixture = try QueueFixture()
         let defaults = try AccountSettings(database: fixture.database)
