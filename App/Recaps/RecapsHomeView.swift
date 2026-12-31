@@ -1820,10 +1820,10 @@ private struct SessionPendantChip: View {
     let action: () -> Void
     let openPicker: () -> Void
     var body: some View {
-        if let rules = session.rules { RuleAwarePendantChip(rules: rules, content: status) }
+        if let rules = session.rules { RuleAwarePendantChip(rules: rules, content: status).id(ObjectIdentifier(rules)) }
         else { status(nil) }
     }
-    private func status(_ ruleReason: RulePauseReason?) -> some View {
+    private func status(_ ruleReason: RuleDisplayReason?) -> some View {
         // The minute entry keeps rule-based pause wording current; the nested explicit timeline
         // still renders the three-second recording transition and finite pause deadline precisely.
         TimelineView(.periodic(from: .now, by: PendantRefreshDates.idleCadence)) { _ in
@@ -1836,7 +1836,7 @@ private struct SessionPendantChip: View {
                     battery: session.battery,
                     paused: pause?.isPaused == true,
                     paired: session.device != nil,
-                    pauseReason: ruleReason?.text(now: context.date),
+                    pauseReason: ruleReason?.reason(for: session.rulesOpenPause(at: now)?.id)?.text(now: context.date),
                     recentWindow: session.recentAudioWindow)
                 PendantChip(presentation: presentation, iconState: PendantIconState(session: session, at: context.date, firmwareState: updater.state),
                             menu: PendantQuickMenu.make(pause: pause, connected: session.connected, paired: session.device != nil, now: context.date),
@@ -1863,19 +1863,19 @@ private struct RuleAwarePendantChip<Content: View>: View {
     @ObservedObject var rules: RecordingRuleController
     @Environment(\.scenePhase) private var phase
     @State private var clock = 0
-    @State private var resolved: (request: Request, reason: RulePauseReason?)?
-    let content: (RulePauseReason?) -> Content
+    @State private var resolved: RuleDisplayReason?
+    let content: (RuleDisplayReason?) -> Content
 
     var body: some View {
         let request = Request(revision: rules.revision, phase: phase, clock: clock)
-        let current = resolved?.request.revision == request.revision && resolved?.request.clock == request.clock
-        content(current ? resolved?.reason : nil)
+        // Keep the settled reason during a refresh. The chip matches it to the open pause at its display time.
+        content(resolved)
             .task(id: request) {
                 guard request.phase == .active else { return }
                 let now = UInt64(max(0, Date.now.timeIntervalSince1970 * 1000))
                 let reason = await rules.displayReason(at: now)
-                guard !Task.isCancelled else { return }
-                resolved = (request, reason)
+                guard !Task.isCancelled, request.revision == rules.revision, request.clock == clock else { return }
+                resolved = reason
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
                 clock += 1

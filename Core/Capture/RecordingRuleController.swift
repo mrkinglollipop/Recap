@@ -406,6 +406,16 @@ private actor RuleDisplayReasonWorker {
     }
 }
 
+struct RuleDisplayReason: Equatable {
+    let pauseID: Int64
+    let reason: RulePauseReason?
+
+    func reason(for openPauseID: Int64?) -> RulePauseReason? {
+        guard openPauseID == pauseID else { return nil }
+        return reason
+    }
+}
+
 /// Applies the rules to the capture pause state.
 ///
 /// Precedence (tested in RecordingRuleTests):
@@ -424,7 +434,7 @@ private actor RuleDisplayReasonWorker {
 /// When rules' clock edges (time, calendar) are replayed the same way, in time order with the flips; signal edges
 /// (arrive, leave) fire when the signal is reported, since iOS relaunches the app for them.
 final class RecordingRuleController: ObservableObject {
-    /// Changes when a rule-driven reason may have changed; views read `reason(at:)`.
+    /// Changes when a rule-driven reason may have changed, including clock edges with no change to the pause.
     @Published private(set) var revision = 0
     private var cachedDisplayBoundary: Date?
     private let displayReasonWorker = RuleDisplayReasonWorker()
@@ -529,10 +539,12 @@ final class RecordingRuleController: ObservableObject {
         return momentReason(open)
     }
     /// Snapshot the current pause and rules on the capture lane, then look ahead off the main thread.
-    @MainActor func displayReason(at time: UInt64) async -> RulePauseReason? {
+    @MainActor func displayReason(at time: UInt64) async -> RuleDisplayReason? {
         guard let open = target?.rulesOpenPause(at: time) else { return nil }
-        guard state.owned.contains(open.id) else { return momentReason(open) }
-        return await displayReasonWorker.reason(engine(), at: Self.date(time))
+        let reason: RulePauseReason?
+        if state.owned.contains(open.id) { reason = await displayReasonWorker.reason(engine(), at: Self.date(time)) }
+        else { reason = momentReason(open) }
+        return RuleDisplayReason(pauseID: open.id, reason: reason)
     }
     private func momentReason(_ open: CapturePauseInterval) -> RulePauseReason? {
         guard let moment = state.momentPause, moment.id == open.id,
@@ -548,9 +560,7 @@ final class RecordingRuleController: ObservableObject {
     /// CaptureSession publications cannot rebuild the two-day rule edge set on every view render.
     func nextBoundary(after date: Date) -> Date? {
         if let boundary = scheduledDisplayBoundary(after: date) { return boundary }
-        let boundary = engine().nextEdge(after: date)
-        cachedDisplayBoundary = boundary
-        return boundary
+        return engine().nextEdge(after: date)
     }
     private var cachedResume: (revision: Int, from: Date, resume: Date?)?
     /// The next clock time at which the rules end an open pause, whoever started it: a While verdict flipping to
@@ -792,7 +802,7 @@ final class RecordingRuleController: ObservableObject {
             processingIntervals.write(plans)
             state.processingLastEvaluated = now
         }
-        defer { save(); revision += 1; schedule(engine, now: now) }
+        defer { save(); schedule(engine, now: now); revision += 1 }
         // Boundaries and When edges the app slept through are replayed, each at its own time.
         var replay: (after: Date, through: Date)?
         if let last = state.lastEvaluated, last < now, Double(now - last) <= RecordingRuleEngine.horizon * 1000 {
@@ -1050,12 +1060,14 @@ final class RecordingRuleController: ObservableObject {
 
     private func schedule(_ engine: RecordingRuleEngine, now: UInt64) {
         scheduleNotes(engine, now: now)
+        timerGeneration += 1
+        // Home observes `revision` after this schedule is installed. The capture timer owns clock edges,
+        // even when Home is the only screen open and the edge changes only the pause's description.
         cachedDisplayBoundary = engine.nextEdge(after: Self.date(now))
         guard !engine.processingRules.isEmpty || engine.whenRules.contains(where: { $0.trigger.thing.isClock }) else { nextDue = UInt64.max; return }
         let edge = cachedDisplayBoundary.map(Self.millis) ?? UInt64.max
         let firing = engine.nextFiring(after: Self.date(now)).map(Self.millis) ?? UInt64.max
         nextDue = min(edge, firing, now + Self.maxTimer)
-        timerGeneration += 1
         let generation = timerGeneration
         let liveBoundary = nextDue
         let seconds = Double(nextDue - now) / 1000
