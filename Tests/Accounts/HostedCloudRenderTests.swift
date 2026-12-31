@@ -92,7 +92,7 @@ final class HostedCloudRenderTests: XCTestCase {
         defer { window.isHidden = true; window.rootViewController = nil; original?.makeKey() }
         try await Task.sleep(for: .milliseconds(700))
         let presented = host.presentedViewController ?? container.presentedViewController
-        let view = presented?.view ?? host.view
+        let view = try XCTUnwrap(presented?.view ?? host.view)
         let nodes = LiveAccessibility.elements(in: view)
         XCTAssertTrue(nodes.contains { $0.label.contains("Have an invitation?") && $0.isButton },
                       "A fresh hosted build must show the invitation entry inside the account launch gate.")
