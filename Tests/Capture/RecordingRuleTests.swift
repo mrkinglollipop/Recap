@@ -103,6 +103,27 @@ final class RecordingRuleTests: XCTestCase {
         XCTAssertFalse(r.paused)
     }
 
+    @MainActor func testStatusReasonKeepsTheRuleWordingAcrossSignalsAndClockEdges() async throws {
+        let charging = RecordingRule(trigger: RuleTrigger(thing: .pendantCharging, moment: .while), actions: [.dontRecord])
+        let rig = try RuleRig(start: RuleRig.at(2026, 11, 16, 8), rules: [charging, timeRule(.dontRecord, 540, 600)])
+        let end = RuleRig.at(2026, 11, 16, 10)
+        let initial = await rig.controller.displayReason(at: rig.clock.now)
+        XCTAssertNil(initial)
+        rig.run(to: RuleRig.at(2026, 11, 16, 9))
+        let timed = await rig.controller.displayReason(at: rig.clock.now)
+        XCTAssertEqual(timed, .until(RuleRig.date(end)))
+        XCTAssertEqual(rig.controller.scheduledDisplayBoundary(after: RuleRig.date(rig.clock.now)), RuleRig.date(end))
+        rig.controller.signal(.pendantCharging, true)
+        let docked = await rig.controller.displayReason(at: rig.clock.now)
+        XCTAssertEqual(docked, rig.reason)
+        XCTAssertNotEqual(docked, timed)
+        rig.controller.signal(.pendantCharging, false)
+        rig.sleep(to: end + 1)
+        let resumed = await rig.controller.displayReason(at: rig.clock.now)
+        XCTAssertNil(resumed)
+        XCTAssertFalse(rig.paused)
+    }
+
     /// Release review follow-up 2 (#443 H1): only pauses the pendant-charging rule joins or opens depend on
     /// a charging sighting. A time rule's pause drops pendant audio as usual until the charging rule joins it.
     func testOnlyPausesTheChargingRuleTakesPartInRestOnTheChargingSight() throws {

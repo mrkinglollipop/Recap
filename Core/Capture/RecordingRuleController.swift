@@ -398,6 +398,14 @@ protocol RulePlaceMonitor: AnyObject {
     func watch(_ places: [UUID: PlaceRule])
 }
 
+/// Only one status lookup at a time; rapid signal changes cancel the queued, obsolete requests.
+private actor RuleDisplayReasonWorker {
+    func reason(_ engine: RecordingRuleEngine, at date: Date) -> RulePauseReason? {
+        guard !Task.isCancelled else { return nil }
+        return engine.reason(at: date)
+    }
+}
+
 /// Applies the rules to the capture pause state.
 ///
 /// Precedence (tested in RecordingRuleTests):
@@ -419,6 +427,7 @@ final class RecordingRuleController: ObservableObject {
     /// Changes when a rule-driven reason may have changed; views read `reason(at:)`.
     @Published private(set) var revision = 0
     private var cachedDisplayBoundary: Date?
+    private let displayReasonWorker = RuleDisplayReasonWorker()
     let store: RecordingRuleStore
     /// RUL-D: every flip the rules make, and every one the owner's own action beat.
     let log: RuleFiringLog
@@ -517,14 +526,28 @@ final class RecordingRuleController: ObservableObject {
     func reason(at time: UInt64) -> RulePauseReason? {
         guard let open = target?.rulesOpenPause(at: time) else { return nil }
         if state.owned.contains(open.id) { return engine().reason(at: Self.date(time)) }
+        return momentReason(open)
+    }
+    /// Snapshot the current pause and rules on the capture lane, then look ahead off the main thread.
+    @MainActor func displayReason(at time: UInt64) async -> RulePauseReason? {
+        guard let open = target?.rulesOpenPause(at: time) else { return nil }
+        guard state.owned.contains(open.id) else { return momentReason(open) }
+        return await displayReasonWorker.reason(engine(), at: Self.date(time))
+    }
+    private func momentReason(_ open: CapturePauseInterval) -> RulePauseReason? {
         guard let moment = state.momentPause, moment.id == open.id,
               let rule = store.rules.first(where: { $0.id == moment.rule }) else { return nil }
         return open.end.map { .until(Self.date($0)) } ?? .at(rule.name())
     }
+    /// Read the timer's already-computed edge, without building a schedule from a SwiftUI timeline.
+    func scheduledDisplayBoundary(after date: Date) -> Date? {
+        guard let cachedDisplayBoundary, cachedDisplayBoundary > date else { return nil }
+        return cachedDisplayBoundary
+    }
     /// The next clock edge that can change the rule reason shown by status views. Cache it so unrelated
     /// CaptureSession publications cannot rebuild the two-day rule edge set on every view render.
     func nextBoundary(after date: Date) -> Date? {
-        if let cachedDisplayBoundary, cachedDisplayBoundary > date { return cachedDisplayBoundary }
+        if let boundary = scheduledDisplayBoundary(after: date) { return boundary }
         let boundary = engine().nextEdge(after: date)
         cachedDisplayBoundary = boundary
         return boundary
