@@ -419,7 +419,11 @@ import Combine
                     INSERT INTO hosted_audio_forget VALUES('https://cloud.example.com','hosted-fixture','pending-id','missing-from-snapshot',300,400,1);
                     """)
             }
-            try f.snapshot(); await f.restore()
+            try f.snapshot()
+            try f.journal(id: 1, kind: "forget", payload: ["ranges": [
+                ["segment_uid": "missing-from-snapshot", "start_time": 450, "end_time": 475]
+            ]])
+            await f.restore()
             XCTAssertEqual(f.driver.phase, .readyToReopen)
             try f.live.queue.close()
             XCTAssertThrowsError(try ArchiveRestoreCutover.apply(root: f.root, session: f.session, afterStep: {
@@ -432,10 +436,10 @@ import Combine
                 XCTAssertEqual(try String.fetchAll(db, sql: "SELECT segment_uid FROM hosted_audio_copy ORDER BY segment_uid"),
                                ["missing-from-snapshot", "segment-42"])
                 XCTAssertEqual(try String.fetchAll(db, sql: "SELECT forget_id FROM hosted_audio_forget ORDER BY forget_id"),
-                               ["hosted-segment-42-100-200", "pending-id"])
+                               ["hosted-missing-from-snapshot-450-475", "hosted-segment-42-100-200", "pending-id"])
                 XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT pending FROM hosted_audio_forget WHERE forget_id='pending-id'"), 1)
                 try db.execute(sql: "INSERT INTO forgotten_range(segment_id,start_time,end_time) VALUES(42,500,600)")
-                XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM hosted_audio_forget"), 3)
+                XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM hosted_audio_forget"), 4)
             }
         }
     }

@@ -19,7 +19,7 @@ enum ServerFirstRecapPolicy {
     }
 
     static func dispatchEnabled(_ db: Database,
-                                session: () -> AccountSession? = { try? AccountConfiguration.ordinarySession() }) throws -> Bool {
+                                session: () -> AccountSession? = { try? AccountConfiguration.savedSession() }) throws -> Bool {
         guard try pilotAdmission(db) == .on else { return false }
         return try ServerProcessingEngine.modeInForce(db, session: session) == .serverOnly
     }

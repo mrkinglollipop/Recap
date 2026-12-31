@@ -104,15 +104,25 @@ enum HostedAudioStorage {
 
     /// Snapshots may predate the copy, a pending Forget, or both. Carry both independently of
     /// the segment row (including when the old phone already removed the segment).
-    static func carryForRestore(from source: Database, to destination: Database) throws {
-        guard try source.tableExists("hosted_audio_copy"), try source.tableExists("hosted_audio_forget") else { return }
-        for row in try Row.fetchAll(source, sql: "SELECT origin,account,segment_uid FROM hosted_audio_copy") {
+    struct RestoreRecords {
+        let copies: [Row]
+        let forgets: [Row]
+
+        init(_ source: Database) throws {
+            copies = try source.tableExists("hosted_audio_copy")
+                ? Row.fetchAll(source, sql: "SELECT origin,account,segment_uid FROM hosted_audio_copy") : []
+            forgets = try source.tableExists("hosted_audio_forget")
+                ? Row.fetchAll(source, sql: "SELECT origin,account,forget_id,segment_uid,start_ms,end_ms,pending FROM hosted_audio_forget") : []
+        }
+    }
+
+    static func carryForRestore(_ records: RestoreRecords, to destination: Database) throws {
+        guard !records.copies.isEmpty || !records.forgets.isEmpty else { return }
+        for row in records.copies {
             try destination.execute(sql: "INSERT OR IGNORE INTO hosted_audio_copy VALUES(?,?,?)",
                                     arguments: [row["origin"] as String, row["account"] as String, row["segment_uid"] as String])
         }
-        for row in try Row.fetchAll(source, sql: """
-            SELECT origin,account,forget_id,segment_uid,start_ms,end_ms,pending FROM hosted_audio_forget
-            """) {
+        for row in records.forgets {
             let arguments: StatementArguments = [row["origin"] as String, row["account"] as String, row["forget_id"] as String,
                                                  row["segment_uid"] as String, row["start_ms"] as Int64,
                                                  row["end_ms"] as Int64, row["pending"] as Int]
@@ -129,6 +139,16 @@ enum HostedAudioStorage {
                    s.uid,f.start_time,f.end_time
               FROM hosted_audio_copy h JOIN segment s ON s.uid=h.segment_uid JOIN forgotten_range f ON f.segment_id=s.id
             """)
+        // A staged Forget can also be waiting for a recording missing from the snapshot. The
+        // known hosted copy still needs that Forget even if no local segment ever comes back.
+        for payload in try String.fetchAll(destination, sql: "SELECT payload FROM owner_action WHERE kind='forget' AND replayed_at IS NULL") {
+            for range in OwnerJournal.ranges(payload) where range.end > range.start {
+                try destination.execute(sql: """
+                    INSERT OR IGNORE INTO hosted_audio_forget(origin,account,forget_id,segment_uid,start_ms,end_ms)
+                    SELECT origin,account,?,segment_uid,?,? FROM hosted_audio_copy WHERE segment_uid=?
+                    """, arguments: ["hosted-\(range.segmentUID)-\(range.start)-\(range.end)", range.start, range.end, range.segmentUID])
+            }
+        }
     }
 
     static func hasRestoreObligations(_ db: Database) throws -> Bool {

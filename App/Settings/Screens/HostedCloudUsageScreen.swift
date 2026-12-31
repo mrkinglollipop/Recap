@@ -99,7 +99,7 @@ struct HostedCloudUsageScreen: View {
             Button("Leave", role: .destructive) { hostedContext?.model.leave() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Hosted processing stops. Your recordings, recaps, existing setup and saved keys stay. You can use your own server again afterward.")
+            Text("Hosted processing stops. Your recordings, recaps, existing setup and saved keys stay.")
         }
         .confirmationDialog("Delete hosted account and data?", isPresented: $confirmDeletion, titleVisibility: .visible) {
             Button("Delete Hosted Data", role: .destructive) {

@@ -158,8 +158,8 @@ private struct SettingsAccountCardBody: View {
         TimelineView(.periodic(from: .now, by: 60)) { context in
             let now = context.date
             let status = SettingsAccountStatus.make(signedIn: account.session != nil, step: account.step, backup: backup,
-                                                    now: Int64(now.timeIntervalSince1970 * 1000))
-            let line = account.isHostedAccount && account.step == .ready ? "Signed In" : status.text(now: now)
+                                                    now: Int64(now.timeIntervalSince1970 * 1000), hosted: account.isHostedAccount)
+            let line = status.text(now: now)
             let accountTitle = account.isHostedAccount ? "Account" : "Account & Backup"
             let detail = account.isHostedAccount ? nil : status.detail
             Group {

@@ -134,22 +134,25 @@ enum ArchiveRestoreCutover {
             let recovery = hostedRecoveryFolder(root).appendingPathComponent(
                 "\(marker.preparedAt)-" + String(marker.digest.prefix(16)), isDirectory: true)
             if fm.fileExists(atPath: previousDB.path) {
+                let records: HostedAudioStorage.RestoreRecords?
                 do {
                     var config = Configuration(); config.readonly = true
                     let old = try DatabaseQueue(path: previousDB.path, configuration: config)
                     defer { try? old.close() }
-                    try old.read { source in
-                        try database.queue.write { destination in
-                            try HostedAudioStorage.carryForRestore(from: source, to: destination)
-                        }
-                    }
+                    records = try old.read { try HostedAudioStorage.RestoreRecords($0) }
                 } catch {
+                    records = nil
                     // A damaged database has no trustworthy deletion inventory. Keep the original
                     // (including WAL) outside the routine restore cleanup; never guess which audio to delete.
                     try ArchiveFiles.directory(recovery.deletingLastPathComponent())
                     try fm.moveItem(at: previous, to: recovery)
                     BackgroundRetryDiagnostics.record("restore_hosted_forgets", error, dataErrorsOnly: false)
                     try afterStep("hosted-forget-recovery")
+                }
+                if let records {
+                    // A destination write failure must retry the cutover, not be mistaken for an
+                    // unreadable source and let the app open without this inventory.
+                    try database.queue.write { try HostedAudioStorage.carryForRestore(records, to: $0) }
                 }
             }
             // Before the receipt, so a kill here carries the rest over on the next launch.
