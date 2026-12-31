@@ -413,6 +413,10 @@ def register(app, ctx, *, read_envelope):
                 enqueue(b'data: ' + hosted_provider.encode({'error': 'send-unconfirmed'}) + b'\n\n')
             finally:
                 enqueue(_END)
+                try:
+                    loop.call_soon_threadsafe(streams.release)
+                except RuntimeError:
+                    pass
 
         future = loop.run_in_executor(stream_executor, pump)
 
@@ -441,7 +445,6 @@ def register(app, ctx, *, read_envelope):
                     yield item
             finally:
                 abandoned.set()
-                streams.release()
 
         return StreamingResponse(deliver(), media_type='text/event-stream', headers=NO_STORE)
 
