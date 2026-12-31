@@ -133,6 +133,36 @@ import XCTest
         }
     }
 
+    func testSigningOutAHostedSessionRevokesItAtTheHostedOrigin() async throws {
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
+        let hosted = FakeAccountTransport()
+        let f = try Fixture(hosted: hosted)
+        _ = try await f.model.joinHosted(code: "Fixture-Code", anchor: UIWindow(), configuration: configuration)
+        await f.model.signOut()
+        XCTAssertEqual(hosted.ended, ["fixture-session"])
+        XCTAssertTrue(f.remote.ended.isEmpty, "An ordinary server must never receive the hosted bearer.")
+        XCTAssertNil(f.model.session)
+        XCTAssertNil(try AccountSessionStore(items: f.items).read())
+
+        // After relaunch the saved session still carries its issuing origin.
+        let relaunchedHosted = FakeAccountTransport()
+        let relaunched = AccountCoordinator(database: f.db, sessions: AccountSessionStore(items: f.items),
+                                            profileKeys: KeychainStore(secItems: f.items), transport: f.remote, apple: f.apple,
+                                            defaults: UserDefaults(suiteName: "hosted-" + UUID().uuidString)!,
+                                            hostedMembership: HostedCloudMembershipStore(items: f.items),
+                                            hostedTransport: { _ in relaunchedHosted })
+        _ = try await relaunched.joinHosted(code: "Fixture-Code", anchor: UIWindow(), configuration: configuration)
+        let reopenedHosted = FakeAccountTransport()
+        let reopened = AccountCoordinator(database: f.db, sessions: AccountSessionStore(items: f.items),
+                                          profileKeys: KeychainStore(secItems: f.items), transport: f.remote, apple: f.apple,
+                                          defaults: UserDefaults(suiteName: "hosted-" + UUID().uuidString)!,
+                                          hostedMembership: HostedCloudMembershipStore(items: f.items),
+                                          hostedTransport: { _ in reopenedHosted })
+        await reopened.signOut()
+        XCTAssertEqual(reopenedHosted.ended, ["fixture-session"])
+        XCTAssertTrue(f.remote.ended.isEmpty)
+    }
+
     @MainActor private struct Fixture {
         let db: RecapDatabase
         let items = FakeArchiveSecItems()
