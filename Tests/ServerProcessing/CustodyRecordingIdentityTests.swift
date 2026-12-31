@@ -140,4 +140,47 @@ final class CustodyRecordingIdentityTests: XCTestCase {
             XCTAssertEqual(try Int.fetchAll(db, sql: "SELECT segment_id FROM forgotten_range"), [19])
         }
     }
+
+    func testNewerForgetRekeysAPathlessSnapshotRowBeforeReplay() throws {
+        let root = try testRoot(), restored = try RecapDatabase(path: ":memory:")
+        defer { try? restored.queue.close() }
+        try restored.queue.write { db in
+            try db.execute(sql: """
+                INSERT INTO segment(id,uid,start_time) VALUES(19,?,1700000000);
+                INSERT INTO owner_action(uid,kind,at,payload) VALUES('fixture-forget','forget',0,?);
+                """, arguments: [legacy, """
+                {"ranges":[{"segment_uid":"\(uid)","custody_legacy_uid":"\(legacy)","custody_start_ms":\(start),
+                "start_time":1700000000020,"end_time":1700000000040}]}
+                """])
+        }
+        try ArchiveRestore.replay(database: restored, root: root)
+        try restored.queue.read { db in
+            XCTAssertEqual(try Int.fetchAll(db, sql: "SELECT id FROM segment"), [19])
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT uid FROM segment WHERE id=19"), uid)
+            XCTAssertEqual(try Int.fetchAll(db, sql: "SELECT segment_id FROM forgotten_range"), [19])
+        }
+        XCTAssertEqual(try ServerForgetOutbox(database: restored).unconfirmed().map(\.segmentUid), [uid])
+    }
+
+    func testRestoreDownloadsServerAudioUnderTheUUIDInABackup() async throws {
+        let root = try testRoot()
+        let original = try receipt(in: root.appendingPathComponent("fixture"))
+        let bytes = try Data(contentsOf: original)
+        let server = FakeProcessingServer()
+        server.hold(uid, bytes)
+        let restored = try RecapDatabase(path: ":memory:")
+        defer { try? restored.queue.close() }
+        let repository = try TranscriptRepository(database: restored, root: root)
+        let uid = uid
+        try await restored.queue.write { db in
+            try db.execute(sql: "INSERT INTO segment(id,uid,start_time,local_state) VALUES(19,?,1700000000,'archived')", arguments: [uid])
+        }
+        let didRestore = try await AudioKeeping.restore(segment: 19, repository: repository, api: server, now: start + 100)
+        XCTAssertTrue(didRestore)
+        let path = try await restored.queue.read { try String.fetchOne($0, sql: "SELECT audio_path FROM segment WHERE id=19") }
+        XCTAssertEqual(try Data(contentsOf: repository.audioURL(path: XCTUnwrap(path))), bytes)
+        try repository.register(url: repository.audioURL(path: XCTUnwrap(path)))
+        let count = try await restored.queue.read { try Int.fetchOne($0, sql: "SELECT count(*) FROM segment") }
+        XCTAssertEqual(count, 1)
+    }
 }

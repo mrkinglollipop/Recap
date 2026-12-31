@@ -39,6 +39,11 @@ struct CustodyRecordingIdentity {
             ALTER TABLE segment ADD COLUMN custody_legacy_uid TEXT;
             CREATE INDEX segment_custody_legacy_uid ON segment(custody_legacy_uid)
               WHERE custody_legacy_uid IS NOT NULL;
+            CREATE INDEX custody_pending_journal_forget ON owner_action(id)
+              WHERE kind='forget' AND replayed_at IS NULL;
+            CREATE INDEX server_forget_outbox_by_segment ON server_forget_outbox(segment_uid);
+            CREATE INDEX hosted_audio_copy_by_segment ON hosted_audio_copy(segment_uid);
+            CREATE INDEX hosted_audio_forget_by_segment ON hosted_audio_forget(segment_uid);
             """)
         let rows = try Row.fetchAll(db, sql: """
             SELECT s.id,s.uid,COALESCE(s.audio_path,o.audio_path) AS receipt
@@ -121,7 +126,7 @@ struct CustodyRecordingIdentity {
     }
 
     static func repairPathless(_ db: Database, uid: String, legacyUID: String?, start: Int64?) throws -> Int64? {
-        guard let legacyUID, UUID(uuidString: legacyUID) == nil, let start,
+        guard let legacyUID, legacyUID.utf8.count == 36, UUID(uuidString: legacyUID) == nil, let start,
               let uuid = UUID(uuidString: uid), uuid.uuid.6 >> 4 == 8, uuid.uuid.8 >> 6 == 2,
               uid == uuid.uuidString.lowercased(),
               let id = try Int64.fetchOne(db, sql: """
