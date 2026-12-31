@@ -406,6 +406,19 @@ import UIKit
         XCTAssertFalse(FileManager.default.fileExists(atPath: f.queue.outbox.appendingPathComponent("snapshot.tmp.sqlite").path))
         #endif
     }
+    func testHostedSessionCannotStartAnyOrdinaryArchiveRequest() async throws {
+        let origin = try XCTUnwrap(URL(string: "https://cloud.example.com"))
+        let session = AccountSession(token: "fixture-token", accountID: "fixture-account", appleUser: "fixture-user",
+                                     created: false, issuingOrigin: origin)
+        let transport = A4LinodeHTTP()
+        let backend = LinodeArchiveBackend(baseURL: origin, http: transport, session: { session })
+        do {
+            _ = try await backend.state()
+            XCTFail("Hosted sign-in must not start ordinary backup.")
+        } catch ArchiveBackendError.refused(401, _) { }
+        XCTAssertTrue(transport.requests.isEmpty)
+    }
+
     func testLinodeWireHeadersReadListDeleteAndNoAudio() async throws {
         let f = try Fixture(), bytes = Data("fixture object".utf8), key = "journal/2026/11/12/20261112T120000Z-1-1.rcj"
         let file = f.root.appendingPathComponent("stage"); try bytes.write(to: file)

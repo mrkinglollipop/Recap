@@ -31,7 +31,7 @@ extension ArchiveHTTPTransport {
         self.pinnedBaseURL = baseURL; self.http = http; self.session = session
     }
     private func request(_ path: String, method: String) throws -> URLRequest {
-        guard let session = try session() else { throw ArchiveBackendError.refused(401, "signed-out") }
+        guard let session = try session()?.ordinaryAccountSession else { throw ArchiveBackendError.refused(401, "signed-out") }
         var request = URLRequest(url: baseURL.appendingPathComponent(path))
         request.httpMethod = method; request.setValue("Bearer " + session.token, forHTTPHeaderField: "Authorization")
         request.cachePolicy = .reloadIgnoringLocalCacheData
@@ -120,7 +120,7 @@ extension ArchiveHTTPTransport {
         return true
     }
     func reconcile(inFlight: [ArchiveObjectRow]) async throws {
-        await http.reconcile(inFlight, authorization: try session().map { "Bearer " + $0.token })
+        await http.reconcile(inFlight, authorization: try session()?.ordinaryAccountSession.map { "Bearer " + $0.token })
     }
 }
 
@@ -150,6 +150,7 @@ final class ArchiveBackgroundHTTP: NSObject, ArchiveHTTPTransport, URLSessionDat
     func download(_ request: URLRequest, into target: URL) async throws -> URLResponse { try await foreground.download(for: request, into: target) }
     func data(for request: URLRequest) async throws -> (Data, URLResponse) { try await foreground.data(for: request) }
     func upload(_ request: URLRequest, file: URL, objectKey: String) async throws -> String {
+        try AccountConfiguration.requireReachableServer(request)
         let task = background.uploadTask(with: request, fromFile: file)
         task.taskDescription = objectKey; task.resume(); return String(task.taskIdentifier)
     }

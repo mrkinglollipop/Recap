@@ -289,7 +289,7 @@ final class HeatTelemetry: NSObject, MXMetricManagerSubscriber {
                 continuation.resume()
             }
         }
-        guard AccountConfiguration.enabled, let session = try? AccountSessionStore().read() else {
+        guard AccountConfiguration.enabled, let session = try? AccountConfiguration.ordinarySession() else {
             log.info("Diagnostics upload deferred: no account session")
             return
         }

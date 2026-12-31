@@ -19,7 +19,7 @@ enum ServerFirstRecapPolicy {
     }
 
     static func dispatchEnabled(_ db: Database,
-                                session: () -> AccountSession? = { try? AccountSessionStore().read() }) throws -> Bool {
+                                session: () -> AccountSession? = { try? AccountConfiguration.ordinarySession() }) throws -> Bool {
         guard try pilotAdmission(db) == .on else { return false }
         return try ServerProcessingEngine.modeInForce(db, session: session) == .serverOnly
     }
@@ -42,7 +42,7 @@ enum ServerFirstRecapPolicy {
         if let mode {
             dispatch = mode == .serverOnly
         } else {
-            let session = try? AccountSessionStore().read()
+            let session = try? AccountConfiguration.ordinarySession()
             dispatch = try database.queue.read { try dispatchEnabled($0, session: { session }) }
         }
         guard dispatch, let readBackupKey else { return .init(dispatchEnabled: dispatch, openRouterBackup: false) }
@@ -79,7 +79,7 @@ enum ServerFirstRecapPolicy {
 
     static func allowsServer(_ db: Database, entry: ServerFirstRecapHandoff, keys: ProviderKeyStoring,
                              secrets: ServerFirstRecapSecretStore = .init(),
-                             session: () throws -> AccountSession? = { try AccountSessionStore().read() }) throws -> Bool {
+                             session: () throws -> AccountSession? = { try AccountConfiguration.ordinarySession() }) throws -> Bool {
         guard let current = try session(), current.accountID == entry.accountID,
               try ServerProcessingEngine.modeInForce(db, session: { current }) == .serverOnly else { return false }
         return try allowsReceipt(entry, keys: keys, secrets: secrets, session: { current })
@@ -88,7 +88,7 @@ enum ServerFirstRecapPolicy {
     /// Dispatch can stop while an already-paid, still-valid receipt is being collected.
     static func allowsReceipt(_ entry: ServerFirstRecapHandoff, keys: ProviderKeyStoring,
                               secrets: ServerFirstRecapSecretStore = .init(),
-                              session: () throws -> AccountSession? = { try AccountSessionStore().read() }) throws -> Bool {
+                              session: () throws -> AccountSession? = { try AccountConfiguration.ordinarySession() }) throws -> Bool {
         guard let current = try session(), current.accountID == entry.accountID,
               let credentials = entry.credentials, credentials.count == entry.parts.count,
               let secret = try secrets.read() else { return false }

@@ -786,6 +786,15 @@ final class ServerProcessingEngine: @unchecked Sendable {
                     if error.meansUnavailable || error.status == 401 {
                         try takeBackLocally([row], reason: "hosted-unavailable")
                         returnedToPhone = true
+                    } else if error.status == 409 && error.code == "conflict" {
+                        // Only a definitive server conflict retires this ID. A lost reply still retries
+                        // the same ID. The next attempt rechecks membership and recording privacy.
+                        try set(row.segment, """
+                            upload_id=NULL,sha256=NULL,upload_failures=1,hosted_upload_conflicts=hosted_upload_conflicts+1,
+                            state=CASE WHEN hosted_upload_conflicts>=2 THEN 'phone' ELSE 'waiting' END,
+                            last_error='hosted-upload-conflict'
+                            """)
+                        if try storedState(row.segment) == .phone { returnedToPhone = true }
                     } else if error.code == "segment-deleted" {
                         try set(row.segment, "state='phone',job_id=NULL,last_error='hosted-deleted'")
                         returnedToPhone = true

@@ -440,6 +440,24 @@ import Combine
         }
     }
 
+    func testUnreadablePreviousDatabaseIsPreservedWithoutBlockingRestore() async throws {
+        let f = try Fixture(); defer { f.close() }
+        try f.snapshot(); await f.restore()
+        XCTAssertEqual(f.driver.phase, .readyToReopen)
+        try f.live.queue.close()
+        let old = f.root.appendingPathComponent("recap.sqlite")
+        let unreadable = Data("damaged fixture database".utf8)
+        try unreadable.write(to: old)
+        XCTAssertThrowsError(try ArchiveRestoreCutover.apply(root: f.root, session: f.session, afterStep: {
+            if $0 == "hosted-forget-recovery" { throw ArchiveRestoreError.changed }
+        }))
+        XCTAssertTrue(try ArchiveRestoreCutover.apply(root: f.root, session: f.session))
+        let recovery = ArchiveRestoreCutover.hostedRecoveryFolder(f.root)
+        let copies = try FileManager.default.contentsOfDirectory(at: recovery, includingPropertiesForKeys: nil)
+        XCTAssertEqual(copies.count, 1)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(copies.first).appendingPathComponent("recap.sqlite")), unreadable)
+    }
+
     func testCutoverQuarantinesOldAudioSoLaunchDoesNotImportItTwice() async throws {
         let f = try Fixture(); defer { f.close() }; try f.snapshot(); await f.restore()
         XCTAssertEqual(f.driver.phase, .readyToReopen, f.driver.failure ?? "")

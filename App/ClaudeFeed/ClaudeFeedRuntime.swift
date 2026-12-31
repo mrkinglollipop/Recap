@@ -31,7 +31,7 @@ import BackgroundTasks
         }
     }
     static func registerForPush() {
-        if pushEnabled { UIApplication.shared.registerForRemoteNotifications() }
+        if pushEnabled, AccountCoordinator.shared?.isHostedAccount != true { UIApplication.shared.registerForRemoteNotifications() }
     }
     enum RefreshPlan: Equatable { case submit, cancel }
     nonisolated static func plan(accountsEnabled: Bool, mirrorEnabled: Bool?) -> RefreshPlan {
@@ -44,6 +44,9 @@ import BackgroundTasks
     ) async {
         // A cold background launch may not be able to open storage and create either singleton.
         // Keep that chain alive regardless. With an account, only a known owner opt-out stops it.
+        if account?.isHostedAccount == true {
+            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier); return
+        }
         let refreshPlan = account == nil ? .submit : plan(accountsEnabled: AccountConfiguration.enabled,
                                                           mirrorEnabled: MirrorUploader.shared?.enabled)
         guard refreshPlan == .submit else {
@@ -57,8 +60,9 @@ import BackgroundTasks
         HeatActivity.mark("claude_feed_wake", started: true)
         defer { HeatActivity.mark("claude_feed_wake", started: false) }
         guard let account else { await schedule(account:nil); return true }
-        await MirrorUploader.shared?.bind(account.session)
-        await shared?.bind(account.session)
+        await MirrorUploader.shared?.bind(account.ordinarySession)
+        await shared?.bind(account.ordinarySession)
+        if account.isHostedAccount { await schedule(account: account); return true }
         if MirrorUploader.shared?.enabled == true {
             do { try await TranscriptsModel.shared.prepareImports() }
             catch {

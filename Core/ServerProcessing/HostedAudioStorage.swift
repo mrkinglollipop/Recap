@@ -21,6 +21,7 @@ enum HostedAudioStorage {
             ALTER TABLE server_processing ADD COLUMN hosted_origin TEXT;
             ALTER TABLE server_processing ADD COLUMN hosted_account TEXT;
             ALTER TABLE server_processing ADD COLUMN hosted_pause_reset INTEGER;
+            ALTER TABLE server_processing ADD COLUMN hosted_upload_conflicts INTEGER NOT NULL DEFAULT 0;
             CREATE TABLE hosted_audio_copy (
                 origin TEXT NOT NULL, account TEXT NOT NULL, segment_uid TEXT NOT NULL,
                 PRIMARY KEY (origin,account,segment_uid)
@@ -99,6 +100,42 @@ enum HostedAudioStorage {
     static func rememberUpload(_ db: Database, target: Destination, uid: String) throws {
         try db.execute(sql: "INSERT OR IGNORE INTO hosted_audio_copy VALUES(?,?,?)",
                        arguments: [target.origin, target.account, uid])
+    }
+
+    /// Snapshots may predate the copy, a pending Forget, or both. Carry both independently of
+    /// the segment row (including when the old phone already removed the segment).
+    static func carryForRestore(from source: Database, to destination: Database) throws {
+        guard try source.tableExists("hosted_audio_copy"), try source.tableExists("hosted_audio_forget") else { return }
+        for row in try Row.fetchAll(source, sql: "SELECT origin,account,segment_uid FROM hosted_audio_copy") {
+            try destination.execute(sql: "INSERT OR IGNORE INTO hosted_audio_copy VALUES(?,?,?)",
+                                    arguments: [row["origin"] as String, row["account"] as String, row["segment_uid"] as String])
+        }
+        for row in try Row.fetchAll(source, sql: """
+            SELECT origin,account,forget_id,segment_uid,start_ms,end_ms,pending FROM hosted_audio_forget
+            """) {
+            let arguments: StatementArguments = [row["origin"] as String, row["account"] as String, row["forget_id"] as String,
+                                                 row["segment_uid"] as String, row["start_ms"] as Int64,
+                                                 row["end_ms"] as Int64, row["pending"] as Int]
+            try destination.execute(sql: """
+                INSERT INTO hosted_audio_forget VALUES(?,?,?,?,?,?,?)
+                ON CONFLICT(origin,account,forget_id) DO UPDATE SET pending=max(pending,excluded.pending)
+                """, arguments: arguments)
+        }
+        // A journal applied during staging could not enqueue a Forget for a copy missing from
+        // that snapshot. Rebuild those obligations now, with the very same IDs as the live trigger.
+        try destination.execute(sql: """
+            INSERT OR IGNORE INTO hosted_audio_forget(origin,account,forget_id,segment_uid,start_ms,end_ms)
+            SELECT h.origin,h.account,'hosted-'||s.uid||'-'||f.start_time||'-'||f.end_time,
+                   s.uid,f.start_time,f.end_time
+              FROM hosted_audio_copy h JOIN segment s ON s.uid=h.segment_uid JOIN forgotten_range f ON f.segment_id=s.id
+            """)
+    }
+
+    static func hasRestoreObligations(_ db: Database) throws -> Bool {
+        for table in ["hosted_audio_copy", "hosted_audio_forget"] where try db.tableExists(table) {
+            if try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM \(table))") == true { return true }
+        }
+        return false
     }
 
     static func owesForget(_ db: Database, target: Destination) throws -> Bool {

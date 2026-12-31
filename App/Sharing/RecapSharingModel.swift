@@ -8,7 +8,11 @@ import GRDB
 /// A shared recap is sent as this iPhone lays it out. When the owner's recap changes (Redo, an edit, Combine), the
 /// next sync sends it again; the server wakes the person it is shared with only when something changed.
 @MainActor final class RecapSharingModel: ObservableObject {
-    static let shared: RecapSharingModel? = {
+    static var shared: RecapSharingModel? {
+        guard AccountCoordinator.shared?.isHostedAccount != true else { return nil }
+        return ordinaryShared
+    }
+    private static let ordinaryShared: RecapSharingModel? = {
         #if DEBUG
         if RecapLaunch.sampleDay, case .success(let storage) = RecapStorage.shared {
             let model = RecapSharingModel(database: storage.database, root: storage.root, transport: SampleSharingTransport(),
@@ -74,7 +78,7 @@ import GRDB
         self.defaults = resolvedDefaults
         self.persistSetting = persistSetting ?? { value, key in resolvedDefaults.set(value, forKey: key) }
         self.fixedSession = fixedSession
-        self.sessionSource = sessionSource ?? { AccountCoordinator.shared?.session }
+        self.sessionSource = sessionSource ?? { AccountCoordinator.shared?.ordinarySession }
         self.cardsSource = cardsSource ?? { TranscriptsModel.shared.recapsLoaded ? TranscriptsModel.shared.allConversations : nil }
     }
 

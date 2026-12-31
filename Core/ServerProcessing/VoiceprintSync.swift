@@ -103,7 +103,7 @@ import GRDB
     nonisolated static func serverModeOn() -> Bool {
         let stored = AccountSettings.standard.string(forKey: ServerProcessingMode.settingKey)
         let onDeviceOnly = AccountSettings.standard.bool(forKey: ServerProcessingMode.onDeviceOnlyKey)
-        let ready = (try? AccountSessionStore().read()).map { ServerProcessingEngine.serverReady(account: $0.accountID) } ?? false
+        let ready = (try? AccountConfiguration.ordinarySession()).map { ServerProcessingEngine.serverReady(account: $0.accountID) } ?? false
         return ServerProcessingMode.resolved(stored, serverReady: ready, onDeviceOnly: onDeviceOnly).usesServer
     }
 
