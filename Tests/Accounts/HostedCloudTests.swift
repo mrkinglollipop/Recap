@@ -13,7 +13,7 @@ final class HostedCloudTests: XCTestCase {
     func testHostedWireUsesPublishedInputSizingAndOmitsClientReasoningEffort() throws {
         let schema = try JSONDecoder().decode(ProviderJSON.self, from: Data(RollupContract.weekSchema.utf8))
         let request = StructuredRequest(model: "fixture-model", system: "Fixture system prompt.", input: "Fixture user transcript.",
-                                        schemaName: "fixture_schema", schema: schema, kind: .summary)
+                                        schemaName: "fixture_schema", schema: schema, kind: .day)
         let body = try HostedChatWire.body(for: request, maxOutputTokens: 16_384)
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
         XCTAssertEqual(Set(object.keys), ["messages", "max_tokens", "response_format"])
