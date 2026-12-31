@@ -122,6 +122,18 @@ import XCTest
         XCTAssertEqual(f.remote.bodies.count, 1, "Joining hosted must not use the ordinary account transport.")
     }
 
+    func testActiveHostedMemberSignsBackInAtTheEnrollmentOrigin() async throws {
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
+        let hosted = FakeAccountTransport()
+        let f = try Fixture(hosted: hosted)
+        _ = try await f.model.joinHosted(code: "Fixture-Code", anchor: UIWindow(), configuration: configuration)
+        await f.model.signOut()
+        await f.model.signIn(anchor: UIWindow())
+        XCTAssertEqual(hosted.bodies.count, 2)
+        XCTAssertTrue(f.remote.bodies.isEmpty)
+        XCTAssertEqual(f.model.session?.issuingOrigin, configuration.origin)
+    }
+
     func testJoiningLiftsAutomaticOnDeviceOnlyButKeepsAManualChoice() async throws {
         let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
         for (stored, manual) in [(NSNumber(value: 2), false), (NSNumber(value: true), true)] {

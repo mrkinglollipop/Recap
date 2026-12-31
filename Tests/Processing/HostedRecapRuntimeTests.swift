@@ -549,6 +549,11 @@ import Security
         XCTAssertLessThan(content.components(separatedBy: "\n").filter { $0.contains("item ") }.count, items.count)
         XCTAssertTrue(content.contains("item "), "Trimming should keep some summary items.")
         XCTAssertFalse(content.contains(long), "Remaining items must retain their shortened fields after trimming.")
+        fixture.now += 31 * 60_000
+        XCTAssertFalse(try scheduler.requestWeek("2026-W46"), "An unchanged trimmed summary must not buy another generation.")
+        let current = try XCTUnwrap(try fixture.rows("SELECT desired,state FROM job WHERE generation=?", [week.generation]).first)
+        XCTAssertEqual(current["desired"] as Int?, 1)
+        XCTAssertEqual(current["state"] as String?, "sending")
         fixture.now += 31_000
         await sandbox.runtime.reconcile()
         let stored = try XCTUnwrap(try fixture.rows("SELECT state FROM job WHERE kind='week' AND target=?", ["2026-W46"]).last)

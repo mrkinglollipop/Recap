@@ -230,8 +230,11 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
         let attempt = generation
         defer { busy = false }
         do {
+            let membership = try hostedMembership.read()
+            let origin = membership?.active == true && RecapServerChoice.state == .build ? membership?.origin : nil
+            let signInTransport: any AccountTransport = origin.map { hostedTransport?($0) ?? RecapAccountTransport(baseURL: $0) } ?? transport
             let nonce: AppleNonce
-            do { nonce = try await transport.nonce() }
+            do { nonce = try await signInTransport.nonce() }
             catch { if attempt == generation { signInFailure = .serverUnavailable }; return }
             guard nonce.expiresAt > Int64(now().timeIntervalSince1970 * 1000) else { throw AccountError.expiredNonce }
             let credential = try await apple.authorize(nonce: nonce.nonce, anchor: anchor)
@@ -239,7 +242,7 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
             guard nonce.expiresAt > Int64(now().timeIntervalSince1970 * 1000) else { throw AccountError.expiredNonce }
             let reply: AppleSignInReply
             do {
-                reply = try await transport.signIn(AppleSignInBody(identityToken: credential.identityToken, nonce: nonce.nonce,
+                reply = try await signInTransport.signIn(AppleSignInBody(identityToken: credential.identityToken, nonce: nonce.nonce,
                     user: credential.user, authorizationCode: credential.authorizationCode, deviceLabel: UIDevice.current.model))
             } catch AccountError.signupsClosed {
                 if attempt == generation { signInFailure = .signupsClosed }
@@ -248,8 +251,8 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
                 if attempt == generation { signInFailure = .serverUnavailable }
                 return
             }
-            guard attempt == generation else { try? await transport.endSession(token: reply.token); return }
-            try await accept(reply, appleUser: credential.user)
+            guard attempt == generation else { try? await signInTransport.endSession(token: reply.token); return }
+            try await accept(reply, appleUser: credential.user, transport: signInTransport, issuingOrigin: origin)
             await deletion?.refresh()
         } catch AccountError.cancelled { }
         catch AccountError.differentAccount { message = "This iPhone holds another Recap account. Sign in with the Apple Account you used before." }
