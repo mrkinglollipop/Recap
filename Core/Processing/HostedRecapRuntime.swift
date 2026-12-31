@@ -75,7 +75,7 @@ actor HostedRecapRuntime {
     func submit(_ picked: ProcessingQueue.Job, settings: (() -> ConversationBuilder.JobSettings)?) async -> Bool {
         guard let membership = currentMembership(), membership.active, !onDeviceOnly() else { return false }
         do {
-            let eligible = try queue.store.database.queue.read { db in
+            let eligible = try await queue.store.database.queue.read { db in
                 try Self.eligible(db, picked, membership: membership, queue: queue, onDeviceOnly: onDeviceOnly())
             }
             guard eligible else { lastFailure = "not eligible at submit"; return false }
