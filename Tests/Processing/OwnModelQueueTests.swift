@@ -11,6 +11,9 @@ final class OwnModelQueueTests: XCTestCase {
         let settings = ConversationBuilder.JobSettings(provider: "own_model", model: OwnModelSelection.modelID(route), effort: "none")
         fixture.settings = settings
         let conversation = try fixture.conversation([("Synthetic meeting", t0, t0 + 5_000)])
+        try fixture.write { db in
+            try db.execute(sql: "UPDATE job SET error='invalid_schema;malformed=1' WHERE target=?", arguments: [String(conversation)])
+        }
         let cloud = FakeProcessingHTTP { _, _ in XCTFail("Personal-model jobs must not use any cloud key"); return (Data(), 500, [:]) }
         let available = Flag()
         let client = OwnModelClient { request, _, _ in
@@ -35,7 +38,7 @@ final class OwnModelQueueTests: XCTestCase {
         try await transport.launch()
         let queued = try XCTUnwrap(try fixture.jobs(conversation).first)
         XCTAssertEqual(queued.state, "queued")
-        XCTAssertEqual(queued.error?.split(separator: ";").first, "own_model_waiting")
+        XCTAssertEqual(queued.error, "own_model_waiting;malformed=1")
         XCTAssertEqual(queued.attempts, 0)
         XCTAssertGreaterThan(queued.nextAttemptAt, fixture.now)
         XCTAssertTrue(cloud.uploads.isEmpty)

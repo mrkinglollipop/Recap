@@ -1483,10 +1483,7 @@ final class ProcessingQueue {
                 let next = stamp + OwnModelRecapRetry.waitMilliseconds(previousWait: waited)
                 // A sleeping computer is shared by every queued recap on this route; do not
                 // open one failed TCP connection per conversation in a large queue.
-                try db.execute(sql: """
-                    UPDATE job SET next_attempt_at=MAX(next_attempt_at,?), error=COALESCE(error,?)
-                      WHERE provider='own_model' AND model=? AND desired=1 AND state='queued'
-                    """, arguments: [next, OwnModelRecapRetry.waiting, job.model])
+                try delayOwnModelJobs(db, model: job.model, until: next)
                 return try setBack(db, job, counted: false, code: Self.code(OwnModelRecapRetry.waiting, marks), next: next, at: stamp)
             case .failure(.contextLimit):
                 return try fail(db, job, attempts: job.attempts, code: OwnModelRecapRetry.context, at: stamp)
@@ -1526,11 +1523,17 @@ final class ProcessingQueue {
             if try keepPrivate(db, current) { return }
             let waited = current.error?.split(separator: ";").first == OwnModelRecapRetry.waiting
             let next = stamp + OwnModelRecapRetry.waitMilliseconds(previousWait: waited)
-            try db.execute(sql: """
-                UPDATE job SET next_attempt_at=MAX(next_attempt_at,?), error=?
-                  WHERE provider='own_model' AND model=? AND desired=1 AND state='queued'
-                """, arguments: [next, OwnModelRecapRetry.waiting, job.model])
+            try delayOwnModelJobs(db, model: job.model, until: next)
         }
+    }
+
+    private func delayOwnModelJobs(_ db: Database, model: String, until next: Int64) throws {
+        // Replace the waiting reason, not the retry marks on jobs whose earlier reply failed validation.
+        try db.execute(sql: """
+            UPDATE job SET next_attempt_at=MAX(next_attempt_at,?), error=? ||
+                CASE WHEN INSTR(error,';')>0 THEN SUBSTR(error,INSTR(error,';')) ELSE '' END
+              WHERE provider='own_model' AND model=? AND desired=1 AND state='queued'
+            """, arguments: [next, OwnModelRecapRetry.waiting, model])
     }
 
     /// Waking the foreground app gives waiting recaps one new chance without removing their
