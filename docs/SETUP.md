@@ -6,7 +6,7 @@ Start with the iPhone quickstart. You don't need a Recap server, subscription or
 
 ### What you need
 
-- An iPhone on iOS 27 or later that supports Apple Intelligence. To write a recap without an API key, Apple's on-device language model must be available and ready; otherwise you can use a model on your computer or your own cloud AI provider (below).
+- An iPhone on iOS 27 or later. To write recaps on the iPhone itself, Apple’s on-device language model must be available and ready. You can instead [use a model on your computer](#optional-use-a-model-on-your-computer) or use your own cloud AI.
 - A Mac with Xcode 27.3 or later, [XcodeGen](https://github.com/yonaskolb/XcodeGen), and an Apple Developer Program membership to build the app yourself. Or install a TestFlight build someone shares with you (see [Route B](#route-b-someones-testflight-build)). Membership costs $99 per year in the US; see [Apple's program page](https://developer.apple.com/programs/) for current pricing.
 - Wi-Fi and storage for speech models if you want to import audio. Parakeet is about 483 MB. A text transcript is a quicker first test and doesn't need a speech model or pendant.
 
@@ -31,7 +31,7 @@ You can use LM Studio, Ollama, or another server that provides OpenAI-compatible
 3. Add a key if the server requires one, then tap **Check**. If iOS asks, allow Recap to use your local network. If you already denied it, turn **Local Network** on for Recap in iPhone Settings and check again.
 4. Pick one of the returned models and tap **Use Model**. Checking an address or tapping a model in the list does not change your active settings.
 
-Recap sends text for recaps and Ask to the address you enter. Your model receives text, not recordings. This is separate from your transcription, backup, and Recap server settings. If your computer is unavailable, the recap waits; Recap does not fall back to a paid key or Recap Cloud. Wake the computer and reopen Recap to try again. If the conversation and recap instructions cannot fit the model’s context window, Recap shows a failure instead of saving a recap from silently shortened text.
+Recap sends text for first recaps, conversation rewrites, and Ask to the address you enter. Your model receives text, not recordings. This does not change where your day or week summaries, transcription, or backup run. If your computer is unavailable, the recap waits; Recap does not fall back to a paid key or Recap Cloud. Wake the computer and reopen Recap to try again. If the conversation and recap instructions cannot fit the model’s context window, Recap shows a failure instead of saving a recap from silently shortened text.
 
 Ask requires OpenAI-style function tools. A model can write recaps without supporting Ask. If Ask can’t use the model, it keeps your question so you can choose another model or try again.
 
@@ -63,7 +63,7 @@ There are three ways. Pick one before you start.
 | Apple signing | Paid Apple Developer Program membership | Provided by the build owner | Paid Apple Developer Program membership |
 | Needs a server and a domain | No | Yes | Yes |
 | Recording and transcripts | Pendant or import; phone transcription | Pendant or import; phone or server transcription | Pendant or import; phone or server transcription |
-| Recaps and Ask | Device model when available, or your own provider | Device model when available, or your own provider | Device model when available, or your own provider |
+| Recaps and Ask | Device model, a model on your computer, or your own cloud provider | Device model, a model on your computer, or your own cloud provider | Device model, a model on your computer, or your own cloud provider |
 | Account, backup to your server | No | Yes | Yes |
 | Sign in with Apple | No | Yes | Yes |
 | Passkeys | No | No (the build only trusts its owner's domain) | Yes |
