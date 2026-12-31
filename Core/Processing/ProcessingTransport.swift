@@ -162,6 +162,7 @@ actor ProcessingTransport {
     /// P9: the xAI batch route; nil leaves it out (P6 to P8's tests).
     private let batch: BatchWorker?
     private let serverRecaps: ServerFirstRecapRuntime?
+    private let hostedRecaps: HostedRecapRuntime?
 
     init(queue: ProcessingQueue, http: ProcessingHTTP, keys: ProviderKeyStoring, pauses: ProcessingPausing,
          isOnDeviceOnly: @escaping @Sendable () -> Bool, maxLive: Int = 4,
@@ -169,7 +170,8 @@ actor ProcessingTransport {
          now: @escaping () -> Int64 = { Int64((Date().timeIntervalSince1970 * 1000).rounded()) }, batch: BatchWorker? = nil,
          sleep: @escaping @Sendable (UInt64) async -> Void = { try? await Task.sleep(nanoseconds: $0) },
          defaults: AccountSettings = .standard, isActive: (@Sendable () async -> Bool)? = nil,
-         serverRecaps: ServerFirstRecapRuntime? = nil, sendWindow: (@Sendable () async -> TimeInterval)? = nil) {
+         serverRecaps: ServerFirstRecapRuntime? = nil, sendWindow: (@Sendable () async -> TimeInterval)? = nil,
+         hostedRecaps: HostedRecapRuntime? = nil) {
         self.isActive = isActive
         self.sendWindow = sendWindow
         self.defaults = defaults
@@ -183,6 +185,7 @@ actor ProcessingTransport {
         self.admission = admission
         self.pushes = ProcessingWork(admission: admission)
         self.serverRecaps = serverRecaps
+        self.hostedRecaps = hostedRecaps
     }
 
     func setHook(_ hook: @escaping (ProcessingStep) throws -> Void) {
@@ -263,10 +266,12 @@ actor ProcessingTransport {
         }
         guard !deleted else { return }
         if !recovered {
+            if hostedRecaps == nil { try queue.releaseUnconfiguredHosted() }
             try queue.recover(settings: settings)
             recovered = true
         }
         if !stopping { await serverRecaps?.reconcile(settings: settings) }
+        if !stopping, let hostedRecaps, !deleted { await hostedRecaps.reconcile() }
         guard !deleted else { return }
         var sends: [Int64: Int] = [:]
         repeat {
@@ -278,7 +283,7 @@ actor ProcessingTransport {
                 // selection (R53): nothing queued under an older choice is picked.
                 if let settings { try queue.replaceGenerations(settings: settings) }
                 try scheduler?.pass()
-                let picked = try pick(excluding: sends)
+                let picked = try await pick(excluding: sends)
                 if picked.isEmpty { break }
                 for job in picked { sends[job.id, default: 0] += 1 }
                 try await withThrowingTaskGroup(of: Void.self) { group in
@@ -431,14 +436,17 @@ actor ProcessingTransport {
         try LocalExtractorRunner.redoSweep(database: queue.store.database, settings: settings(), now: now(), budget: reviveBudget)
     }
 
-    private func pick(excluding sends: [Int64: Int]) throws -> [ProcessingQueue.Job] {
+    private func pick(excluding sends: [Int64: Int]) async throws -> [ProcessingQueue.Job] {
         var batchRoute = 0
         var picked: [ProcessingQueue.Job] = []
         // Every provider, not only those with a due job: Improve-only and batch-only work must not stay paused.
         for provider in ProcessingProvider.allCases { liftMissingKeyPause(provider) }
-        for job in try queue.due() where inFlight[job.id] == nil && (sends[job.id] ?? 0) < 3 {
+        for job in try queue.due(includeBatch: hostedRecaps != nil) where inFlight[job.id] == nil && (sends[job.id] ?? 0) < 3 {
             guard picked.count + inFlight.count < maxLive, let provider = ProcessingProvider(rawValue: job.provider) else { continue }
-            guard pauses.pause(provider: provider, model: job.model) == nil else { continue }
+            // Hosted eligibility comes before the personal batch/live split and before personal provider pauses.
+            let hosted = if let hostedRecaps { await hostedRecaps.owns(job) } else { false }
+            if !hosted, job.route == "batch", !queue.batchRouteLive(provider) { continue }
+            if !hosted, pauses.pause(provider: provider, model: job.model) != nil { continue }
             if job.route == "batch" {
                 guard batchRoute < 2 else { continue }
                 batchRoute += 1
@@ -470,6 +478,11 @@ actor ProcessingTransport {
         // (the probe's included), with no suspension until the request exists. A switch turned
         // on between `pick` and here leaves the job untouched: no key read, no `URLRequest`.
         guard !deleted, !isOnDeviceOnly() else { return }
+        if let hostedRecaps, await hostedRecaps.owns(job) {
+            guard !stopping else { return }
+            _ = await hostedRecaps.submit(job, settings: settings)
+            return
+        }
         if let serverRecaps, try serverRecaps.owns(job) {
             guard !stopping else { return }
             let sentOrReserved = try? await serverRecaps.submit(job, settings: settings)

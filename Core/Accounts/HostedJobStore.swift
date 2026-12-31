@@ -21,12 +21,16 @@ struct HostedStoredJob: Codable, Equatable {
     let target: HostedJobTarget
     let kind: HostedJobKind
     let replacesExpiredID: UUID?
+    var retriesOutputRunawayOf: UUID? = nil
     var body: Data?
     var firstAttemptAt: Int64?
     var latestAttemptAt: Int64?
     var submissionCount = 0
     var serverAccepted = false
     var outcome: HostedJobOutcome?
+    /// Set before a terminal failure closes the record, so a kill before the queue rows are
+    /// failed can finish that transition on the next reconcile.
+    var terminalFailure: String? = nil
     var closed = false
 }
 
@@ -44,12 +48,13 @@ actor HostedJobStore {
 
     init(root: URL) { self.root = root }
 
-    func prepare(scope: HostedJobScope, target: HostedJobTarget, kind: HostedJobKind, body: Data) throws -> HostedStoredJob {
-        if let existing = try first(scope: scope, matching: { $0.kind == kind && $0.target == target && $0.replacesExpiredID == nil }) {
+    func prepare(scope: HostedJobScope, target: HostedJobTarget, kind: HostedJobKind, body: Data,
+                 id: UUID = UUID()) throws -> HostedStoredJob {
+        if let existing = try first(scope: scope, matching: { !$0.closed && $0.kind == kind && $0.target == target && $0.replacesExpiredID == nil }) {
             if let stored = existing.body, stored != body { throw Failure.conflictingBody }
             return existing
         }
-        let job = HostedStoredJob(id: UUID(), scope: scope, target: target, kind: kind, replacesExpiredID: nil, body: body)
+        let job = HostedStoredJob(id: id, scope: scope, target: target, kind: kind, replacesExpiredID: nil, body: body)
         try save(job)
         return job
     }
@@ -57,6 +62,13 @@ actor HostedJobStore {
     func read(_ id: UUID, scope: HostedJobScope) throws -> HostedStoredJob? {
         guard let job = try read(at: path(id)), job.scope == scope, job.id == id else { return nil }
         return job
+    }
+
+    func allPendingIDs() throws -> [(id: UUID, scope: HostedJobScope)] {
+        try files().compactMap { file in
+            guard let job = try read(at: file), !job.closed else { return nil }
+            return (job.id, job.scope)
+        }
     }
 
     func pendingIDs(scope: HostedJobScope) throws -> [UUID] {
@@ -92,19 +104,21 @@ actor HostedJobStore {
         try save(job)
     }
 
-    func recordOutcome(_ outcome: HostedJobOutcome, id: UUID, scope: HostedJobScope) throws {
+    func recordOutcome(_ outcome: HostedJobOutcome, id: UUID, scope: HostedJobScope, terminalFailure: String? = nil) throws {
         guard var job = try read(id, scope: scope), !job.closed else { return }
         if let recorded = job.outcome {
             guard recorded == outcome else { throw Failure.conflictingBody }
-            return
+        } else {
+            job.outcome = outcome
+            job.body = nil
         }
-        job.outcome = outcome
-        job.body = nil
+        if let terminalFailure { job.terminalFailure = terminalFailure }
         try save(job)
     }
 
-    func close(_ id: UUID, scope: HostedJobScope) throws {
+    func close(_ id: UUID, scope: HostedJobScope, terminalFailure: String? = nil) throws {
         guard var job = try read(id, scope: scope), !job.closed else { return }
+        if let terminalFailure { job.terminalFailure = terminalFailure }
         job.closed = true
         job.body = nil
         try save(job)
@@ -125,6 +139,29 @@ actor HostedJobStore {
         let result = HostedStoredJob(id: UUID(), scope: scope, target: original.target, kind: original.kind,
                                      replacesExpiredID: id, body: newBody)
         // The successor itself is the durable claim. If killed before closing the original, it is still discoverable.
+        try save(result)
+        try close(id, scope: scope)
+        return result
+    }
+
+    /// A failed output-runaway job may be attempted once more under a fresh ID. The successor
+    /// keeps the same request but is not a replaces_expired_job_id replacement; the marker on
+    /// the stored job makes the one retry durable across a kill.
+    func outputRunawayRetry(for id: UUID, scope: HostedJobScope, current target: HostedJobTarget) throws -> HostedStoredJob? {
+        guard let original = try read(id, scope: scope), original.target == target, original.outcome == nil,
+              original.retriesOutputRunawayOf == nil else { return nil }
+        if let existing = try first(scope: scope, matching: { $0.retriesOutputRunawayOf == id }) {
+            try close(id, scope: scope)
+            return existing
+        }
+        guard !original.closed, let originalBody = original.body,
+              var submission = try JSONSerialization.jsonObject(with: originalBody) as? [String: Any] else { return nil }
+        var retryBody = originalBody
+        if submission.removeValue(forKey: "replaces_expired_job_id") != nil {
+            retryBody = try JSONSerialization.data(withJSONObject: submission, options: [.sortedKeys])
+        }
+        let result = HostedStoredJob(id: UUID(), scope: original.scope, target: original.target, kind: original.kind,
+                                     replacesExpiredID: nil, retriesOutputRunawayOf: id, body: retryBody)
         try save(result)
         try close(id, scope: scope)
         return result

@@ -277,10 +277,20 @@ final class ProcessingRuntime {
         self.batch = batch
         let serverRecaps = installServerRecaps ? ServerFirstRecapRuntime(queue: queue, pauses: pauses, keys: keys,
             delivery: ServerFirstRecapDelivery(queue: queue, pauses: pauses, defaults: defaults), defaults: defaults, pilot: .shared) : nil
+        let hostedMembership = HostedCloudMembershipStore()
+        let hostedRecaps: HostedRecapRuntime? = HostedCloudConfiguration().flatMap { configuration in
+            guard let root = database.storageRoot?.appendingPathComponent("hosted-jobs", isDirectory: true) else { return nil }
+            let ownership = HostedOwnership(queue: queue, configuration: configuration, membershipStore: hostedMembership,
+                                            onDeviceOnly: onDeviceOnly)
+            queue.isHostedOwned = { ownership.owns($0, $1) }
+            return HostedRecapRuntime(queue: queue, configuration: configuration, membershipStore: hostedMembership,
+                                      jobStore: HostedJobStore(root: root), now: now, onDeviceOnly: onDeviceOnly)
+        }
         transport = ProcessingTransport(queue: queue, http: http, keys: keys, pauses: pauses,
                                         isOnDeviceOnly: onDeviceOnly,
                                         settings: settings, scheduler: scheduler, now: now, batch: batch, defaults: defaults,
-                                        isActive: isActive, serverRecaps: serverRecaps, sendWindow: sendWindow)
+                                        isActive: isActive, serverRecaps: serverRecaps, sendWindow: sendWindow,
+                                        hostedRecaps: hostedRecaps)
         let runner = LocalExtractorRunner(store: queue.store, extractors: extractors, pauses: pauses, isActive: isActive,
                                           isOnDeviceOnly: onDeviceOnly, now: now,
                                           applyHook: { [profileLearning, schedule] id in

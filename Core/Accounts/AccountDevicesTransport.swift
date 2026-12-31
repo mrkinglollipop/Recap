@@ -68,6 +68,11 @@ protocol AccountDevicesTransport {
     func proveWithApple(_ body: AppleProofBody, token: String) async throws
 }
 
+/// The writer role check and claim used when joining Recap Cloud as an existing Recap account.
+protocol AccountWriterTransport: AccountDevicesTransport {
+    func claimWriter(token: String) async throws
+}
+
 extension RecapAccountTransport: AccountDevicesTransport {
     private func call(_ path: String, method: String = "GET", body: Data? = nil, token: String) async throws -> Data {
         var request = URLRequest(url: baseURL.appendingPathComponent(path))
@@ -117,5 +122,11 @@ extension RecapAccountTransport: AccountDevicesTransport {
     }
     func proveWithApple(_ body: AppleProofBody, token: String) async throws {
         _ = try await call("v1/me/proof/apple", method: "POST", body: JSONEncoder().encode(body), token: token)
+    }
+}
+
+extension RecapAccountTransport: AccountWriterTransport {
+    func claimWriter(token: String) async throws {
+        _ = try await call("v1/me/writer", method: "POST", token: token)
     }
 }

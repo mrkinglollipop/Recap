@@ -10,6 +10,7 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
         let account = AccountCoordinator(database: storage.database, sessions: AccountSessionStore(), profileKeys: KeychainStore(),
                                   transport: RecapAccountTransport(), apple: AppleAccountAuthorization(),
                                   keyAdoption: AccountKeyAdoption(store: AccountKeyStore(), transport: RecapAccountTransport()), archiveRoot: storage.root)
+        account.hostedSetupSaved = { ProviderSettings.cloudSetupSaved(.standard) }
         account.deletion = AccountDeletionModel.live(storage: storage, account: account)
         return account
     }()
@@ -25,7 +26,12 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
     /// K4: Signed-in iPhones, Claude connections and account-event banners. Nil when the transport has no such routes.
     private(set) var devices: AccountDevicesModel?
     /// Nil on a server chosen on the sign-in page: passkeys work only on the build's own domain.
-    var passkeys: PasskeysModel? { serverHost == nil && AccountConfiguration.usesBundledServer ? passkeyModel : nil }
+    var passkeys: PasskeysModel? { canUseBundledPasskeys ? passkeyModel : nil }
+    private var canUseBundledPasskeys: Bool {
+        guard serverHost == nil, RecapServerChoice.state == .build else { return false }
+        let origin = session?.issuingOrigin ?? (try? hostedSignInOrigin())
+        return origin == nil || origin == AccountConfiguration.bundledServerURL
+    }
     private var passkeyModel: PasskeysModel?
     /// The server chosen on the sign-in page, or nil for the build's own (RecapServerChoice).
     @Published private(set) var serverHost: String? = RecapServerChoice.host
@@ -35,6 +41,8 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
     private let sessions: any AccountSessionStoring
     private let profileKeys: any ArchiveKeyStoring
     private let transport: any AccountTransport
+    private let hostedTransport: ((URL) -> any AccountTransport)?
+    private let hostedMembership: HostedCloudMembershipStore
     private let apple: any AppleAccountAuthorizing
     private let now: () -> Date
     private let defaults: UserDefaults
@@ -49,6 +57,7 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
     private var resumeNeeded = false
     private var quietPasskeyTried = false
     private let keyReads = AccountKeyReadCache()
+    var hostedSetupSaved: (() -> Void)?
     @Published private(set) var transferRequired = false
     lazy var restore: ArchiveRestore? = {
         guard AccountConfiguration.enabled, let archiveRoot, let backend = restoreBackend ?? archive?.linode else { return nil }
@@ -96,7 +105,12 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
          passkeyAuthorization: (any PasskeyAuthorizing)? = nil, defaults: UserDefaults = .standard, archiveRoot: URL? = nil,
          restoreKeys: any AccountKeyStoring = AccountKeyStore(), restoreKeyTransport: any AccountKeyTransport = RecapAccountTransport(),
          recoveryServer: any RecoveryServer = RecapRecoveryServer(), restoreBackend: LinodeArchiveBackend? = nil,
-         now: @escaping () -> Date = Date.init) {
+         hostedMembership: HostedCloudMembershipStore? = nil,
+         hostedTransport: ((URL) -> any AccountTransport)? = nil, now: @escaping () -> Date = Date.init) {
+        self.hostedMembership = hostedMembership
+            ?? (sessions as? AccountSessionStore).map { HostedCloudMembershipStore(items: $0.items) }
+            ?? HostedCloudMembershipStore()
+        self.hostedTransport = hostedTransport
         self.archiveRoot = archiveRoot
         self.restoreKeys = restoreKeys; self.restoreKeyTransport = restoreKeyTransport
         self.recoveryServer = recoveryServer; self.restoreBackend = restoreBackend
@@ -115,7 +129,7 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
                                     apple: apple, signedOut: { [weak self] used in self?.serverEndedSession(token: used) }, now: now)
         }
         do {
-            session = try sessions.read()
+            session = try AccountConfiguration.savedSession(sessions: sessions, membership: self.hostedMembership)
             let profile = try database.queue.read { try Row.fetchOne($0, sql: "SELECT account_id FROM profile WHERE id=1") }
             resumeNeeded = session != nil && profile == nil
             let transfer = archiveRoot?.appendingPathComponent("archive/transfer-a8a")
@@ -209,11 +223,16 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
             let registry = try await restoreKeyTransport.registry(token: captured.token)
             guard session == captured else { return }
             resumeNeeded = false
-            if captured.created, registry.keys.isEmpty, registry.objects.allSatisfy({ $0.count == 0 }) {
+            if captured.created, registry.hasNoSetup {
                 step = .profileDetails
             } else { step = .restoreRequired }
         } catch ArchiveBackendError.refused(401, _) { try? clearSession() }
         catch { message = "Connect to bring back your Recap account. Your saved session and keys are unchanged." }
+    }
+    private func hostedSignInOrigin() throws -> URL? {
+        guard RecapServerChoice.state == .build else { return nil }
+        if let origin = try? hostedMembership.read()?.origin { return origin }
+        return try sessions.retainedIssuingOrigin()
     }
     func signIn(anchor: UIWindow) async {
         guard !busy else { return }
@@ -223,8 +242,11 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
         let attempt = generation
         defer { busy = false }
         do {
+            // Leaving pauses hosted processing; it does not change the account's issuing server.
+            let origin = try hostedSignInOrigin()
+            let signInTransport: any AccountTransport = origin.map { hostedTransport?($0) ?? RecapAccountTransport(baseURL: $0) } ?? transport
             let nonce: AppleNonce
-            do { nonce = try await transport.nonce() }
+            do { nonce = try await signInTransport.nonce() }
             catch { if attempt == generation { signInFailure = .serverUnavailable }; return }
             guard nonce.expiresAt > Int64(now().timeIntervalSince1970 * 1000) else { throw AccountError.expiredNonce }
             let credential = try await apple.authorize(nonce: nonce.nonce, anchor: anchor)
@@ -232,7 +254,7 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
             guard nonce.expiresAt > Int64(now().timeIntervalSince1970 * 1000) else { throw AccountError.expiredNonce }
             let reply: AppleSignInReply
             do {
-                reply = try await transport.signIn(AppleSignInBody(identityToken: credential.identityToken, nonce: nonce.nonce,
+                reply = try await signInTransport.signIn(AppleSignInBody(identityToken: credential.identityToken, nonce: nonce.nonce,
                     user: credential.user, authorizationCode: credential.authorizationCode, deviceLabel: UIDevice.current.model))
             } catch AccountError.signupsClosed {
                 if attempt == generation { signInFailure = .signupsClosed }
@@ -241,8 +263,8 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
                 if attempt == generation { signInFailure = .serverUnavailable }
                 return
             }
-            guard attempt == generation else { try? await transport.endSession(token: reply.token); return }
-            try await accept(reply, appleUser: credential.user)
+            guard attempt == generation else { try? await signInTransport.endSession(token: reply.token); return }
+            try await accept(reply, appleUser: credential.user, transport: signInTransport, issuingOrigin: origin)
             await deletion?.refresh()
         } catch AccountError.cancelled { }
         catch AccountError.differentAccount { message = "This iPhone holds another Recap account. Sign in with the Apple Account you used before." }
@@ -253,7 +275,7 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
     /// a Recap passkey is already on this iPhone or in iCloud Keychain, so a returning owner signs in with
     /// the passkey they have; with none, nothing appears and no message is shown.
     func signInWithPasskey(anchor: UIWindow, quietly: Bool = false) async {
-        guard !busy, serverHost == nil, AccountConfiguration.usesBundledServer, let passkeyTransport = transport as? any PasskeyTransport else { return }
+        guard !busy, canUseBundledPasskeys, let passkeyTransport = transport as? any PasskeyTransport else { return }
         var prefetched: PasskeyAssertionOptions?
         if quietly {
             guard step == .signIn, session == nil, !quietPasskeyTried else { return }
@@ -261,7 +283,7 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
             // Fetched before showing any progress: offline or slow, the sign-in buttons stay as they are.
             let asked = generation
             guard let options = try? await passkeyTransport.passkeySignInOptions(), !busy, step == .signIn, session == nil,
-                  asked == generation, serverHost == nil, AccountConfiguration.usesBundledServer else { return }
+                  asked == generation, canUseBundledPasskeys else { return }
             prefetched = options
         }
         busy = true; message = nil; signInFailure = nil
@@ -283,20 +305,122 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
         catch AccountError.differentAccount { message = "This iPhone holds another Recap account. Use a passkey for the account you used before." }
         catch { message = "Sign in with a passkey didn’t finish. Check your connection and try again." }
     }
-    private func accept(_ reply: AppleSignInReply, appleUser: String) async throws {
-        guard !reply.token.isEmpty, !reply.accountId.isEmpty else { throw AccountError.response }
+    /// Current privacy switch, read for discovering hosted usage without sending content.
+    func onDeviceOnlyEnabled() -> Bool {
+        (try? database.queue.read { try ServerProcessingMode.onDeviceOnly($0) }) ?? true
+    }
+
+    /// A fresh or phone-only setup may enroll on the build's own server. Existing libraries and keys stay.
+    var canJoinHosted: Bool {
+        let profile = (try? database.queue.read { try Bool.fetchOne($0, sql: "SELECT EXISTS(SELECT 1 FROM profile)") }) ?? true
+        return HostedCloudEligibility.mayJoin(server: RecapServerChoice.state, hasSession: session != nil, hasProfile: profile)
+    }
+
+    /// Redeem the invitation only after Apple verification and nonce acceptance have signed this iPhone in.
+    /// The separate hosted record is saved before this returns; a failure there signs out so a retry stays clean.
+    func joinHosted(code: String, anchor: UIWindow, configuration: HostedCloudConfiguration) async throws -> HostedCloudMembership {
+        guard !busy, canJoinHosted else { throw HostedCloudJoinFailure.existingSetup }
+        guard let entered = HostedCloudConfiguration.invitationCode(code) else { throw HostedCloudJoinFailure.invalidInvitation }
+        busy = true; message = nil; signInFailure = nil
+        generation += 1
         let attempt = generation
-        let next = AccountSession(token: reply.token, accountID: reply.accountId, appleUser: appleUser, created: reply.created)
+        defer { busy = false }
+        let joinTransport = hostedTransport?(configuration.origin) ?? RecapAccountTransport(baseURL: configuration.origin)
+        do {
+            let nonce = try await joinTransport.nonce()
+            guard attempt == generation else { throw HostedCloudJoinFailure.cancelled }
+            guard nonce.expiresAt > Int64(now().timeIntervalSince1970 * 1000) else { throw AccountError.expiredNonce }
+            let credential = try await apple.authorize(nonce: nonce.nonce, anchor: anchor)
+            guard attempt == generation else { throw HostedCloudJoinFailure.cancelled }
+            guard nonce.expiresAt > Int64(now().timeIntervalSince1970 * 1000) else { throw AccountError.expiredNonce }
+            let body = AppleSignInBody(identityToken: credential.identityToken, nonce: nonce.nonce, user: credential.user,
+                                       authorizationCode: credential.authorizationCode, deviceLabel: UIDevice.current.model, inviteCode: entered)
+            let reply: AppleSignInReply
+            do { reply = try await joinTransport.signIn(body) }
+            catch AccountError.inviteInvalid { throw HostedCloudJoinFailure.invalidInvitation }
+            catch AccountError.cancelled { throw HostedCloudJoinFailure.cancelled }
+            catch AccountError.deletionInProgress { throw HostedCloudJoinFailure.deletionInProgress }
+            catch { throw HostedCloudJoinFailure.unavailable }
+            guard attempt == generation else { try? await joinTransport.endSession(token: reply.token); throw HostedCloudJoinFailure.cancelled }
+            let setupReply: AppleSignInReply
+            do {
+                try await ensureHostedWriter(transport: joinTransport, token: reply.token, anchor: anchor)
+                // A lost response after the server created the account can make a retry return `created: false`.
+                // Do not treat an existing account as new unless the issuing server confirms it has no backup setup.
+                if !reply.created, let keys = joinTransport as? any AccountKeyTransport,
+                   try await keys.registry(token: reply.token).hasNoSetup {
+                    setupReply = AppleSignInReply(token: reply.token, accountId: reply.accountId, created: true)
+                } else {
+                    setupReply = reply
+                }
+            } catch AccountError.cancelled {
+                try? await joinTransport.endSession(token: reply.token)
+                throw HostedCloudJoinFailure.cancelled
+            } catch {
+                try? await joinTransport.endSession(token: reply.token)
+                throw HostedCloudJoinFailure.unavailable
+            }
+            guard attempt == generation else { try? await joinTransport.endSession(token: reply.token); throw HostedCloudJoinFailure.cancelled }
+            try await accept(setupReply, appleUser: credential.user, transport: joinTransport, issuingOrigin: configuration.origin)
+            guard let signedIn = session, signedIn.accountID == reply.accountId else { throw HostedCloudJoinFailure.unavailable }
+            let membership = HostedCloudMembership(origin: configuration.origin, session: signedIn,
+                                                   joinedAt: Int64(now().timeIntervalSince1970 * 1000), active: true)
+            do { try hostedMembership.save(membership) }
+            catch {
+                try? clearSession(retainIssuer: false)
+                try? await joinTransport.endSession(token: reply.token)
+                throw HostedCloudJoinFailure.unavailable
+            }
+            if let hostedSetupSaved { hostedSetupSaved() }
+            else if self === Self.shared { ProviderSettings.cloudSetupSaved(.standard) }
+            return membership
+        } catch let failure as HostedCloudJoinFailure {
+            throw failure
+        } catch AccountError.cancelled {
+            throw HostedCloudJoinFailure.cancelled
+        } catch {
+            throw HostedCloudJoinFailure.unavailable
+        }
+    }
+
+    /// Hosted jobs require this session to be the account writer. A newly created account already is;
+    /// an existing Recap account on another phone is moved only after fresh Apple proof shown to the person.
+    private func ensureHostedWriter(transport: any AccountTransport, token: String, anchor: UIWindow) async throws {
+        guard let writer = transport as? any AccountWriterTransport else { return }
+        let overview = try await writer.overview(token: token)
+        guard !overview.writer else { return }
+        let nonce = try await writer.proofNonce(token: token)
+        guard nonce.expiresAt > Int64(now().timeIntervalSince1970 * 1000) else { throw AccountError.expiredNonce }
+        let credential = try await apple.authorize(nonce: nonce.nonce, anchor: anchor)
+        guard nonce.expiresAt > Int64(now().timeIntervalSince1970 * 1000) else { throw AccountError.expiredNonce }
+        try await writer.proveWithApple(AppleProofBody(identityToken: credential.identityToken, nonce: nonce.nonce, user: credential.user), token: token)
+        try await writer.claimWriter(token: token)
+    }
+
+    private func accept(_ reply: AppleSignInReply, appleUser: String, transport: (any AccountTransport)? = nil,
+                        issuingOrigin: URL? = nil) async throws {
+        guard !reply.token.isEmpty, !reply.accountId.isEmpty else { throw AccountError.response }
+        let active = transport ?? self.transport
+        let attempt = generation
+        let next = AccountSession(token: reply.token, accountID: reply.accountId, appleUser: appleUser, created: reply.created,
+                                  issuingOrigin: issuingOrigin)
         let profile = try await database.queue.read { try Row.fetchOne($0, sql: "SELECT account_id FROM profile WHERE id=1") }
-        guard attempt == generation else { try? await transport.endSession(token: reply.token); return }
+        guard attempt == generation else { try? await active.endSession(token: reply.token); return }
         if let profile, (profile["account_id"] as String?) != reply.accountId {
-            try? await transport.endSession(token: reply.token)
+            try? await active.endSession(token: reply.token)
             throw AccountError.differentAccount
         }
         do { try sessions.save(next) }
-        catch { try? await transport.endSession(token: reply.token); throw error }
+        catch { try? await active.endSession(token: reply.token); throw error }
         session = next; credentialWarning = nil; lastCredentialCheck = nil
         resumeNeeded = false
+        // Keep a hosted member's bearer current after signing back in to the same account; inactive stays inactive.
+        if let membership = try? hostedMembership.read(), membership.session.accountID == next.accountID,
+           (issuingOrigin ?? AccountConfiguration.serverURL) == membership.origin {
+            let refreshed = HostedCloudMembership(origin: membership.origin, session: next,
+                                                  joinedAt: membership.joinedAt, active: membership.active)
+            try? hostedMembership.save(refreshed)
+        }
         try refreshStep()
         finishRestore()
     }
@@ -444,11 +568,18 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
     }
     private var onBundledServer = AccountConfiguration.usesBundledServer
     func resumeSetup() { recordingWithoutSetup = false; defaults.set(false, forKey: "account.recordNow") }
+    private func transport(for ending: AccountSession) throws -> any AccountTransport {
+        if let origin = ending.issuingOrigin {
+            return hostedTransport?(origin) ?? RecapAccountTransport(baseURL: origin)
+        }
+        guard let membership = try? hostedMembership.read(), membership.session.token == ending.token else { return transport }
+        return hostedTransport?(membership.origin) ?? RecapAccountTransport(baseURL: membership.origin)
+    }
     func signOut() async {
         guard !busy, let ending = session else { return }
         busy = true; defer { busy = false }
         do {
-            try await transport.endSession(token: ending.token)
+            try await transport(for: ending).endSession(token: ending.token)
             try clearSession()
         } catch { message = "Couldn’t sign out. Connect to the internet and try again." }
     }
@@ -463,8 +594,10 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
         keyAdoption?.reset(); generation += 1; session = nil; step = .signIn
         credentialWarning = nil; message = nil; recordingWithoutSetup = false
     }
-    private func clearSession() throws {
-        try sessions.remove() // Exactly recap.session; archive, provider and account-key items are untouched.
+    private func clearSession(retainIssuer: Bool = true) throws {
+        // Persist the origin before dropping the bearer; deleting hosted data does not delete the ordinary account.
+        if retainIssuer, let origin = session?.issuingOrigin { try sessions.retainIssuingOrigin(origin) }
+        try sessions.remove() // Only the bearer item; archive, provider and account keys are untouched.
         keyReads.invalidate()
         keyAdoption?.reset()
         generation += 1; session = nil; step = .signIn; credentialWarning = nil; lastCredentialCheck = nil
@@ -483,7 +616,7 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
             case .revoked:
                 // Clear locally even offline. The server independently handles Apple's revocation notifications.
                 try clearSession()
-                try? await transport.endSession(token: checking.token)
+                try? await transport(for: checking).endSession(token: checking.token)
             case .notFound, .transferred: credentialWarning = "Check your Apple Account in Settings"
             case .authorized: credentialWarning = nil
             }

@@ -18,6 +18,10 @@ struct HostedCloudMembership: Codable, Equatable {
     }
 }
 
+enum HostedCloudJoinFailure: Error, Equatable {
+    case existingSetup, invalidInvitation, cancelled, deletionInProgress, unavailable
+}
+
 /// One device-only item, separate from the normal account and provider keys. Keep the hosted credential
 /// after leaving for a separately requested account deletion; the active flag stops processing immediately.
 struct HostedCloudMembershipStore {
@@ -53,5 +57,13 @@ struct HostedCloudMembershipStore {
         guard var membership = try read(), membership.active else { return }
         membership.active = false
         try save(membership)
+    }
+
+    func remove() throws {
+        let status = items.delete([
+            kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "recap.hosted",
+            kSecAttrAccount as String: "membership", kSecAttrSynchronizable as String: false
+        ])
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw ArchiveKeychainError.status(status) }
     }
 }

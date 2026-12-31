@@ -681,7 +681,7 @@ struct RecapsList: View {
                             }
                         }
                         if !selecting, !sample, showsToday, library == nil, let hostedCloudSettings {
-                            HostedCloudHomeNotice(model: hostedCloudSettings.usage, viewUsage: openHostedUsage)
+                            HostedCloudHomeNoticeSlot(cloud: hostedCloudSettings.model, viewUsage: openHostedUsage)
                         }
                         // At accessibility sizes Library follows the days, so conversations show first.
                         if !typeSize.isAccessibilitySize { librarySection }

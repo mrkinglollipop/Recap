@@ -10,6 +10,7 @@ struct HostedInvitationView: View {
     let eligible: Bool
     let redeem: (String, UIWindow) async throws -> Void
     let finished: () -> Void
+    let onDeviceOnlyAfterJoin: () -> Bool
 
     @Environment(\.dismiss) private var dismiss
     @AccessibilityFocusState private var focusHeading: Bool
@@ -22,11 +23,13 @@ struct HostedInvitationView: View {
     @State private var unavailable = false
 
     init(configuration: HostedCloudConfiguration, initialCode: String? = nil, eligible: Bool,
-         redeem: @escaping (String, UIWindow) async throws -> Void, finished: @escaping () -> Void) {
+         redeem: @escaping (String, UIWindow) async throws -> Void, finished: @escaping () -> Void,
+         onDeviceOnlyAfterJoin: @escaping () -> Bool = { false }) {
         self.configuration = configuration
         self.eligible = eligible
         self.redeem = redeem
         self.finished = finished
+        self.onDeviceOnlyAfterJoin = onDeviceOnlyAfterJoin
         let invite = initialCode.flatMap(HostedCloudConfiguration.invitationCode)
         _code = State(initialValue: invite ?? "")
         _page = State(initialValue: invite == nil ? .code : .review)
@@ -92,6 +95,7 @@ struct HostedInvitationView: View {
             Section {
                 RecapRows {
                     term("About one month free", detail: "Nothing is charged during the test.")
+                    term("Your main phone", detail: "If you already use Recap on another phone, joining makes this one your main Recap Cloud phone.")
                     term("About $19 a month later", detail: "Only if you choose to subscribe.")
                 }
             }
@@ -129,9 +133,15 @@ struct HostedInvitationView: View {
 
     private var success: some View {
         Group {
-            intro("You’re in", detail: "Recap Cloud is on. You won’t be charged during the test.")
+            intro("You’re in", detail: Self.successDetail(onDeviceOnly: onDeviceOnlyAfterJoin()))
             primary("Done") { finished(); dismiss() }
         }
+    }
+
+    static func successDetail(onDeviceOnly: Bool) -> String {
+        onDeviceOnly
+            ? "Recap Cloud is on. On-Device Only is on in Settings, so new conversations stay on this iPhone until you turn it off."
+            : "Recap Cloud is on. You won’t be charged during the test."
     }
 
     private func intro(_ title: String, detail: String) -> some View {
@@ -144,6 +154,7 @@ struct HostedInvitationView: View {
                 Text(title).font(.largeTitle.bold()).accessibilityAddTraits(.isHeader).accessibilityFocused($focusHeading)
                 Text(detail).foregroundStyle(.recapQuiet)
             }
+            .padding(.horizontal, 16)
             .listRowInsets(EdgeInsets())
             .listRowBackground(Color.clear)
         }
@@ -158,8 +169,12 @@ struct HostedInvitationView: View {
 
     private func primary(_ title: LocalizedStringKey, action: @escaping () -> Void) -> some View {
         Section {
-            Button(action: action) { Text(title).frame(maxWidth: .infinity, minHeight: RecapStyle.minimumTapTarget) }
+            Button(action: action) {
+                Text(title).frame(maxWidth: .infinity, minHeight: RecapStyle.minimumTapTarget).foregroundStyle(.white)
+            }
                 .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).controlSize(.large)
+                // Keep the white label legible against the fill in both appearances.
+                .tint(Color(red: 0, green: 0.36, blue: 0.77))
                 .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
         }
     }

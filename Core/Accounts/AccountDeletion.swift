@@ -147,6 +147,9 @@ struct AccountLocalEraser {
                 }
             }
         }
+        // Full local erasure also resets this device's hosted enrollment and its pending deletion.
+        attempt { try HostedCloudMembershipStore(items: items).remove() }
+        attempt { try HostedDeletionReceiptStore(items: items).remove() }
         // Provider keys sync through iCloud Keychain; remove every one, including per-account items.
         attempt { try KeyStore(secItems: items).deleteEveryKey() }
         for service in ["recap.session", "recap.provider-key", "recap.notion-token"] {

@@ -4,6 +4,7 @@ import AuthenticationServices
 struct AccountSetupView: View {
     @ObservedObject var account: AccountCoordinator
     var hostedInvitation: HostedInvitationView? = nil
+    @Environment(\.hostedCloudSettings) private var hostedContext
     @Environment(\.horizontalSizeClass) private var widthClass
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
@@ -12,7 +13,11 @@ struct AccountSetupView: View {
     @State private var color = "Cyan"
     @State private var profileError: String?
     @State private var choosingServer = false
-    @State private var redeemingInvitation = false
+    private struct InvitationPresentation: Identifiable {
+        let id = UUID()
+        let view: HostedInvitationView
+    }
+    @State private var presentedInvitation: InvitationPresentation?
     private let colours: [(String, Color)] = [("Cyan", .cyan), ("Blue", .blue), ("Purple", .purple), ("Pink", .pink), ("Orange", .orange), ("Green", .green)]
     var body: some View {
         AccountSetupLayout(step: account.step) {
@@ -26,7 +31,7 @@ struct AccountSetupView: View {
         }
         .background(WindowAnchor { anchor = $0 }.frame(width: 0, height: 0))
         .sheet(isPresented: $choosingServer) { ServerAddressSheet(account: account) }
-        .sheet(isPresented: $redeemingInvitation) { hostedInvitation }
+        .sheet(item: $presentedInvitation) { $0.view }
         .onDisappear { account.clearSignupsRefusal() }
         // A returning owner whose passkey is already on this iPhone signs in with it straight away.
         .task(id: anchor != nil && account.step == .signIn) {
@@ -80,12 +85,10 @@ struct AccountSetupView: View {
                         }
                     }
                     serverRow
-                    if hostedInvitation != nil {
-                        Button { redeemingInvitation = true } label: {
-                            Label("Have an invitation?", systemImage: "cloud")
-                                .frame(minHeight: RecapStyle.minimumTapTarget).contentShape(.rect)
-                        }
-                        .buttonStyle(.borderless).font(.callout).accessibilityIdentifier("account.hostedInvitation")
+                    if let hostedInvitation {
+                        HostedInvitationEntryButton { present(hostedInvitation) }
+                    } else if let cloud = hostedContext?.model {
+                        HostedInvitationEntry(cloud: cloud, present: present)
                     }
                 }
             case .profileDetails:
@@ -173,10 +176,41 @@ struct AccountSetupView: View {
             if wasRefused { dismiss() }
         }.buttonStyle(.bordered).frame(minHeight: 44)
     }
+    private func present(_ invitation: HostedInvitationView) {
+        // Keep the invitation and its eligibility while signing in changes the underlying account.
+        presentedInvitation = InvitationPresentation(view: invitation)
+    }
+
     private func signIn() { guard let anchor else { return }; Task { await account.signIn(anchor: anchor) } }
 }
 
 /// "Use Your Own Server…": the address of a Recap server the person runs, checked before it is used.
+/// Hosted invitation entry. It stays absent on ordinary builds and after enrollment.
+private struct HostedInvitationEntryButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Label("Have an invitation?", systemImage: "cloud")
+                .frame(minHeight: RecapStyle.minimumTapTarget).contentShape(.rect)
+        }
+        .buttonStyle(.borderless).font(.callout).accessibilityIdentifier("account.hostedInvitation")
+    }
+}
+
+private struct HostedInvitationEntry: View {
+    @ObservedObject var cloud: HostedCloudModel
+    let present: (HostedInvitationView) -> Void
+
+    var body: some View {
+        if cloud.membership == nil {
+            HostedInvitationEntryButton {
+                if let invitation = cloud.invitation() { present(invitation) }
+            }
+        }
+    }
+}
+
 struct ServerAddressSheet: View {
     @ObservedObject var account: AccountCoordinator
     @Environment(\.dismiss) private var dismiss
@@ -429,10 +463,21 @@ struct AccountLaunchGate: ViewModifier {
             }
     }
 }
+/// The account launch gate and its onboarding presentation inherit the hosted invitation context.
+struct HostedAccountGate: ViewModifier {
+    var account: AccountCoordinator? = nil
+    let context: HostedCloudSettingsContext?
+    func body(content: Content) -> some View {
+        content.modifier(OptionalAccountGate(account: account))
+            .environment(\.hostedCloudSettings, context)
+    }
+}
+
 struct OptionalAccountGate: ViewModifier {
+    var account: AccountCoordinator? = nil
     @Environment(\.scenePhase) private var scenePhase
     func body(content: Content) -> some View {
-        if let account = AccountCoordinator.shared {
+        if let account = self.account ?? AccountCoordinator.shared {
             if let deletion = account.deletion {
                 AccountDeletionGate(model: deletion) { content.modifier(AccountLaunchGate(account: account)).modifier(MirrorLifecycle(account: account)) }
                     // A deletion the server accepted before a kill finishes first (iCloud if owed, then the erase).

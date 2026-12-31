@@ -324,6 +324,7 @@ final class ProcessingQueue {
     /// `superseded`: an attempt of such a generation ended with no result; the job is stopped,
     /// never requeued (invariant 5).
     enum Receipt: Equatable { case received, drained, requeued, failed, probe, superseded, ignored }
+    enum HostedReceiveOutcome: Equatable { case applied, discarded, invalidResult }
     /// The routing-miss retry count lives in `job.error` (no schema change): "<code>;routing=<n>",
     /// and the code `routing_probe` means the endpoints must be read before any resend (R78).
     struct Routing: Equatable { var retries: Int; var probe: Bool }
@@ -368,6 +369,9 @@ final class ProcessingQueue {
     /// P9: true while a provider's batch route is unusable, so its jobs go live (2 at a time, `pick`).
     /// Each job follows its own provider's route, not Improve With's (`BatchRouteState.isUsable(for:)`).
     var batchRouteLive: (ProcessingProvider) -> Bool = { (_: ProcessingProvider) -> Bool in false }
+    /// True when the active hosted membership owns this job, so live hosted routing and personal
+    /// batch admission agree on the same boundary.
+    var isHostedOwned: ((Database, Job) -> Bool)? = nil
     /// P9 (flow 10): true while month-to-date spend, plus the micro-USD reserved for batch lines
     /// still uncosted in submissions in flight (`SpendHolds.inFlight`, fix 2) and those already
     /// chosen in the same `prepareBatch`, is over the threshold; read inside `prepare`. A nil
@@ -435,7 +439,7 @@ final class ProcessingQueue {
     /// while the other model (first recap or improve) is Claude's and its batch route is usable. Every
     /// other job follows its own provider's route: a Claude first recap waits for Claude's batches
     /// while Improve With is ChatGPT.
-    func due() throws -> [Job] {
+    func due(includeBatch: Bool = false) throws -> [Job] {
         let stamp = now()
         let claudeLive: Bool = batchRouteLive(.anthropic), xaiLive: Bool = batchRouteLive(.xai)
         let openRouterLive: Bool = batchRouteLive(.openrouter)
@@ -444,7 +448,7 @@ final class ProcessingQueue {
                 SELECT j.* FROM job j LEFT JOIN conversation c ON j.kind='extract' AND c.id=CAST(j.target AS INTEGER)
                 WHERE j.kind IN ('extract','day','week') AND j.state='queued' AND j.desired=1 AND j.next_attempt_at<=?
                   AND NOT EXISTS(SELECT 1 FROM server_first_recap_handoff h WHERE h.generation=j.generation)
-                  AND (j.route='live' OR (j.route='batch' AND (CASE j.provider WHEN 'anthropic' THEN ? WHEN 'xai' THEN ? WHEN 'openrouter' THEN ? ELSE 1 END)))
+                  AND (j.route='live' OR ? OR (j.route='batch' AND (CASE j.provider WHEN 'anthropic' THEN ? WHEN 'xai' THEN ? WHEN 'openrouter' THEN ? ELSE 1 END)))
                   AND (NOT EXISTS(SELECT 1 FROM setting v WHERE v.key='cost1.voice_edit.' || j.generation) OR NOT EXISTS(
                     SELECT 1 FROM job_attempt a JOIN job v ON v.id=a.job_id
                     WHERE v.target=j.target AND v.generation!=j.generation AND v.kind='extract' AND EXISTS(SELECT 1 FROM setting mark WHERE mark.key='cost1.voice_edit.' || v.generation) AND a.started_at>?))
@@ -453,7 +457,7 @@ final class ProcessingQueue {
                   COALESCE(c.start_time,0) DESC,
                   CASE j.kind WHEN 'day' THEN 0 WHEN 'week' THEN 1 ELSE 2 END,
                   CASE WHEN j.kind!='extract' THEN j.target END DESC, j.target, j.part
-                """, arguments: [stamp, claudeLive, xaiLive, openRouterLive, stamp - 3_600_000]).map(Job.init)
+                """, arguments: [stamp, includeBatch ? 1 : 0, claudeLive, xaiLive, openRouterLive, stamp - 3_600_000]).map(Job.init)
         }
     }
 
@@ -464,7 +468,7 @@ final class ProcessingQueue {
         try store.database.queue.read { db in
             try Int64.fetchOne(db, sql: """
                 SELECT MIN(next_attempt_at) FROM job j
-                WHERE ? AND state='queued' AND desired=1 AND next_attempt_at>?
+                WHERE ? AND (state='queued' OR (state='sending' AND EXISTS(SELECT 1 FROM setting s WHERE s.key='hosted.current.'||j.generation))) AND desired=1 AND next_attempt_at>?
                   AND kind IN ('extract','day','week')
                   AND NOT EXISTS(SELECT 1 FROM server_first_recap_handoff h WHERE h.generation=j.generation)
                 """, arguments: [includePhone, stamp])
@@ -531,7 +535,7 @@ final class ProcessingQueue {
         guard job.route == "live" else { return false }
         return try store.database.queue.read { try ServerFirstRecapReference.isEligible($0, job: job) }
     }
-    private func isKeptPrivate(_ db: Database, _ job: Job) throws -> Bool {
+    func isKeptPrivate(_ db: Database, _ job: Job) throws -> Bool {
         if try RuleProcessingIntervals.jobIsPrivate(db, kind: job.kind, target: job.target, timeZone: store.timeZone) { return true }
         for row in try Row.fetchAll(db, sql: "SELECT start_time,end_time FROM job_input WHERE job_id=? AND start_time IS NOT NULL", arguments: [job.id]) {
             if try RuleProcessingIntervals.policy(db, start: row["start_time"], end: row["end_time"]).isKeptPrivate { return true }
@@ -587,7 +591,41 @@ final class ProcessingQueue {
         }
     }
 
-    private func prepare(_ db: Database, jobID: Int64, stamp: Int64, gate: () -> Bool) throws -> Prepared? {
+    /// Prepare every part of a hosted generation with the advertised request limits, mark its attempts staged,
+    /// and stamp the hosted job ID into the rows so a restart can recover the same identity.
+    func prepareHosted(_ picked: Job, limits: HostedCloudUsage.RequestLimit, hostedID: UUID,
+                       joinedAfter: Int64? = nil, gate: (Database) throws -> Bool) throws -> (Job, [Prepared])? {
+        let stamp = now()
+        return try store.database.queue.write { db in
+            guard try gate(db), let id = try Int64.fetchOne(db, sql: "SELECT id FROM job WHERE generation=? AND part=1", arguments: [picked.generation]) else { return nil }
+            var result: (Job, [Prepared])?
+            try db.inSavepoint {
+                guard let first = try prepare(db, jobID: id, stamp: stamp, gate: { true }, hosted: limits, joinedAfter: joinedAfter) else { return .commit }
+                guard let job = try Self.job(db, id: id) else { return .rollback }
+                let remaining = try Int64.fetchAll(db, sql: "SELECT id FROM job WHERE generation=? AND part BETWEEN 2 AND parts ORDER BY part",
+                                                  arguments: [job.generation])
+                guard remaining.count + 1 == job.parts else { return .rollback }
+                var parts = [first]
+                for id in remaining {
+                    guard let part = try prepare(db, jobID: id, stamp: stamp, gate: { true }, hosted: limits, joinedAfter: joinedAfter) else { return .rollback }
+                    parts.append(part)
+                }
+                let hosted = hostedID.uuidString.lowercased()
+                try db.execute(sql: "INSERT INTO setting(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                               arguments: ["hosted.id." + hosted, job.generation])
+                try db.execute(sql: "INSERT INTO setting(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                               arguments: ["hosted.current." + job.generation, hosted])
+                try db.execute(sql: "DELETE FROM setting WHERE key=?", arguments: ["hosted.wait." + job.generation])
+                for part in parts { try Self.markStaging(db, attempt: part.attemptID) }
+                result = (job, parts)
+                return .commit
+            }
+            return result
+        }
+    }
+
+    private func prepare(_ db: Database, jobID: Int64, stamp: Int64, gate: () -> Bool,
+                         hosted: HostedCloudUsage.RequestLimit? = nil, joinedAfter: Int64? = nil) throws -> Prepared? {
         guard gate() else { return nil }
         guard var job = try Self.job(db, id: jobID), Self.kinds.contains(job.kind), job.state == "queued", job.desired,
               job.part <= job.parts, job.nextAttemptAt <= stamp, !Self.routing(job.error).probe else { return nil }
@@ -657,7 +695,8 @@ final class ProcessingQueue {
             return nil
         }
         if job.requestBody == nil {
-            let built = job.kind == "extract" ? try buildGeneration(db, job: job, now: stamp) : try buildRollup(db, job: job, now: stamp)
+            let built = job.kind == "extract" ? try buildGeneration(db, job: job, now: stamp, hosted: hosted, joinedAfter: joinedAfter)
+                                               : try buildRollup(db, job: job, now: stamp, hosted: hosted)
             guard built,
                   let built = try Self.job(db, id: jobID), built.state == "queued", built.desired,
                   built.part <= built.parts, built.requestBody != nil else { return nil }
@@ -743,13 +782,44 @@ final class ProcessingQueue {
     }
     private func refreshDisabledCalendar(_ db: Database, job: Job, at stamp: Int64) throws -> Bool {
         guard job.kind == "extract", let body = job.requestBody, try !calendarPermits(body) else { return false }
+        try retireDisabledCalendar(db, job: job, at: stamp)
+        return true
+    }
+
+    private func retireDisabledCalendar(_ db: Database, job: Job, at stamp: Int64) throws {
         try retire(db, generation: job.generation, at: stamp)
         try db.execute(sql: "UPDATE conversation SET transcript_rev=transcript_rev+1 WHERE id=?", arguments: [job.target])
         if let rev = try Int64.fetchOne(db, sql: "SELECT transcript_rev FROM conversation WHERE id=?", arguments: [job.target]) {
             let settings = ConversationBuilder.JobSettings(provider: job.provider, model: job.model, effort: job.effort)
             try ExtractionJobs.queue(db, target: job.target, rev: rev, reason: "stale", settings: settings, now: stamp)
         }
-        return true
+    }
+
+    /// Before replaying stored hosted bytes, retire calendar context if the owner has since turned Use Calendar off.
+    func retireDisabledCalendarHosted(hostedID: UUID) throws -> Bool {
+        let stamp = now()
+        return try store.database.queue.write { db in
+            guard let generation = try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key=?",
+                                                       arguments: ["hosted.id." + hostedID.uuidString.lowercased()]),
+                  let job = try Row.fetchOne(db, sql: "SELECT * FROM job WHERE generation=? AND part=1", arguments: [generation]).map(Job.init),
+                  job.kind == "extract", try !Self.settingEnabled(db, CalendarPreferences.enabledKey) else { return false }
+            let bodies = try Data.fetchAll(db, sql: "SELECT request_body FROM job WHERE generation=? AND request_body IS NOT NULL",
+                                           arguments: [generation])
+            guard bodies.contains(where: { Self.hasCalendarLine(Self.serverBody($0)) }) else { return false }
+            try retireDisabledCalendar(db, job: job, at: stamp)
+            for row in try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? AND state='sending'", arguments: [generation]).map(Job.init) {
+                for attempt in try Int64.fetchAll(db, sql: "SELECT id FROM job_attempt WHERE job_id=? AND ended_at IS NULL", arguments: [row.id]) {
+                    try close(db, attempt, outcome: nil, fallback: "error", at: stamp)
+                    try Self.clearStaging(db, attempt: attempt)
+                }
+            }
+            try db.execute(sql: """
+                UPDATE job SET state='superseded', desired=0, request_body=NULL, source_map=NULL,
+                  response_body=NULL, output_cap=NULL, inputs_unknown=0, updated_at=?
+                WHERE generation=? AND state!='done' AND state!='superseded'
+                """, arguments: [stamp, generation])
+            return true
+        }
     }
     private static func hasCalendarLine(_ body: Data) -> Bool {
         guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return false }
@@ -783,6 +853,304 @@ final class ProcessingQueue {
         let sending = Set(try store.database.queue.read { try String.fetchAll($0, sql: "SELECT job_key FROM job WHERE state='sending'") })
         for file in files where file.pathExtension == "json" && !sending.contains(file.deletingPathExtension().lastPathComponent) {
             try? FileManager.default.removeItem(at: file)
+        }
+    }
+
+    // MARK: - Hosted relay handoff
+
+    enum HostedQueueNeed: Equatable { case needed, obsolete, alreadyApplied }
+    struct HostedQueueSnapshot: Equatable {
+        let generation: String
+        let kind: String
+        let target: String
+        let inputRevision: Int64
+        let requestBodies: [Data]
+    }
+
+    /// Rows claimed for one hosted job ID, for collection and crash recovery.
+    func hostedSnapshot(hostedID: UUID) throws -> HostedQueueSnapshot? {
+        try store.database.queue.read { db in
+            guard let generation = try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key=?",
+                                                      arguments: ["hosted.id." + hostedID.uuidString.lowercased()]) else { return nil }
+            let rows = try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? AND part<=parts ORDER BY part", arguments: [generation])
+            guard let first = rows.first else { return nil }
+            let jobs = rows.map(Job.init)
+            guard let kind: String = first["kind"], let target: String = first["target"] else { return nil }
+            let bodies = jobs.compactMap(\.requestBody)
+            guard !bodies.isEmpty, bodies.count == jobs.count else { return nil }
+            return HostedQueueSnapshot(generation: generation, kind: kind, target: target,
+                                       inputRevision: jobs[0].inputRev, requestBodies: bodies)
+        }
+    }
+
+    /// The original job ID may be replaced only after the server reports the unread result expired. Rebinding
+    /// keeps the same queue rows and lets the collector submit the replacement's stored bytes.
+    /// Pending hosted queue route IDs, for reconstructing a reservation after a kill before its file was written.
+    func hostedRouteIDs() throws -> [(id: UUID, generation: String)] {
+        try store.database.queue.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT key, value FROM setting
+                WHERE key LIKE 'hosted.id.%'
+                  AND EXISTS(SELECT 1 FROM job j WHERE j.generation=setting.value AND j.state IN ('sending','received'))
+                ORDER BY value
+                """).compactMap { row in
+                let key: String = row["key"], generation: String = row["value"]
+                guard let id = UUID(uuidString: String(key.dropFirst("hosted.id.".count))) else { return nil }
+                return (id, generation)
+            }
+        }
+    }
+
+    static func storedHostedInputsAreAfter(_ db: Database, generation: String, cutoff: Int64) throws -> Bool {
+        try Bool.fetchOne(db, sql: """
+            SELECT NOT EXISTS(
+                SELECT 1 FROM job j LEFT JOIN job_input i ON i.job_id=j.id
+                WHERE j.generation=? AND j.part<=j.parts AND j.request_body IS NOT NULL
+                  AND (j.inputs_unknown=1 OR i.start_time<=?)
+            )
+            """, arguments: [generation, cutoff]) == true
+    }
+
+    func hostedNeed(forHostedID id: UUID, joinedAfter: Int64? = nil) throws -> (generation: String, need: HostedQueueNeed)? {
+        try store.database.queue.read { db in
+            guard let generation = try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key=?",
+                                                      arguments: ["hosted.id." + id.uuidString.lowercased()]) else { return nil }
+            let jobs = try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? AND part<=parts ORDER BY part", arguments: [generation]).map(Job.init)
+            guard let first = jobs.first else { return nil }
+            if jobs.allSatisfy({ $0.state == "done" }) { return (first.generation, .alreadyApplied) }
+            if !first.desired || jobs.contains(where: { $0.state == "failed" || $0.state == "superseded" }) { return (first.generation, .obsolete) }
+            if try isKeptPrivate(db, first) { return (first.generation, .obsolete) }
+            if let joinedAfter, try !Self.storedHostedInputsAreAfter(db, generation: generation, cutoff: joinedAfter) {
+                return (first.generation, .obsolete)
+            }
+            for job in jobs where try isObsolete(db, job) { return (first.generation, .obsolete) }
+            return (first.generation, .needed)
+        }
+    }
+
+    func rebindHosted(generation: String, to hostedID: UUID) throws {
+        try store.database.queue.write { db in
+            let hosted = hostedID.uuidString.lowercased()
+            try db.execute(sql: "DELETE FROM setting WHERE key LIKE 'hosted.id.%' AND value=?", arguments: [generation])
+            try db.execute(sql: "INSERT INTO setting(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                           arguments: ["hosted.id." + hosted, generation])
+            try db.execute(sql: "INSERT INTO setting(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                           arguments: ["hosted.current." + generation, hosted])
+        }
+    }
+
+    /// Remove the row-to-hosted-job mapping once the collector closes it.
+    func clearHosted(hostedID: UUID) throws {
+        try store.database.queue.write { db in
+            guard let generation = try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key=?",
+                                                      arguments: ["hosted.id." + hostedID.uuidString.lowercased()]) else { return }
+            try db.execute(sql: "DELETE FROM setting WHERE key IN (?,?)", arguments: ["hosted.id." + hostedID.uuidString.lowercased(), "hosted.current." + generation])
+        }
+    }
+
+    func hostedNeed(generation: String) throws -> HostedQueueNeed {
+        try store.database.queue.read { db in
+            let jobs = try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? AND part<=parts ORDER BY part", arguments: [generation]).map(Job.init)
+            guard let first = jobs.first else { return .obsolete }
+            if jobs.allSatisfy({ $0.state == "done" }) { return .alreadyApplied }
+            if !first.desired || jobs.contains(where: { $0.state == "failed" || $0.state == "superseded" }) { return .obsolete }
+            if try isKeptPrivate(db, first) { return .obsolete }
+            for job in jobs where try isObsolete(db, job) { return .obsolete }
+            return .needed
+        }
+    }
+
+    /// Store the phone's validated result text through the same response and apply path as today. The job rows
+    /// are the durable apply marker: a kill before apply leaves them received, and applying again is idempotent
+    /// because a done generation reports alreadyApplied.
+    func receiveHosted(generation: String, hostedID: UUID, parts: [String]) throws -> HostedReceiveOutcome {
+        let stamp = now()
+        enum Preparation { case ready, invalid, obsolete }
+        let preparation: Preparation = try store.database.queue.write { db in
+            let jobs = try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? AND part<=parts ORDER BY part", arguments: [generation]).map(Job.init)
+            guard !jobs.isEmpty, jobs.count == parts.count,
+                  try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key=?", arguments: ["hosted.current." + generation]) == hostedID.uuidString.lowercased()
+            else { return .invalid }
+            if jobs.contains(where: { !$0.desired || $0.state == "superseded" }) {
+                try retire(db, generation: generation, at: stamp)
+                return .obsolete
+            }
+            for job in jobs where try isObsolete(db, job) {
+                try retire(db, generation: generation, at: stamp)
+                return .obsolete
+            }
+            var payloads: [(Job, Data)] = []
+            for (job, text) in zip(jobs, parts) {
+                let requestKind = ProcessingRequestKind(rawValue: job.kind) ?? .extract
+                guard let json = try? JSONDecoder().decode(ProviderJSON.self, from: Data(text.utf8)),
+                      Self.parses(json, kind: requestKind) else { return .invalid }
+                payloads.append((job, try JSONEncoder().encode(json)))
+            }
+            for (job, body) in payloads {
+                let open = try Int64.fetchAll(db, sql: "SELECT id FROM job_attempt WHERE job_id=? AND ended_at IS NULL", arguments: [job.id])
+                try db.execute(sql: "UPDATE job_attempt SET ended_at=?, outcome='ok', cost_source='unknown' WHERE job_id=? AND ended_at IS NULL",
+                               arguments: [stamp, job.id])
+                for attempt in open { try Self.clearStaging(db, attempt: attempt) }
+                try db.execute(sql: "UPDATE job SET state='received', response_body=?, error=NULL, updated_at=? WHERE id=?",
+                               arguments: [body, stamp, job.id])
+            }
+            return .ready
+        }
+        switch preparation {
+        case .invalid:
+            try failHosted(generation: generation, reason: "hosted_invalid_result")
+            return .invalidResult
+        case .obsolete:
+            return .discarded
+        case .ready:
+            break
+        }
+        _ = try applyReady()
+        let states = try store.database.queue.read { db in
+            try String.fetchAll(db, sql: "SELECT state FROM job WHERE generation=? AND part<=parts", arguments: [generation])
+        }
+        if !states.isEmpty, states.allSatisfy({ $0 == "done" }) { return .applied }
+        // A reply that did not survive the phone's validation must not fall through to a personal key.
+        try failHosted(generation: generation, reason: "hosted_invalid_result")
+        return .invalidResult
+    }
+
+    func failHosted(generation: String, reason: String) throws {
+        let stamp = now()
+        try store.database.queue.write { db in
+            for job in try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? AND part<=parts", arguments: [generation]).map(Job.init)
+            where job.state != "done" && job.state != "superseded" {
+                let open = try Int64.fetchAll(db, sql: "SELECT id FROM job_attempt WHERE job_id=? AND ended_at IS NULL", arguments: [job.id])
+                try db.execute(sql: "UPDATE job_attempt SET ended_at=?, outcome='error', cost_source='unknown' WHERE job_id=? AND ended_at IS NULL", arguments: [stamp, job.id])
+                for attempt in open { try Self.clearStaging(db, attempt: attempt) }
+                try db.execute(sql: "UPDATE job SET state='failed', error=?, response_body=NULL, request_body=NULL, source_map=NULL, output_cap=NULL, updated_at=? WHERE id=? AND state IN ('sending','queued','received','held','failed')",
+                               arguments: [reason, stamp, job.id])
+            }
+            try db.execute(sql: "DELETE FROM setting WHERE key=?", arguments: ["hosted.wait." + generation])
+        }
+    }
+
+    func scheduleHostedPoll(hostedID: UUID, until: Int64) throws {
+        let stamp = now()
+        try store.database.queue.write { db in
+            guard let generation = try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key=?",
+                                                      arguments: ["hosted.id." + hostedID.uuidString.lowercased()]) else { return }
+            try db.execute(sql: "UPDATE job SET next_attempt_at=?, updated_at=? WHERE generation=? AND state IN ('sending','received') AND desired=1",
+                           arguments: [until, stamp, generation])
+        }
+    }
+
+    func deferHosted(generation: String, until: Int64) throws {
+        let stamp = now()
+        try store.database.queue.write { db in
+            try db.execute(sql: "UPDATE job SET next_attempt_at=MAX(next_attempt_at,?), updated_at=? WHERE generation=? AND state='queued' AND desired=1",
+                           arguments: [until, stamp, generation])
+            try db.execute(sql: "INSERT INTO setting(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                           arguments: ["hosted.wait." + generation, String(until)])
+        }
+    }
+
+    /// A build without a hosted address has no hosted runtime to finish these rows; return them to the ordinary path.
+    func releaseUnconfiguredHosted() throws {
+        let stamp = now()
+        try store.database.queue.write { db in
+            let generations = try String.fetchAll(db, sql: "SELECT value FROM setting WHERE key LIKE 'hosted.id.%'")
+            for generation in generations {
+                for job in try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? AND part<=parts AND state IN ('sending','queued') ORDER BY part",
+                                            arguments: [generation]).map(Job.init) {
+                    try closeOpenHostedAttempts(db, jobID: job.id, at: stamp)
+                    try db.execute(sql: """
+                        UPDATE job SET state='queued', error=NULL, request_body=NULL, source_map=NULL,
+                          response_body=NULL, output_cap=NULL, next_attempt_at=MIN(next_attempt_at,?), updated_at=?
+                        WHERE id=? AND state IN ('sending','queued')
+                        """, arguments: [stamp, stamp, job.id])
+                }
+            }
+            try db.execute(sql: "DELETE FROM setting WHERE key LIKE 'hosted.current.%' OR key LIKE 'hosted.id.%' OR key LIKE 'hosted.wait.%'")
+        }
+    }
+
+    /// Leaving, deletion or On-Device Only clears hosted delay markers so queued work can run again.
+    func clearHostedWaits() throws {
+        let stamp = now()
+        try store.database.queue.write { db in
+            let keys = try String.fetchAll(db, sql: "SELECT key FROM setting WHERE key LIKE 'hosted.wait.%'")
+            for key in keys {
+                let generation = String(key.dropFirst("hosted.wait.".count))
+                try db.execute(sql: "UPDATE job SET next_attempt_at=MIN(next_attempt_at,?), updated_at=? WHERE generation=? AND state='queued' AND desired=1",
+                               arguments: [stamp, stamp, generation])
+            }
+            try db.execute(sql: "DELETE FROM setting WHERE key LIKE 'hosted.wait.%'")
+        }
+    }
+
+    /// A stored job closed after expiry, privacy or changed input: retire outdated rows or requeue
+    /// still-needed rows for a fresh hosted attempt, never leaving them in sending.
+    func settleClosedHosted(generation: String) throws {
+        let stamp = now()
+        try store.database.queue.write { db in
+            let jobs = try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? AND part<=parts ORDER BY part", arguments: [generation]).map(Job.init)
+            guard let first = jobs.first, !jobs.allSatisfy({ $0.state == "done" }) else {
+                try db.execute(sql: "DELETE FROM setting WHERE key=?", arguments: ["hosted.wait." + generation])
+                return
+            }
+            var obsolete = !first.desired || jobs.contains(where: { $0.state == "failed" || $0.state == "superseded" })
+            if !obsolete { obsolete = try isKeptPrivate(db, first) }
+            if !obsolete {
+                for job in jobs {
+                    if try isObsolete(db, job) { obsolete = true; break }
+                }
+            }
+            if obsolete {
+                try retire(db, generation: generation, at: stamp)
+                for job in jobs where job.state == "sending" {
+                    try closeOpenHostedAttempts(db, jobID: job.id, at: stamp)
+                    try db.execute(sql: "DELETE FROM job_input WHERE job_id=?", arguments: [job.id])
+                    try db.execute(sql: """
+                        UPDATE job SET state='superseded', desired=0, request_body=NULL, source_map=NULL,
+                          response_body=NULL, output_cap=NULL, inputs_unknown=0, updated_at=?
+                        WHERE id=? AND state='sending'
+                        """, arguments: [stamp, job.id])
+                }
+            } else {
+                for job in jobs where job.state != "done" && job.state != "superseded" {
+                    try closeOpenHostedAttempts(db, jobID: job.id, at: stamp)
+                    try db.execute(sql: """
+                        UPDATE job SET state='queued', error=NULL, request_body=NULL, source_map=NULL,
+                          response_body=NULL, output_cap=NULL, next_attempt_at=?, updated_at=?
+                        WHERE id=? AND state!='done' AND state!='superseded'
+                        """, arguments: [stamp, stamp, job.id])
+                }
+            }
+            try db.execute(sql: "DELETE FROM setting WHERE key=?", arguments: ["hosted.wait." + generation])
+        }
+    }
+
+    private func closeOpenHostedAttempts(_ db: Database, jobID: Int64, at stamp: Int64) throws {
+        let open = try Int64.fetchAll(db, sql: "SELECT id FROM job_attempt WHERE job_id=? AND ended_at IS NULL", arguments: [jobID])
+        for attempt in open {
+            try close(db, attempt, outcome: nil, fallback: "error", at: stamp)
+            try Self.clearStaging(db, attempt: attempt)
+        }
+    }
+
+    /// Leaving before the first attempt returned the rows to the earlier path; nothing reached hosted.
+    func releaseUnsentHosted(generation: String) throws {
+        let stamp = now()
+        try store.database.queue.write { db in
+            guard let hosted = try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key=?",
+                                                  arguments: ["hosted.current." + generation]) else { return }
+            for job in try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? AND part<=parts AND state='sending' ORDER BY part",
+                                        arguments: [generation]).map(Job.init) {
+                for attempt in try Int64.fetchAll(db, sql: "SELECT id FROM job_attempt WHERE job_id=? AND ended_at IS NULL", arguments: [job.id]) {
+                    try close(db, attempt, outcome: nil, fallback: "error", at: stamp)
+                    try Self.closedUnsent(db, attempt)
+                }
+                try unsentPurchase(db, job: job)
+                try db.execute(sql: "UPDATE job SET state='queued', error=NULL, request_body=NULL, source_map=NULL, output_cap=NULL, next_attempt_at=?, updated_at=? WHERE id=? AND state='sending'",
+                               arguments: [stamp, stamp, job.id])
+            }
+            try db.execute(sql: "DELETE FROM setting WHERE key IN (?,?,?)", arguments: ["hosted.current." + generation, "hosted.id." + hosted, "hosted.wait." + generation])
         }
     }
 
@@ -1127,8 +1495,9 @@ final class ProcessingQueue {
             // Ids first, then a fresh read of each row: stopping one part retires its whole
             // generation, so a sibling's earlier snapshot would still say desired (fix 4, C1).
             for id in try Int64.fetchAll(db, sql: """
-                SELECT j.id FROM job j WHERE j.state='sending' AND NOT EXISTS(
-                    SELECT 1 FROM server_first_recap_handoff h WHERE h.generation=j.generation) ORDER BY j.id
+                SELECT j.id FROM job j WHERE j.state='sending'
+                  AND NOT EXISTS(SELECT 1 FROM setting s WHERE s.key='hosted.current.'||j.generation)
+                  AND NOT EXISTS(SELECT 1 FROM server_first_recap_handoff h WHERE h.generation=j.generation) ORDER BY j.id
                 """) {
                 guard let job = try Self.job(db, id: id), job.state == "sending" else { continue }
                 if try Self.stagedOnly(db, job: job) {
@@ -1157,6 +1526,8 @@ final class ProcessingQueue {
                 WHERE ended_at IS NULL AND id NOT IN (SELECT attempt_id FROM batch_member WHERE result_at IS NULL)
                   AND NOT EXISTS(SELECT 1 FROM job j JOIN server_first_recap_handoff h ON h.generation=j.generation
                                  WHERE j.id=job_attempt.job_id)
+                  AND NOT EXISTS(SELECT 1 FROM job j WHERE j.id=job_attempt.job_id
+                                 AND EXISTS(SELECT 1 FROM setting s WHERE s.key='hosted.current.'||j.generation))
                 """, arguments: [stamp])
         }
         if let settings { try replaceGenerations(settings: settings) }
@@ -1485,6 +1856,10 @@ final class ProcessingQueue {
         var segmentSpans = Set<[Int64]>()
         /// R140: something that went in has provenance nothing records, so it may hold any span's words.
         var unknown = false
+        func isAfter(_ cutoff: Int64) -> Bool {
+            !unknown && spans.allSatisfy { $0[0] > cutoff } && segmentSpans.allSatisfy { $0[1] > cutoff }
+        }
+
         mutating func formUnion(_ other: Inputs) {
             spans.formUnion(other.spans); people.formUnion(other.people); threads.formUnion(other.threads); segmentSpans.formUnion(other.segmentSpans)
             unknown = unknown || other.unknown
@@ -1555,7 +1930,8 @@ final class ProcessingQueue {
     /// a live part a missing part is filled in only when the new split has the same parts and
     /// the same line ranges for every live part. Otherwise it waits while a part is in flight,
     /// then restarts the generation whole. Returns false when nothing may be sent now.
-    private func buildGeneration(_ db: Database, job: Job, now stamp: Int64) throws -> Bool {
+    private func buildGeneration(_ db: Database, job: Job, now stamp: Int64,
+                                 hosted: HostedCloudUsage.RequestLimit? = nil, joinedAfter: Int64? = nil) throws -> Bool {
         var rows = try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? ORDER BY part", arguments: [job.generation]).map(Job.init)
         func failGeneration(_ code: String) throws -> Bool {
             try db.execute(sql: "UPDATE job SET state='failed', error=?, updated_at=? WHERE generation=? AND state IN ('held','queued') AND part<=parts",
@@ -1599,17 +1975,21 @@ final class ProcessingQueue {
             SELECT id,start_time,end_time FROM conversation WHERE state!='merged' AND import_id IS NULL AND day=? AND start_time<? AND id!=?
             ORDER BY start_time DESC,id DESC LIMIT 1
             """, arguments: [day, start, conversationID]),
+           joinedAfter.map({ (before["start_time"] as Int64) > $0 }) ?? true,
            try !RuleProcessingIntervals.conversation(db, id: before["id"]).isKeptPrivate,
            let summary = try Row.fetchOne(db, sql: "SELECT body,run_id FROM summary WHERE scope='conversation' AND scope_key=?", arguments: [String(before["id"] as Int64)]),
            let body = try? JSONSerialization.jsonObject(with: Data((summary["body"] as String).utf8)) as? [String: Any] {
-            previous = .init(startTime: before["start_time"], endTime: before["end_time"],
-                             title: body["title"] as? String ?? "", gist: body["gist"] as? String ?? "")
-            inputs.spans.insert([before["start_time"], before["end_time"]])
-            // R139 (and R140): PREVIOUS is context, not a source; its run's inputs are recorded for Forget (R57 a),
-            // but an unknown there never makes this run unknown.
             var context = try runInputs(db, run: summary["run_id"])
-            context.unknown = false
-            inputs.formUnion(context)
+            // A newer recap may itself have read older material, or have unknown provenance.
+            if joinedAfter.map({ context.isAfter($0) }) ?? true {
+                previous = .init(startTime: before["start_time"], endTime: before["end_time"],
+                                 title: body["title"] as? String ?? "", gist: body["gist"] as? String ?? "")
+                inputs.spans.insert([before["start_time"], before["end_time"]])
+                // R139 (and R140): PREVIOUS is context, not a source; its run's inputs are recorded
+                // for Forget (R57 a), but an unknown there never makes this run unknown.
+                context.unknown = false
+                inputs.formUnion(context)
+            }
         }
         // R173: the soft pause before a pendant conversation, with the other side's last lines, so
         // the model can say whether the talk continues across it. Not over an owner's Separate.
@@ -1618,9 +1998,10 @@ final class ProcessingQueue {
         if importID == nil {
             sleeps = try ConversationRules.sleeps(db, from: start, to: end)
             if let before = try Row.fetchOne(db, sql: """
-                SELECT id,end_time FROM conversation WHERE state!='merged' AND import_id IS NULL AND end_time<=? AND id!=?
+                SELECT id,start_time,end_time FROM conversation WHERE state!='merged' AND import_id IS NULL AND end_time<=? AND id!=?
                 ORDER BY end_time DESC,id DESC LIMIT 1
                 """, arguments: [start, conversationID]),
+               joinedAfter.map({ (before["start_time"] as Int64) > $0 }) ?? true,
                try !RuleProcessingIntervals.conversation(db, id: before["id"]).isKeptPrivate,
                ConversationOperations.joinable(db, after: before["end_time"], before: start),
                try Int.fetchOne(db, sql: "SELECT count(*) FROM conversation_separation WHERE at_time=?", arguments: [start]) == 0,
@@ -1650,6 +2031,8 @@ final class ProcessingQueue {
         for item in try Row.fetchAll(db, sql: """
             SELECT id,kind,text,owner_state,run_id FROM item WHERE conversation_id=? AND owner_state IN ('confirmed','edited','dropped') ORDER BY id
             """, arguments: [conversationID]) {
+            let provenance = try Self.itemInputs(db, item: item["id"])
+            guard joinedAfter.map({ provenance.isAfter($0) }) ?? true else { continue }
             let frozen = ExtractionInputBuilder.FrozenItem(id: item["id"], kind: item["kind"], text: item["text"])
             if (item["owner_state"] as String) == "dropped" { dropped.append(frozen) } else { keep.append(frozen) }
             for source in try Row.fetchAll(db, sql: "SELECT segment_id,start_time,end_time FROM item_source WHERE item_id=?", arguments: [item["id"] as Int64]) {
@@ -1657,7 +2040,7 @@ final class ProcessingQueue {
                 else { inputs.spans.insert([source["start_time"], source["end_time"]]) }
             }
             // R140: a KEEP (or DROPPED) item's own provenance, which a restore carries; unknown makes this run unknown.
-            inputs.formUnion(try Self.itemInputs(db, item: item["id"]))
+            inputs.formUnion(provenance)
         }
         let place = importID != nil ? nil : try (conv["place_id"] as Int64?).flatMap { try String.fetchOne(db, sql: "SELECT \(PlaceStore.displayNameSQL) FROM place p WHERE p.id=?", arguments: [$0]) }
         try SpeakerStore(database: store.database).assignPendingClusters(db)
@@ -1682,14 +2065,15 @@ final class ProcessingQueue {
             context.calendar = try ConversationHints.invite(db, conversation: conversationID)
             context.allDay = try ConversationHints.allDay(db, start: start, end: end)
         }
-        if importID == nil, ConversationLearning.fewShotEnabled {
+        // Library-wide prompt examples are not scoped to enrollment.
+        if joinedAfter == nil, importID == nil, ConversationLearning.fewShotEnabled {
             let features = try ConversationLearning.features(db, conversation: conv, root: store.database.storageRoot, timeZone: store.timeZone)
             context.classificationFeatures = features
             context.ownerLabels = ConversationLearning.fewShot(try ConversationLearning.examples(db), for: features, excluding: conversationID)
         }
         // IMP1: a few of the owner's own importance marks, as preferences for signal. Like PREVIOUS, each example's
         // title and gist went in as context (R57 a): its span and its run's inputs are this run's inputs too.
-        if importID == nil, ConversationImportance.examplesEnabled {
+        if joinedAfter == nil, importID == nil, ConversationImportance.examplesEnabled {
             let examples = try ConversationImportance.examples(db, excluding: conversationID,
                                                                people: Set(context.speakers.map(\.personID)), place: conv["place_id"])
             for example in examples {
@@ -1703,13 +2087,38 @@ final class ProcessingQueue {
             }
             context.ownerMarks = examples
         }
+        let schema = try JSONDecoder().decode(ProviderJSON.self, from: Data(ExtractionContract.schema.utf8))
+        var hostedResponseFormatBytes = 0
         var builder = ExtractionInputBuilder()
         if let estimateTokens { builder.estimateTokens = estimateTokens }
+        if let hosted {
+            hostedResponseFormatBytes = try HostedChatWire.encodedByteCount(
+                HostedChatWire.responseFormat(schemaName: Self.schemaName, schema: schema))
+            builder.separatesRequestFraming = true
+            builder.framingTokens = HostedChatWire.framingTokens(system: ExtractionContract.prompt,
+                                                                   responseFormatBytes: hostedResponseFormatBytes)
+            builder.tokenLimit = hosted.maxInputTokens + 1
+        }
         let parts: [ExtractionInputBuilder.Part]
         do {
             parts = try builder.build(context, identity: .init(target: job.target, inputRevision: job.inputRev, provider: job.provider, model: job.model, effort: job.effort))
+        } catch let error as ExtractionInputBuilder.BuildError {
+            switch error {
+            case .contextTooLarge, .unsplittableLine:
+                return try failGeneration(hosted == nil ? "build_failed" : "hosted_too_large")
+            case .invalidSource:
+                return try failGeneration("build_failed")
+            }
         } catch { return try failGeneration("build_failed") }
+        if let hosted {
+            for part in parts {
+                let estimate = HostedChatWire.inputTokenEstimate(system: ExtractionContract.prompt, input: part.input,
+                                                                 responseFormatBytes: hostedResponseFormatBytes)
+                if estimate > hosted.maxInputTokens { return try failGeneration("hosted_too_large") }
+            }
+        }
         guard parts.first?.key == rows.first(where: { $0.part == 1 })?.key else { return try failGeneration("key_mismatch") }
+        if let hosted, parts.count > hosted.maxParts { return try failGeneration("hosted_too_large") }
         // R28: a generation is frozen as a whole once any part is live. Keys hash no content, so
         // the split itself is compared: the line ranges each live part carries.
         let live = rows.filter { $0.part <= $0.parts && $0.state != "done" && (["sending", "received"].contains($0.state) || $0.requestBody != nil) }
@@ -1735,7 +2144,6 @@ final class ProcessingQueue {
             inputs.people.formUnion(part.people.map(\.id))
             inputs.threads.formUnion(part.threads.map(\.id))
         }
-        let schema = try JSONDecoder().decode(ProviderJSON.self, from: Data(ExtractionContract.schema.utf8))
         // CTXI2: with "Let AI see photos" on, up to six of the conversation's photos, spread across its time,
         // each with the part whose lines are nearest. A build is always a new recap or a Redo, so turning the
         // switch on never rewrites a recap. Only identifiers go into the stored body; the JPEG is read at send.
@@ -1761,7 +2169,11 @@ final class ProcessingQueue {
                 request.supportedParameters = model.supportedParameters
                 request.reasoning = model.reasoning
             }
-            let body = try Self.adapter(provider).body(for: request)
+            let body: Data
+            if let hosted {
+                body = try HostedChatWire.body(for: request, maxOutputTokens: hosted.maxOutputTokens)
+                guard body.count <= hosted.maxPartBytes else { return try failGeneration("hosted_too_large") }
+            } else { body = try Self.adapter(provider).body(for: request) }
             let map = String(decoding: try JSONEncoder().encode(part.sourceMap), as: UTF8.self)
             let id: Int64
             if let row = rows.first(where: { $0.part == part.part }) {
@@ -1798,6 +2210,13 @@ final class ProcessingQueue {
             for thread in inputs.threads.sorted() {
                 try db.execute(sql: "INSERT INTO job_input(job_id,thread_id) SELECT ?,id FROM thread WHERE id=?", arguments: [id, thread])
             }
+        }
+        if let hosted {
+            let bodies = try Data.fetchAll(db, sql: "SELECT request_body FROM job WHERE generation=? AND part<=? ORDER BY part",
+                                           arguments: [job.generation, parts.count]).compactMap { $0 }
+            guard bodies.count == parts.count,
+                  let envelope = try? HostedChatWire.envelope(kind: .recap, requestBodies: bodies),
+                  envelope.count <= hosted.maxBodyBytes else { return try failGeneration("hosted_too_large") }
         }
         // Invariant 1: rows past this split are retired, never sent, counted or waited for.
         for row in rows where row.part > parts.count && row.state != "done" {
@@ -1874,12 +2293,18 @@ final class ProcessingQueue {
             guard let body = job.requestBody, let input = RefreshInputs.userInput(body),
                   let material = try RollupInputBuilder.collect(db, key: job.target, timeZone: store.timeZone) else { return job.inputRev < rev }
             let template = job.kind == "day" ? try RecapTemplates.dayOutline(db, key: job.target) : nil
-            return RefreshInputs.hash(input) != RollupInputBuilder.fingerprint(material, timeZone: store.timeZone, template: template)
+            let current = RollupInputBuilder.fingerprint(material, timeZone: store.timeZone, template: template)
+            let fingerprint = try rollupSourceFingerprint(db, generation: job.generation) ?? RefreshInputs.hash(input)
+            return fingerprint != current
         }
         guard job.desired, let id = Int64(job.target),
               let conv = try Row.fetchOne(db, sql: "SELECT state,transcript_rev FROM conversation WHERE id=?", arguments: [id]) else { return true }
         if (conv["state"] as String) == "merged" || job.inputRev < (conv["transcript_rev"] as Int64) { return true }
         return try citesForgotten(db, job)
+    }
+
+    private func rollupSourceFingerprint(_ db: Database, generation: String) throws -> String? {
+        try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key=?", arguments: ["rollup.fingerprint." + generation])
     }
 
     private func citesForgotten(_ db: Database, _ job: Job) throws -> Bool {
@@ -1930,7 +2355,7 @@ final class ProcessingQueue {
     /// whose title or gist went in, every source span of every item, every person and topic
     /// named, and the inputs of the run behind each summary and item that went in (R51 a, R57 a),
     /// each written once. Nothing here sends or writes an attempt.
-    private func buildRollup(_ db: Database, job: Job, now stamp: Int64) throws -> Bool {
+    private func buildRollup(_ db: Database, job: Job, now stamp: Int64, hosted: HostedCloudUsage.RequestLimit? = nil) throws -> Bool {
         let rev = try Int64.fetchOne(db, sql: "SELECT rev FROM rollup_input WHERE scope_key=?", arguments: [job.target]) ?? 0
         guard job.inputRev >= rev else {
             try retire(db, generation: job.generation, at: stamp)
@@ -1952,29 +2377,64 @@ final class ProcessingQueue {
         if let estimateTokens { builder.estimateTokens = estimateTokens }
         // TPL-A: a day's nightly outline, frozen at its first generation; counted at its largest size.
         let template = job.kind == "day" ? try RecapTemplates.dayOutline(db, key: job.target) : nil
-        let input = builder.render(material, timeZone: store.timeZone, template: template)
-        let estimated = template == nil ? builder.estimateTokens(input)
-            : builder.estimateTokens(builder.render(material, timeZone: store.timeZone)) + builder.estimateTokens("\n" + RecapTemplates.allowanceLine)
-        guard estimated <= RollupInputBuilder.tokenLimit else {
-            _ = try fail(db, job, attempts: job.attempts, code: "input_too_large", at: stamp)
-            return false
-        }
+        var chosenMaterial = material
+        var input = builder.render(material, timeZone: store.timeZone, template: template)
         let schema = try JSONDecoder().decode(ProviderJSON.self, from: Data(RollupContract.schema(job.kind).utf8))
-        var request = StructuredRequest(model: job.model, system: RollupContract.prompt(job.kind), input: input,
-                                        schemaName: RollupContract.schemaName(job.kind), schema: schema, kind: kind,
+        let prompt = RollupContract.prompt(job.kind)
+        let schemaName = RollupContract.schemaName(job.kind)
+        if let hosted {
+            let format = try HostedChatWire.responseFormat(schemaName: schemaName, schema: schema)
+            let formatBytes = try HostedChatWire.encodedByteCount(format)
+            let fits: (String) -> Bool = { candidate in
+                HostedChatWire.inputTokenEstimate(system: prompt, input: candidate, responseFormatBytes: formatBytes) <= hosted.maxInputTokens
+            }
+            if !fits(input) {
+                guard let trimmed = builder.fitting(material, timeZone: store.timeZone, template: template, fits: fits) else {
+                    _ = try fail(db, job, attempts: job.attempts, code: "hosted_too_large", at: stamp)
+                    return false
+                }
+                chosenMaterial = trimmed.material
+                input = trimmed.input
+            }
+        } else {
+            let estimated = template == nil ? builder.estimateTokens(input)
+                : builder.estimateTokens(builder.render(material, timeZone: store.timeZone)) + builder.estimateTokens("\n" + RecapTemplates.allowanceLine)
+            guard estimated <= RollupInputBuilder.tokenLimit else {
+                _ = try fail(db, job, attempts: job.attempts, code: "input_too_large", at: stamp)
+                return false
+            }
+        }
+        var request = StructuredRequest(model: job.model, system: prompt, input: input,
+                                        schemaName: schemaName, schema: schema, kind: kind,
                                         promptVersion: job.promptVersion, schemaVersion: job.schemaVersion, effort: effort)
         if provider == .openrouter, let model = snapshot(provider, job.model) {
             request.supportedParameters = model.supportedParameters
             request.reasoning = model.reasoning
         }
-        let body = try Self.adapter(provider).body(for: request)
-        let map = String(decoding: try JSONEncoder().encode(material.refs), as: UTF8.self)
+        let body: Data
+        if let hosted {
+            body = try HostedChatWire.body(for: request, maxOutputTokens: hosted.maxOutputTokens)
+            guard body.count <= hosted.maxPartBytes,
+                  let envelope = try? HostedChatWire.envelope(kind: .summary, requestBodies: [body]),
+                  envelope.count <= hosted.maxBodyBytes else {
+                _ = try fail(db, job, attempts: job.attempts, code: "hosted_too_large", at: stamp)
+                return false
+            }
+        } else { body = try Self.adapter(provider).body(for: request) }
+        if hosted != nil {
+            let source = RollupInputBuilder.fingerprint(material, timeZone: store.timeZone, template: template)
+            try db.execute(sql: "INSERT INTO setting(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                           arguments: ["rollup.fingerprint." + job.generation, source])
+        } else {
+            try db.execute(sql: "DELETE FROM setting WHERE key=?", arguments: ["rollup.fingerprint." + job.generation])
+        }
+        let map = String(decoding: try JSONEncoder().encode(chosenMaterial.refs), as: UTF8.self)
         var inputs = Inputs()
-        for note in material.conversations {
+        for note in chosenMaterial.conversations {
             inputs.spans.insert([note.startTime, note.endTime])
             inputs.formUnion(try runInputs(db, run: note.runID))
         }
-        for item in material.items {
+        for item in chosenMaterial.items {
             for span in item.sources { inputs.spans.insert(span) }
             if let person = item.personID { inputs.people.insert(person) }
             if let thread = item.threadID { inputs.threads.insert(thread) }
@@ -2058,7 +2518,8 @@ final class ProcessingQueue {
                 // Audit 2 #16: isObsolete just matched this request to the current input, so the
                 // week's current material is what was sent; keep its zone- and name-free identity.
                 let material = try job.kind == "week" ? RollupInputBuilder.collect(db, key: job.target, timeZone: store.timeZone) : nil
-                try RefreshInputs.saveBuilt(db, scope: job.target, run: run, fingerprint: RefreshInputs.hash(input),
+                let fingerprint = try rollupSourceFingerprint(db, generation: job.generation) ?? RefreshInputs.hash(input)
+                try RefreshInputs.saveBuilt(db, scope: job.target, run: run, fingerprint: fingerprint,
                                             content: material.map { RollupInputBuilder.contentFingerprint($0) })
             }
             try db.execute(sql: """
@@ -2715,6 +3176,7 @@ extension ProcessingQueue {
         for generation in generations {
             var rows = try batchParts(db, generation)
             guard let first = rows.first else { continue }
+            if isHostedOwned?(db, first) == true { continue }
             if try blockUnresolvedFirstRecapPurchase(db, job: first, at: stamp) { continue }
             if firstRecapsOnly, try !ServerFirstRecapReference.isEligible(db, job: first) { continue }
             if firstRecapsOnly, try ServerFirstRecapPolicy.chosePhone(db, generation: generation) { continue }

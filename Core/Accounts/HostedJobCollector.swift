@@ -4,29 +4,31 @@ import Foundation
 /// applies validated results with a durable job-ID marker in its own transaction.
 actor HostedJobCollector {
     enum Need { case needed, obsolete, alreadyApplied }
-    enum Progress: Equatable { case pending, replacement(UUID), closed, failed(String?) }
+    enum Progress: Equatable { case pending, replacement(UUID), closed, notFound, failed(String?), refused(status: Int, code: String?) }
     private let store: HostedJobStore
     private let remote: any HostedJobRemote
     private var advancing: Set<UUID> = []
 
     init(store: HostedJobStore, remote: any HostedJobRemote) {
-        self.store = store
-        self.remote = remote
+        self.store = store; self.remote = remote
     }
 
-    func advance(id: UUID, scope: HostedJobScope, now: Int64,
+    func advance(id: UUID, scope: HostedJobScope, now: Int64, allowSubmit: Bool = true,
                  need: (HostedStoredJob) async throws -> Need,
                  applyIfCurrentOnce: (HostedStoredJob, [String]) async throws -> HostedJobOutcome) async throws -> Progress {
         guard advancing.insert(id).inserted else { return .pending }
         defer { advancing.remove(id) }
         guard let job = try await store.read(id, scope: scope), !job.closed else { return .closed }
-        if let outcome = job.outcome { return try await acknowledge(job, outcome: outcome) }
+        if let outcome = job.outcome { return try await acknowledge(job, outcome: outcome, terminalFailure: job.terminalFailure) }
 
         let receipt: HostedJobReceipt
         if job.firstAttemptAt == nil {
             guard try await need(job) == .needed else { return try await close(job) }
+            guard allowSubmit else { return .notFound }
             switch try await store.beginSubmission(id, scope: scope, now: now) {
-            case .started(let marked): receipt = try await remote.submit(marked)
+            case .started(let marked):
+                do { receipt = try await remote.submit(marked) }
+                catch HostedJobClient.Failure.refused(let status, let code) { return .refused(status: status, code: code) }
             case .backoff: return .pending
             case .exhausted:
                 try await store.close(id, scope: scope)
@@ -36,9 +38,12 @@ actor HostedJobCollector {
             do {
                 receipt = try await remote.lookup(job)
             } catch HostedJobClient.Failure.unknownHostedJob {
-                guard try await need(job) == .needed else { return try await discardPending(job) }
+                guard try await need(job) == .needed else { return try await close(job) }
+                guard allowSubmit else { return .notFound }
                 switch try await store.beginSubmission(id, scope: scope, now: now, after: .unknownHostedJob) {
-                case .started(let marked): receipt = try await remote.submit(marked)
+                case .started(let marked):
+                    do { receipt = try await remote.submit(marked) }
+                    catch HostedJobClient.Failure.refused(let status, let code) { return .refused(status: status, code: code) }
                 case .backoff: return .pending
                 case .exhausted:
                     try await store.close(id, scope: scope)
@@ -50,7 +55,16 @@ actor HostedJobCollector {
         switch receipt.state {
         case .queued, .sending, .uncertain:
             return try await need(job) == .obsolete ? discardPending(job) : .pending
-        case .failed, .acknowledged, .cancelled:
+        case .failed:
+            let reason = receipt.error
+            if reason == "output-runaway", try await need(job) == .needed,
+               let successor = try await store.outputRunawayRetry(for: id, scope: scope, current: job.target) {
+                return .replacement(successor.id)
+            }
+            let failure = reason ?? "hosted_failed"
+            _ = try await close(job, terminalFailure: failure)
+            return .failed(reason)
+        case .acknowledged, .cancelled:
             return try await close(job)
         case .expired:
             if try await need(job) == .needed,
@@ -60,7 +74,8 @@ actor HostedJobCollector {
             }
             return try await close(job)
         case .ready:
-            let outcome: HostedJobOutcome
+            var outcome: HostedJobOutcome
+            var terminalFailure: String?
             switch try await need(job) {
             case .obsolete: outcome = .discarded
             case .alreadyApplied: outcome = .applied
@@ -73,23 +88,26 @@ actor HostedJobCollector {
                     outcome = try await applyIfCurrentOnce(job, parts)
                 } catch HostedJobClient.Failure.invalidResult {
                     outcome = .discarded
+                    terminalFailure = "hosted_invalid_result"
                 } catch HostedJobClient.Failure.refused(status: 410, code: _) {
                     // The receipt may have expired after lookup. Follow it again before considering replacement.
                     return .pending
                 }
             }
-            try await store.recordOutcome(outcome, id: id, scope: scope)
-            return try await acknowledge(job, outcome: outcome)
+            try await store.recordOutcome(outcome, id: id, scope: scope, terminalFailure: terminalFailure)
+            return try await acknowledge(job, outcome: outcome, terminalFailure: terminalFailure)
         }
     }
 
-    private func acknowledge(_ job: HostedStoredJob, outcome: HostedJobOutcome) async throws -> Progress {
+    private func acknowledge(_ job: HostedStoredJob, outcome: HostedJobOutcome, terminalFailure: String? = nil) async throws -> Progress {
         do {
             try await remote.acknowledge(job, outcome: outcome)
         } catch HostedJobClient.Failure.refused(status: 410, code: "result-expired") {
             // The local outcome is already durable; do not ask for a new result.
         }
-        return try await close(job)
+        try await store.close(job.id, scope: job.scope, terminalFailure: terminalFailure)
+        if let terminalFailure { return .failed(terminalFailure) }
+        return .closed
     }
 
     private func discardPending(_ job: HostedStoredJob) async throws -> Progress {
@@ -97,8 +115,8 @@ actor HostedJobCollector {
         return try await close(job)
     }
 
-    private func close(_ job: HostedStoredJob) async throws -> Progress {
-        try await store.close(job.id, scope: job.scope)
+    private func close(_ job: HostedStoredJob, terminalFailure: String? = nil) async throws -> Progress {
+        try await store.close(job.id, scope: job.scope, terminalFailure: terminalFailure)
         return .closed
     }
 }

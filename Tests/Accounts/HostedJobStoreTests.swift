@@ -96,6 +96,31 @@ final class HostedJobStoreTests: XCTestCase {
         }
     }
 
+    func testOutputRunawayGetsOneFreshIDRetryWithoutReplacementMarker() async throws {
+        let root = try folder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let origin = URL(string: "https://cloud.example.com")!
+        let scope = HostedJobScope(origin: origin, accountID: "fixture")
+        let target = HostedJobTarget(key: "recap-1", version: "transcript-1")
+        let body = Data(#"{"kind":"recap","replaces_expired_job_id":"00000000-0000-4000-8000-000000000000","requests":[{"messages":[{"role":"user","content":"Fixture"}]}]}"#.utf8)
+        let store = HostedJobStore(root: root)
+        let original = try await store.prepare(scope: scope, target: target, kind: .recap, body: body)
+        let retried = try await store.outputRunawayRetry(for: original.id, scope: scope, current: target)
+        let retry = try XCTUnwrap(retried)
+        XCTAssertNotEqual(retry.id, original.id)
+        XCTAssertNil(retry.replacesExpiredID)
+        XCTAssertEqual(retry.retriesOutputRunawayOf, original.id)
+        let sent = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(retry.body)) as? [String: Any])
+        XCTAssertNil(sent["replaces_expired_job_id"])
+        XCTAssertEqual((sent["requests"] as? [[String: Any]])?.count, 1)
+        let reopened = HostedJobStore(root: root)
+        let sameResult = try await reopened.outputRunawayRetry(for: original.id, scope: scope, current: target)
+        let same = try XCTUnwrap(sameResult)
+        XCTAssertEqual(same.id, retry.id)
+        let exhausted = try await reopened.outputRunawayRetry(for: retry.id, scope: scope, current: target)
+        XCTAssertNil(exhausted, "The fresh-ID retry happens at most once.")
+    }
+
     private func folder() throws -> URL {
         let path = FileManager.default.temporaryDirectory.appendingPathComponent("HostedJobStore-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false)

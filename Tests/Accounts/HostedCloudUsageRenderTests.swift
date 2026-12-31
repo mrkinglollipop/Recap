@@ -42,6 +42,23 @@ final class HostedCloudUsageRenderTests: XCTestCase {
         }
     }
 
+    @MainActor func testSignedOutUsageRendersSignInAgain() async throws {
+        let model = HostedCloudUsageModel(state: .signedOut) {
+            XCTFail("Rendering a signed-out snapshot must not read the network.")
+            throw HostedCloudUsageClient.Failure.signedOut
+        }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let size = scene.effectiveGeometry.coordinateSpace.bounds.size
+        let sizeClass = scene.traitCollection.horizontalSizeClass
+        let screen = NavigationStack { HostedCloudUsageScreen(model: model, changeSetup: {}, refreshOnAppear: false) }
+            .modifier(RecapThemeRoot())
+        try await LiveAccessibility.host(screen, size: size, sizeClass: sizeClass) { view in
+            let nodes = LiveAccessibility.elements(in: view)
+            XCTAssertTrue(nodes.contains { $0.label.contains("Sign in again") })
+            XCTAssertTrue(nodes.contains { $0.label == "Check Again" && $0.isButton })
+        }
+    }
+
     @MainActor private func attach(_ view: UIView, name: String) {
         let screenshot = UIGraphicsImageRenderer(size: view.bounds.size).image { _ in
             view.drawHierarchy(in: view.bounds, afterScreenUpdates: true)
