@@ -52,6 +52,23 @@ final class SpendImproveTests: XCTestCase {
         XCTAssertEqual(try f.read { try SpendLedger.total($0, now: t0 + 30 * 24 * hour, timeZone: self.utc) }, 0)
     }
 
+    func testPersonalModelCostsNothingAndItsReplacementsAreNotHeldForSpend() throws {
+        let fixture = try QueueFixture()
+        let personal = try fixture.conversation([("Personal fixture", t0, t0 + 5_000)])
+        let cloud = try fixture.conversation([("Cloud fixture", t0 + hour, t0 + hour + 5_000)])
+        try fixture.write { db in
+            try db.execute(sql: """
+                UPDATE job SET reason='transcript_replaced',state='queued';
+                UPDATE job SET provider='own_model',model='fixture-model' WHERE kind='extract' AND target=?;
+                """, arguments: [String(personal)])
+            XCTAssertEqual(try SpendEstimate.perJob(db, provider: "own_model", model: "fixture-model", batch: false, price: { _ in nil }), 0)
+            XCTAssertNil(try SpendEstimate.perJob(db, provider: "xai", model: "fixture-model", batch: false, price: { _ in nil }))
+            XCTAssertEqual(try SpendHolds.sweep(db, over: true, now: fixture.now).held, 1)
+        }
+        XCTAssertEqual(try fixture.jobs(personal).first?.state, "queued")
+        XCTAssertEqual(try fixture.jobs(cloud).first?.state, "held")
+    }
+
     func testTheEstimateAveragesTheLastFiftyOkAttemptsAtTheRoutesPrice() throws {
         let f = try BatchFixture()
         let id = try f.batchConversation()

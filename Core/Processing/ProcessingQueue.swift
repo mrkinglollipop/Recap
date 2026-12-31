@@ -691,7 +691,8 @@ final class ProcessingQueue {
         }
         // P9 (flow 10): a transcript replacement none of whose parts was ever attempted is held
         // whole while spend is over the threshold, built or not (a local build sends nothing).
-        if job.reason == "transcript_replaced", job.error != "released", try SpendHolds.untouched(db, generation: job.generation),
+        if job.provider != ProcessingProvider.ownModel.rawValue, job.reason == "transcript_replaced", job.error != "released",
+           try SpendHolds.untouched(db, generation: job.generation),
            try holdReplacements(db, SpendHolds.inFlight(db)) {
             try SpendHolds.hold(db, generation: job.generation, now: stamp)
             return nil

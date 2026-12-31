@@ -227,13 +227,16 @@ enum SpendEstimate {
                WHERE j.kind='extract' AND COALESCE(a.paid_provider,j.provider)=? AND COALESCE(a.paid_model,j.model)=? AND a.outcome='ok' AND a.input_tokens IS NOT NULL AND a.output_tokens IS NOT NULL
                ORDER BY a.id DESC LIMIT \(sample))
             """, arguments: [provider, model]), (row["n"] as Int) > 0,
-              let input = row["input"] as Double?, let cached = row["cached"] as Double?, let output = row["output"] as Double? else { return nil }
+              let input = row["input"] as Double?, let cached = row["cached"] as Double?, let output = row["output"] as Double? else {
+            return provider == ProcessingProvider.ownModel.rawValue ? 0 : nil
+        }
         let tokens = ProviderUsage(inputTokens: Int64(input.rounded()), cachedTokens: Int64(cached.rounded()), outputTokens: Int64(output.rounded()), reasoningTokens: nil, cacheWriteTokens: (row["writes"] as Double?).map { Int64($0.rounded()) })
         switch ProcessingProvider(rawValue: provider) {
         case .anthropic?: return ClaudeAPI.cost(model: model, usage: tokens, batch: batch).microUSD
         // OpenAI jobs never go to the batch route (ProcessingRuntime sends them live), so never price a discount.
         case .openai?: return OpenAIAPI.cost(model: model, usage: tokens, batch: false).microUSD
         case .google?: return GeminiAPI.cost(model: model, usage: tokens).microUSD
+        case .ownModel?: return 0
         case .xai?:
             let cost = ProviderCostParser.cost(provider: .xai, usage: nil, model: model, tokens: tokens, batch: batch)
             return cost.source == .priceTable ? cost.microUSD : nil
@@ -365,7 +368,7 @@ enum SpendHolds {
     static func sweep(_ db: Database, over: Bool, now stamp: Int64) throws -> (held: Int, released: Int) {
         if over {
             try db.execute(sql: """
-                UPDATE job SET state='held', error='held_spend', updated_at=? WHERE kind='extract' AND state='queued' AND desired=1 AND generation IN (
+                UPDATE job SET state='held', error='held_spend', updated_at=? WHERE kind='extract' AND state='queued' AND desired=1 AND provider!='own_model' AND generation IN (
                   SELECT g.generation FROM job g WHERE g.kind='extract' AND g.reason='transcript_replaced' AND g.desired=1 AND g.part<=g.parts
                   GROUP BY g.generation
                   HAVING SUM(CASE WHEN g.state='queued' AND g.attempts=0 AND COALESCE(g.error,'')!='released' THEN 0 ELSE 1 END)=0)
