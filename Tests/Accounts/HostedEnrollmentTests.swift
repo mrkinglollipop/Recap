@@ -374,6 +374,30 @@ import XCTest
         XCTAssertEqual(library, ["Fixture Name", "41"])
     }
 
+    func testReplacementInvitationResumesUnfinishedProfileOnlyWhenTheServerHasNoBackup() async throws {
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
+        let nonce = #"{"nonce":"fixture-raw-nonce","expiresAt":9999999999999}"#
+        let overview = #"{"accountId":"fixture-account","writer":true,"deletion":{},"events":[]}"#
+        for objectCount in [0, 1] {
+            let f = try Fixture()
+            let first = try await f.model.joinHosted(code: "Old-Code", anchor: UIWindow(), configuration: configuration)
+            try await completeHostedDeletion(f, first)
+            let http = FakeAccountHTTP()
+            http.responses = [
+                (200, nonce), (200, #"{"token":"fixture-retry","accountId":"fixture-account","created":false}"#),
+                (200, overview), (200, #"{"keys":[],"objects":[{"keyId":"fixture","count":\#(objectCount)}]}"#)
+            ]
+            let hosted = RecapAccountTransport(baseURL: configuration.origin, http: http)
+            let reopened = AccountCoordinator(database: f.db, sessions: AccountSessionStore(items: f.items),
+                profileKeys: KeychainStore(secItems: f.items), transport: f.remote, apple: f.apple,
+                defaults: UserDefaults(suiteName: UUID().uuidString)!, hostedMembership: HostedCloudMembershipStore(items: f.items),
+                hostedTransport: { _ in hosted })
+            _ = try await reopened.joinHosted(code: "Fresh-Code", anchor: UIWindow(), configuration: configuration)
+            XCTAssertEqual(reopened.step, objectCount == 0 ? .profileDetails : .restoreRequired)
+            XCTAssertEqual(http.requests.last?.url?.path, "/v1/me/keys")
+        }
+    }
+
     func testNewInvitationAfterDeletionRejectsAnAccountThatDoesNotMatchTheSavedSetup() async throws {
         let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
         let f = try Fixture()
@@ -447,9 +471,14 @@ import XCTest
             try db.execute(sql: "INSERT INTO profile(id,uid,display_name,color,created_at,account_id,upload_on_cellular) VALUES(1,'uid','Fixture Name','Cyan',1,'fixture-account',1)")
             try db.execute(sql: "INSERT INTO conversation(id,start_time,end_time,day,state) VALUES(41,1900,2000,'1970-01-01','closed')")
         }
+        try await completeHostedDeletion(f, original)
+        return original
+    }
+
+    private func completeHostedDeletion(_ f: Fixture, _ original: HostedCloudMembership) async throws {
         let store = HostedCloudMembershipStore(items: f.items)
         let receipts = HostedDeletionReceiptStore(items: f.items)
-        try receipts.save(HostedDeletionReceipt(secret: String(repeating: "R", count: 43), origin: configuration.origin,
+        try receipts.save(HostedDeletionReceipt(secret: String(repeating: "R", count: 43), origin: original.origin,
                                                 accountID: original.session.accountID, firstSubmittedAt: 1))
         let http = HostedDeletionHTTP()
         http.replies = [.response(200, "application/json", #"{"state":"deleted","finished_at_ms":2}"#)]
@@ -457,7 +486,6 @@ import XCTest
         await deletion.refresh()
         XCTAssertNil(try store.read())
         XCTAssertNil(try receipts.read())
-        return original
     }
 
     func testLegacyHostedSessionSignsOutAtMembershipOrigin() async throws {

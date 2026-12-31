@@ -319,11 +319,16 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
 
     private enum HostedInvitationSetup: Equatable {
         case fresh
-        case deleted(HostedCloudDeletedEnrollment)
+        case deleted(HostedCloudDeletedEnrollment, hasProfile: Bool)
 
         var expectedAccountID: String? {
-            if case .deleted(let enrollment) = self { return enrollment.accountID }
+            if case .deleted(let enrollment, _) = self { return enrollment.accountID }
             return nil
+        }
+
+        var needsSetupCheck: Bool {
+            if case .deleted(_, hasProfile: true) = self { return false }
+            return true
         }
     }
 
@@ -346,7 +351,7 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
                 for existing in [stored, session].compactMap({ $0 }) {
                     guard existing.issuingOrigin == deleted.origin, existing.accountID == deleted.accountID else { return nil }
                 }
-                return .deleted(deleted)
+                return .deleted(deleted, hasProfile: profile != nil)
             }
             return HostedCloudEligibility.mayJoin(server: serverChoice(), hasSession: stored != nil || session != nil || issuer != nil,
                                                    hasProfile: profile != nil) ? .fresh : nil
@@ -428,9 +433,9 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
             do {
                 try validateSetup()
                 try await ensureHostedWriter(transport: joinTransport, token: reply.token, anchor: anchor)
-                // A lost response after the server created the account can make a retry return `created: false`.
-                // Do not treat an existing account as new unless the issuing server confirms it has no backup setup.
-                if setup == .fresh, !reply.created, let keys = joinTransport as? any AccountKeyTransport,
+                // A retry or replacement invite can return `created: false` before the local profile is set up.
+                // Only resume new-account setup when the issuing server confirms that there is no backup to restore.
+                if setup.needsSetupCheck, !reply.created, let keys = joinTransport as? any AccountKeyTransport,
                    try await keys.registry(token: reply.token).hasNoSetup {
                     setupReply = AppleSignInReply(token: reply.token, accountId: reply.accountId, created: true)
                 } else {
