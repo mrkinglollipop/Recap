@@ -8,10 +8,13 @@ Apple's issuer, key-set, token and revoke addresses live here. Tests change them
 redirect them through environment settings.
 """
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 HOSTED_REASONING_EFFORTS = ('none', 'low', 'medium', 'high', 'xhigh', 'max')
+HOSTED_PROVIDER_SLUG = re.compile(r'[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*){0,4}')
+HOSTED_PROVIDERS_MAX = 16
 
 KIB = 1024
 MIB = 1024 * KIB
@@ -155,8 +158,11 @@ class Config:
     hosted_job_body_bytes: int = 1_000_000  # Default reverse-proxy limit for /v1/*.
     hosted_endpoint: str = ''
     hosted_model: str = ''
+    hosted_providers: tuple[str, ...] = ()  # Ordered OpenRouter endpoint slugs; required for OpenRouter.
     hosted_key_file: Path | None = field(default=None, repr=False)
-    hosted_input_per_million: int | None = None  # Microusd per million input tokens.
+    # Microusd per million tokens used for the spend hold. For OpenRouter, set both to the dearest
+    # allowed host's rates (actual cost settles from the provider's reported usage.cost).
+    hosted_input_per_million: int | None = None
     hosted_output_per_million: int | None = None
     hosted_recap_reasoning_effort: str = 'high'
     hosted_summary_reasoning_effort: str = 'low'
@@ -295,6 +301,14 @@ class Config:
             apple_private_key_file=Path(env['RECAP_APPLE_PRIVATE_KEY_FILE']) if env.get('RECAP_APPLE_PRIVATE_KEY_FILE') else None,
             server_keys_file=Path(env['RECAP_SERVER_KEYS_FILE']) if env.get('RECAP_SERVER_KEYS_FILE') else None,
         )
+        if 'RECAP_HOSTED_PROVIDERS' in env:
+            raw = env['RECAP_HOSTED_PROVIDERS']
+            entries = [part.strip() for part in raw.split(',')] if raw.strip() else []
+            if (not all(entry and HOSTED_PROVIDER_SLUG.fullmatch(entry) for entry in entries)
+                    or len(entries) > HOSTED_PROVIDERS_MAX or len(set(entries)) != len(entries)):
+                raise SystemExit('RECAP_HOSTED_PROVIDERS must be a comma-separated ordered list of distinct '
+                                 'OpenRouter endpoint slugs (for example relace/fp8/us,fireworks/us).')
+            settings['hosted_providers'] = tuple(entries)
         for field_name in ('hosted_audio_limit_ms', 'hosted_audio_microusd_per_hour', 'hosted_recap_limit',
                            'hosted_ask_limit', 'hosted_summary_limit', 'hosted_budget_microusd',
                            'hosted_job_body_bytes', 'hosted_input_per_million', 'hosted_output_per_million'):

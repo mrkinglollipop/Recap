@@ -1,17 +1,19 @@
 """Strict hosted request subset, operator-selected Chat Completions, and bounded spend."""
 import hashlib
 import json
+import math
 import re
 import threading
 import time
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from queue import Empty, Full, Queue
 from urllib.parse import urlsplit
 
 import httpx
 
 from . import apple
-from .config import HOSTED_REASONING_EFFORTS
+from .config import HOSTED_PROVIDER_SLUG, HOSTED_PROVIDERS_MAX, HOSTED_REASONING_EFFORTS
 from .errors import Failure, invalid
 
 LIMITS = {
@@ -30,6 +32,7 @@ MAX_STREAM_BYTES = 8 * MAX_REPLY
 MAX_QUEUED_STREAM_BYTES = 64 * 1024**2
 WHITESPACE_RUN_LIMIT = 4096
 SEND_SECONDS = 40 * 60
+MAX_REPORTED_COST_MICROUSD = 10**15
 
 
 def limits_for(config):
@@ -60,6 +63,8 @@ class Upstream:
     recap_effort: str = 'high'
     summary_effort: str = 'low'
     ask_effort: str = 'low'
+    providers: tuple[str, ...] = ()
+    openrouter: bool = False
 
     def effort(self, kind='recap'):
         return {'recap': self.recap_effort, 'summary': self.summary_effort, 'ask': self.ask_effort}[kind]
@@ -67,15 +72,25 @@ class Upstream:
     def for_kind(self, kind):
         effort = self.effort(kind)
         return Upstream(self.endpoint, self.model, self.key, self.input_rate, self.output_rate,
-                        effort, effort, effort)
+                        effort, effort, effort, self.providers, self.openrouter)
 
     @property
     def signature(self):
         # Rotating the credential does not redirect existing requests or change their price.
-        return hashlib.sha256(encode([self.endpoint, self.model, self.input_rate, self.output_rate])).hexdigest()
+        fields = [self.endpoint, self.model, self.input_rate, self.output_rate]
+        if self.openrouter:
+            fields.append(list(self.providers))
+        return hashlib.sha256(encode(fields)).hexdigest()
 
     def cost(self, input_tokens, output_tokens):
         return _cost(input_tokens, output_tokens, self.input_rate, self.output_rate)
+
+    def provider_routing(self):
+        if not self.openrouter:
+            return {}
+        hosts = list(self.providers)
+        return {'provider': {'order': hosts, 'only': hosts, 'allow_fallbacks': False,
+                             'zdr': True, 'data_collection': 'deny'}}
 
 
 def configured(config):
@@ -83,7 +98,10 @@ def configured(config):
     try:
         url = urlsplit(config.hosted_endpoint)
         port = url.port
-        if (url.scheme != 'https' or not url.hostname or url.username is not None or url.password is not None
+        providers = config.hosted_providers
+        host = url.hostname or ''
+        openrouter = host == 'openrouter.ai' or host.endswith('.openrouter.ai')
+        if (url.scheme != 'https' or not host or url.username is not None or url.password is not None
                 or port not in (None, 443) or url.query or url.fragment or
                 not url.path.endswith('/chat/completions') or not config.hosted_model or
                 re.search(r'[\s\\]', config.hosted_endpoint) or config.hosted_key_file is None or
@@ -92,7 +110,11 @@ def configured(config):
                     for rate in (config.hosted_input_per_million, config.hosted_output_per_million)) or
                 any(effort not in HOSTED_REASONING_EFFORTS for effort in (
                     config.hosted_recap_reasoning_effort, config.hosted_summary_reasoning_effort,
-                    config.hosted_ask_reasoning_effort))):
+                    config.hosted_ask_reasoning_effort)) or
+                not isinstance(providers, tuple) or len(providers) > HOSTED_PROVIDERS_MAX or
+                any(not isinstance(provider, str) or not HOSTED_PROVIDER_SLUG.fullmatch(provider)
+                    for provider in providers) or len(set(providers)) != len(providers) or
+                (openrouter and not providers)):
             return None
         key = config.hosted_key_file.read_text(encoding='ascii').strip()
         if not re.fullmatch(r'[!-~]{8,2048}', key):
@@ -101,7 +123,8 @@ def configured(config):
         return None
     return Upstream(config.hosted_endpoint, config.hosted_model, key, config.hosted_input_per_million,
                     config.hosted_output_per_million, config.hosted_recap_reasoning_effort,
-                    config.hosted_summary_reasoning_effort, config.hosted_ask_reasoning_effort)
+                    config.hosted_summary_reasoning_effort, config.hosted_ask_reasoning_effort,
+                    providers, openrouter)
 
 
 def _inline_schema(node, field):
@@ -252,17 +275,34 @@ class Reply:
     cost: int | None = None
 
 
+def _reported_cost(value):
+    """OpenRouter usage.cost is USD credits; settle ceil to microusd, never an estimate."""
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        return None
+    try:
+        micro = int((Decimal(str(value)) * 1_000_000).to_integral_value(rounding=ROUND_CEILING))
+    except (InvalidOperation, ValueError):
+        return None
+    return micro if micro <= MAX_REPORTED_COST_MICROUSD else None
+
+
+def _usage_cost(upstream, usage):
+    if not isinstance(usage, dict):
+        return None
+    if upstream.openrouter:
+        return _reported_cost(usage.get('cost'))
+    prompt, completion = usage.get('prompt_tokens'), usage.get('completion_tokens')
+    if all(type(count) is int and 0 <= count <= MAX_REPLY for count in (prompt, completion)):
+        return upstream.cost(prompt, completion)
+    return None
+
+
 def _reply(upstream, status, raw):
     try:
         body = apple.strict_json(raw)
     except (UnicodeError, ValueError, RecursionError):
         body = None
-    cost = None
-    usage = body.get('usage') if isinstance(body, dict) else None
-    if isinstance(usage, dict):
-        prompt, completion = usage.get('prompt_tokens'), usage.get('completion_tokens')
-        if all(type(count) is int and 0 <= count <= MAX_REPLY for count in (prompt, completion)):
-            cost = upstream.cost(prompt, completion)
+    cost = _usage_cost(upstream, body.get('usage') if isinstance(body, dict) else None)
     if not 200 <= status < 300:
         return Reply(error='provider-refused', cost=cost)
     choices = body.get('choices') if isinstance(body, dict) else None
@@ -439,10 +479,9 @@ class ProviderStream:
 
     def _record_usage(self, body):
         usage = body.get('usage') if isinstance(body, dict) else None
-        if isinstance(usage, dict):
-            prompt, completion = usage.get('prompt_tokens'), usage.get('completion_tokens')
-            if all(type(count) is int and 0 <= count <= MAX_REPLY for count in (prompt, completion)):
-                self.cost = self.upstream.cost(prompt, completion)
+        cost = _usage_cost(self.upstream, usage)
+        if cost is not None:
+            self.cost = cost
 
     def _lines(self):
         """Bounded byte chunks split into lines, so an unterminated line cannot grow past the stream bound."""
@@ -518,6 +557,13 @@ class ProviderStream:
                     raise StreamError('provider-invalid-reply', cost=self.cost)
                 choice = choices[0]
                 fr = choice.get('finish_reason')
+                previous_finish = self.finish_reason
+                if fr == 'error':
+                    if defer_refusal:
+                        self.refusal = True
+                        fr = None
+                    else:
+                        raise StreamError('provider-refused', cost=self.cost)
                 if fr is not None:
                     if fr == 'content_filter':
                         if defer_refusal:
@@ -530,6 +576,7 @@ class ProviderStream:
                         if self.finish_reason is not None and self.finish_reason != fr:
                             raise StreamError('provider-invalid-reply', cost=self.cost)
                         self.finish_reason = fr
+                repeated_finish = fr is not None and fr == previous_finish and fr != 'content_filter'
                 delta = choice.get('delta')
                 out = {}
                 if delta is not None:
@@ -580,8 +627,8 @@ class ProviderStream:
                             forwarded.append(item)
                         if forwarded:
                             out['tool_calls'] = forwarded
-                if out or fr is not None:
-                    yield {'delta': out, 'finish_reason': fr}
+                if out or (fr is not None and not repeated_finish):
+                    yield {'delta': out, 'finish_reason': None if repeated_finish else fr}
             if defer_refusal and self.refusal:
                 raise StreamError('provider-refused', cost=self.cost)
             if not saw_done or self.finish_reason is None:
@@ -667,9 +714,15 @@ def _queued_stream_reply(stream):
     return Reply(content=text, cost=stream.cost)
 
 
+def _upstream_body(upstream, body, *, kind):
+    payload = {'model': upstream.model, 'reasoning_effort': upstream.effort(kind), 'stream': True,
+               'stream_options': {'include_usage': True}, **json.loads(body)}
+    payload.update(upstream.provider_routing())
+    return encode(payload)
+
+
 def open_stream(upstream, body, *, transport=None):
-    data = encode({'model': upstream.model, 'reasoning_effort': upstream.effort('ask'), 'stream': True,
-                   'stream_options': {'include_usage': True}, **json.loads(body)})
+    data = _upstream_body(upstream, body, kind='ask')
     headers = {'Authorization': f'Bearer {upstream.key}', 'Content-Type': 'application/json',
                'Accept': 'text/event-stream', 'Accept-Encoding': 'identity'}
     deadline = time.monotonic() + SEND_SECONDS
@@ -718,8 +771,7 @@ def open_stream(upstream, body, *, transport=None):
 
 def send(upstream, body, *, kind='recap', transport=None):
     """One bounded POST; an overall deadline is enforced even while a blocking read is stalled."""
-    data = encode({'model': upstream.model, 'reasoning_effort': upstream.effort(kind), 'stream': True,
-                   'stream_options': {'include_usage': True}, **json.loads(body)})
+    data = _upstream_body(upstream, body, kind=kind)
     headers = {'Authorization': f'Bearer {upstream.key}', 'Content-Type': 'application/json',
                'Accept': 'text/event-stream', 'Accept-Encoding': 'identity'}
     result = Queue(maxsize=1)

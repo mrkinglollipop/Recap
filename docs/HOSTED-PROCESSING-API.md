@@ -1,6 +1,6 @@
 # Hosted processing API (proposed v1)
 
-Hosted processing is an optional, account-scoped service, off by default. It does not replace phone-only, bring-your-own-key, or existing self-hosted processing. The phone still builds prompts, applies its privacy settings, and validates and saves results. The server chooses the upstream Chat Completions HTTPS endpoint, model, credential, reasoning effort and token caps from operator configuration; it does not fall back to another region or provider. The client never supplies any of those settings or selects server-side tools.
+Hosted processing is an optional, account-scoped service, off by default. It does not replace phone-only, bring-your-own-key, or existing self-hosted processing. The phone still builds prompts, applies its privacy settings, and validates and saves results. The server chooses the upstream Chat Completions HTTPS endpoint, model, credential, reasoning effort and token caps from operator configuration; when the operator configures an ordered allowed host list, requests are pinned to that list and it never falls back outside it. The client never supplies any of those settings or selects server-side tools.
 
 ## Sign-in and availability
 
