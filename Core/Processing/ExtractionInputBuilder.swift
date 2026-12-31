@@ -91,6 +91,11 @@ struct ExtractionInputBuilder {
     /// The hosted relay advertises a lower per-request input limit; ordinary builds keep the default.
     var tokenLimit = Self.tokenLimit
     static let tokenLimit = 120_000
+    /// Hosted Chat Completions sends the prompt as a system message and the schema in response_format;
+    /// their framing tokens are counted separately instead of in the old combined prefix.
+    var separatesRequestFraming = false
+    /// Message overhead, system prompt and response_format tokens outside the user transcript.
+    var framingTokens = 0
     /// ULB1: the note that no line of the transcript has a speaker label, in one place. An import
     /// without voice recognition says it in its SOURCE line; a pendant conversation in which no voice
     /// was recognized says it in `unlabelledLine`. What a bare line means is `RecapNaming.unlabelled`.
@@ -266,10 +271,10 @@ struct ExtractionInputBuilder {
         if let note = context.note { header.append(RecapTemplates.contextLine(note)) }
         header.append("TRANSCRIPT:")
         let prefix = header.joined(separator: "\n")
-        let staticPrefix = ExtractionContract.prompt + "\n" + ExtractionContract.schema + "\n"
+        let staticPrefix = separatesRequestFraming ? "" : ExtractionContract.prompt + "\n" + ExtractionContract.schema + "\n"
         let budgeted = context.template == nil && context.note == nil ? prefix
             : header.filter { !$0.hasPrefix(RecapTemplates.promptLabel) && !$0.hasPrefix(RecapTemplates.contextLabel) }.joined(separator: "\n")
-        let baseTokens = estimateTokens(staticPrefix + budgeted) + allowance
+        let baseTokens = estimateTokens(staticPrefix + budgeted) + allowance + framingTokens
         guard baseTokens < tokenLimit else { throw BuildError.contextTooLarge }
 
         // Cache escaped text, clocks and estimates once. Global c-id widths bound the
