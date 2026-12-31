@@ -102,6 +102,12 @@ final class ConversationBoundarySignalsTests: XCTestCase {
         }
         XCTAssertEqual(prefix, 9_001)
         XCTAssertEqual(decoded, 15_000)
+
+        // An unreadable new frame still invalidates the entire file as boundary evidence.
+        try capture.append(.init(arrivalUnixMilliseconds: origin + 300_000, packetID: 15_000, streamID: 2,
+                                 source: .live, opus: Data([0x00])))
+        XCTAssertTrue(try read(signals).isEmpty)
+        XCTAssertTrue(try read(ConversationAudioSignals(root: root)).isEmpty)
         try capture.close()
     }
 
