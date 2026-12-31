@@ -22,7 +22,7 @@ import XCTest
         let app = XCUIApplication()
         app.launchArguments = ["-F5AskScenario", "orgb", "-RecapSampleData", "YES", "-account.recordNow", "YES", "-processing.onDeviceOnly", "YES"]
         app.launch()
-        let later = app.buttons["Set Up Later"]
+        let later = app.buttons["Use Without an Account"]
         if later.waitForExistence(timeout: 3) { later.tap() }
         // Home has no Select any more (it lives on Files pages), so wait for the fixture's first card instead.
         XCTAssertTrue(element(app, "recaps.card.10").waitForExistence(timeout: 20), app.debugDescription)

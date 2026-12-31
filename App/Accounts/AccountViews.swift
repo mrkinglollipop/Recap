@@ -54,22 +54,28 @@ struct AccountSetupView: View {
                 .foregroundStyle(.recapQuiet)
             if failure == .serverUnavailable {
                 Button("Try Again") { signIn() }.buttonStyle(.borderedProminent).disabled(account.busy)
+                useWithoutAccount(primary: false)
+            } else {
+                useWithoutAccount()
             }
-            recordNow
         } else {
             switch account.step {
             case .signIn:
                 if widthClass != .regular { brand }
                 if account.busy { ProgressView("Signing in") }
                 else {
-                    AppleContinueButton(style: scheme == .dark ? .white : .black) { signIn() }.frame(height: 50)
-                    Text("Recap doesn’t ask for your name or email from Apple.").font(.footnote).foregroundStyle(.recapQuiet)
-                    if account.passkeys != nil {
-                        Button { guard let anchor else { return }; Task { await account.signInWithPasskey(anchor: anchor) } } label: {
-                            Label("Sign In with a Passkey", systemImage: "key")
-                        }.buttonStyle(.bordered).frame(minHeight: 44)
+                    useWithoutAccount()
+                    VStack(alignment: .leading, spacing: RecapSpacing.small) {
+                        Divider().padding(.bottom, RecapSpacing.xSmall)
+                        Text("Already have an account?").font(.subheadline.weight(.semibold)).foregroundStyle(.recapQuiet)
+                        AppleContinueButton(style: scheme == .dark ? .white : .black) { signIn() }.frame(height: 50)
+                        Text("Recap doesn’t ask for your name or email from Apple.").font(.footnote).foregroundStyle(.recapQuiet)
+                        if account.passkeys != nil {
+                            Button { guard let anchor else { return }; Task { await account.signInWithPasskey(anchor: anchor) } } label: {
+                                Label("Sign In with a Passkey", systemImage: "key")
+                            }.buttonStyle(.bordered).frame(minHeight: 44)
+                        }
                     }
-                    recordNow
                     serverRow
                 }
             case .profileDetails:
@@ -132,6 +138,22 @@ struct AccountSetupView: View {
             }
             .buttonStyle(.borderless).font(.callout).accessibilityIdentifier("account.ownServer")
         }
+    }
+    @ViewBuilder private func useWithoutAccount(primary: Bool = true) -> some View {
+        if primary {
+            Button { recordWithoutAccount() } label: {
+                Text("Use Without an Account").multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity, minHeight: 50).contentShape(.rect)
+            }.buttonStyle(.borderedProminent)
+        } else {
+            Button("Use Without an Account") { recordWithoutAccount() }
+                .buttonStyle(.bordered).frame(minHeight: 44)
+        }
+    }
+    private func recordWithoutAccount() {
+        let wasRefused = account.signInFailure == .signupsClosed
+        account.recordNow()
+        if wasRefused { dismiss() }
     }
     private var recordNow: some View {
         Button("Set Up Later") {

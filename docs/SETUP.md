@@ -13,14 +13,14 @@ Start with the iPhone quickstart. You don't need a Recap server, subscription or
 ### Install and try your first recap
 
 1. Install the app: follow [build it yourself](#route-a-or-c-build-it-yourself), creating `Config/Local.xcconfig` with your own team and bundle ID (for an app-only setup, leave the server host and Sentry DSN at their defaults), or install a TestFlight build ([Route B](#route-b-someones-testflight-build)).
-2. Open Recap and tap **Set Up Later** on the account screen. On a new installation with no saved AI keys, account, server choice or earlier setup, **On-Device Only** turns on by itself when Apple's model is available. Check it in Home's **⋯** menu → **Settings** → **Privacy & Data**, and turn it on if it is off. Transcripts and recaps are made on the iPhone; backup, sharing and Recap in Claude keep their own settings.
-3. On Home tap **⋯** → **Import Recording or Transcript…**. To use a file, tap **Add a File**, then **Browse** if it isn't in **Recents**. Or copy a short transcript and tap **Paste** in Recap. Under **When was this?**, check the date, then tap **Add**. You can use the example in [First recap troubleshooting](FIRST-RECAP-HELP.md).
+2. Open Recap and tap **Use Without an Account** on the welcome screen. On a new installation with no saved AI keys, account, server choice or earlier setup, **On-Device Only** turns on by itself when Apple's model is available. Check it in Home's **⋯** menu → **Settings** → **Privacy & Data**, and turn it on if it is off. Transcripts and recaps are made on the iPhone; backup, sharing and Recap in Claude keep their own settings.
+3. On an empty Home tap **Import Recording or Transcript…** (with conversations, tap **⋯** → **Import Recording or Transcript…**). To use a file, tap **Add a File**, then **Browse** if it isn't in **Recents**. Or copy a short transcript and tap **Paste** in Recap. Under **When was this?**, check the date, then tap **Add**. You can use the example in [First recap troubleshooting](FIRST-RECAP-HELP.md).
 4. Tap **Done**, then go back from **Imports** and close **Settings**. Keep Recap open and look for the imported conversation on Home. The conversation's **Transcript** tab shows the text, even before the recap is ready. If **On-Device Only** turned on by itself, the phone also writes recaps for older conversations. If you turned it on yourself, choose a conversation from the last two days.
 5. To try audio, go to **Settings** → **Transcription**, choose **On iPhone**, and download **Parakeet** on Wi-Fi or choose **Apple**. Import an audio file the same way and look for its transcript before checking for a recap. You can also pair an Omi under **Settings** → **Pendant** → **Pair Pendant**.
 
 **Not yet tested on a real iPhone with the public build:** installing under another Apple developer team, transcribing audio on the phone with Parakeet or Apple, and pairing an Omi for the first time. In the iOS 27.3 Simulator, standard Parakeet and the higher-accuracy model both downloaded and saved transcripts of synthetic recordings up to about five minutes.
 
-No recap yet? See [First recap troubleshooting](FIRST-RECAP-HELP.md). **Set Up Later** does not provide a server backup. Keep your original files until you've checked the import.
+No recap yet? See [First recap troubleshooting](FIRST-RECAP-HELP.md). **Use Without an Account** does not provide a server backup. Keep your original files until you've checked the import.
 
 ### Optional: cloud AI
 
@@ -61,7 +61,7 @@ Route B is the easiest if you can join a TestFlight build (see [the public beta]
 
 > **Route B needs a recent build.** The build must have the **Use Your Own Server…** button on its sign-in page. The public beta has it; for another build, ask whoever invites you to make sure it is new enough.
 
-Recap also works with no account at all: on first launch choose **Set Up Later**. Pendant recording, imports and phone transcription work without a server.
+Recap also works with no account at all: on first launch choose **Use Without an Account**. Pendant recording, imports and phone transcription work without a server.
 
 ## 2. What you need
 
@@ -328,7 +328,7 @@ Your server is ready. Go on to the app.
 
 **Public beta.** Join the public beta at [https://testflight.apple.com/join/2aWsVdPR](https://testflight.apple.com/join/2aWsVdPR). TestFlight shows the app as **Recap Pendant** (**Recap** on the Home Screen). The beta follows `main` but can be some days behind; it needs iOS 27.0 or later, is iPhone only, and places are limited. Its bundle id is `com.matthewschwartz.recap`: use it for `RECAP_APPLE_AUDIENCE` and `RECAP_APP_URL_SCHEME`.
 
-The build's default sign-in goes to the owner's own server, which takes no new accounts. On first launch, choose **Use Your Own Server…** or **Set Up Later** before you sign in. See [First run](#5-first-run-on-the-iphone).
+The build's default sign-in goes to the owner's own server, which takes no new accounts. On first launch, choose **Use Without an Account**, or **Use Your Own Server…** before you sign in. See [First run](#5-first-run-on-the-iphone).
 
 **Another shared build:**
 
@@ -369,7 +369,7 @@ RECAP_TEAM_ID = ABCDE12345
 RECAP_BUNDLE_ID = com.yourname.recap
 ```
 
-For Route A, omit `RECAP_SERVER_HOST` from this file and choose **Set Up Later** instead of signing in. The default host is `recap.example.com`.
+For Route A, omit `RECAP_SERVER_HOST` from this file and choose **Use Without an Account** instead of signing in. The default host is `recap.example.com`.
 
 For Route C, add `RECAP_SERVER_HOST = recap.yourdomain.com` using your own host, **without** `https://` (the build adds it). Leave `RECAP_SENTRY_DSN` empty to keep crash reporting off unless you have your own [Sentry](https://sentry.io) project; if you do, add `RECAP_SENTRY_DSN = <your DSN without https://>`.
 
@@ -426,10 +426,10 @@ Boot an iPhone simulator, then drag `DerivedData/simulator/Build/Products/Debug-
 ## 5. First run on the iPhone
 
 1. Open Recap. You can decline the contacts and motion prompts to try an import. Allow Bluetooth when pairing a pendant. Notifications are optional.
-2. **Route B only:** the build starts pointed at its owner's server, which takes no new accounts. Before signing in, tap **Use Your Own Server…** (below Set Up Later). In the **Your Server** sheet, type your server's address in **Server Address** (`recap.yourdomain.com`; `https://` is optional, and only HTTPS works) and tap the checkmark. The app checks your server answers before saving. If it says "No Recap server answered at that address", check the address and step 3.10. The sign-in page then shows your server with a **Change** link. You can change servers only while signed out. If you tapped Set Up Later, the same button is on the sign-in card at the top of Settings. After you sign in, Settings, Account & Backup shows your server under the "Signed in with…" line.
-3. Tap **Sign in with Apple** (Routes B and C), or **Set Up Later** (Route A, or to try it first). Sign-in creates your account on your server.
-4. If you set up an account and backup, save the **recovery code** the app shows (the app hides the code while the screen is being recorded or mirrored). It is the only way back into your backup if you lose every signed-in device. Keep it with your server keys. This step does not apply when you choose Set Up Later.
-5. Pair the pendant when the app offers to, or later in Settings, Pendant; otherwise import audio or a transcript from Home's ⋯ menu.
+2. **Route B only:** the build starts pointed at its owner's server, which takes no new accounts. Before signing in, tap **Use Your Own Server…** (below the sign-in buttons). In the **Your Server** sheet, type your server's address in **Server Address** (`recap.yourdomain.com`; `https://` is optional, and only HTTPS works) and tap the checkmark. The app checks your server answers before saving. If it says "No Recap server answered at that address", check the address and step 3.10. The sign-in page then shows your server with a **Change** link. You can change servers only while signed out. If you tapped **Use Without an Account**, the same sign-in options are behind **Sign in to Recap** at the top of Settings. After you sign in, Settings, Account & Backup shows your server under the "Signed in with…" line.
+3. Tap **Continue with Apple** (Routes B and C), or **Use Without an Account** (Route A, or to try it first). Sign-in creates your account on your server.
+4. If you set up an account and backup, save the **recovery code** the app shows (the app hides the code while the screen is being recorded or mirrored). It is the only way back into your backup if you lose every signed-in device. Keep it with your server keys. This step does not apply when you choose **Use Without an Account**.
+5. Pair the pendant when the app offers to, or later in Settings, Pendant; otherwise import audio or a transcript from Home (on an empty Home tap **Import Recording or Transcript…**; with conversations, use the ⋯ menu).
 6. Follow the [iPhone-first quickstart](#iphone-first-quickstart) to set up transcription and recaps.
 7. Check your transcript and recap; if you signed in, check your backup status in Settings, Account & Backup.
 

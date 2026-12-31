@@ -25,7 +25,7 @@ final class GateScreensUITests: XCTestCase {
 
     @MainActor private func tour(_ label: String) {
         let app = XCUIApplication()
-        // Sample day behind the account gate: Set Up Later is pre-chosen so Home shows, not onboarding.
+        // Sample day behind the account gate: Use Without an Account is pre-chosen so Home shows, not onboarding.
         app.launchArguments = ["-RecapSampleDay", "-account.recordNow", "YES", "-processing.onDeviceOnly", "YES",
                                "-RecapAppearance", label]
         ScreenTourSupport.launch(app)

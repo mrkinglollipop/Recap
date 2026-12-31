@@ -36,8 +36,12 @@ import SwiftUI
                         try await Task.sleep(for: .milliseconds(350))
                         let nodes = LiveAccessibility.elements(in: host)
                         // One "Today" header, and it is the button to the day page (no Today card, no Summary link).
-                        let today = try XCTUnwrap(nodes.first { $0.isHeader && $0.label == "Today" }, nodes.map(\.description).joined(separator: "\n"))
-                        XCTAssertEqual(nodes.filter { $0.isHeader && $0.label.hasPrefix("Today") }.count, 1)
+                        // At AX5 the empty Home start pushes Today below the fold of the lazy List.
+                        var revealedToday = nodes.first { $0.isHeader && $0.label == "Today" }
+                        if revealedToday == nil { revealedToday = try await LiveAccessibility.reveal("Today", in: host) }
+                        let today = try XCTUnwrap(revealedToday, nodes.map(\.description).joined(separator: "\n"))
+                        let currentNodes = LiveAccessibility.elements(in: host)
+                        XCTAssertEqual(currentNodes.filter { $0.isHeader && $0.label.hasPrefix("Today") }.count, 1)
                         XCTAssertTrue(today.isButton, "Today's day recap remains reachable")
                         if state != "nonempty" {
                             // At AX5 the warning row can push the empty line below the fold.
@@ -48,8 +52,9 @@ import SwiftUI
                                            nodes.map(\.label).joined(separator: "\n"))
                             XCTAssertEqual(today.label, "Today")
                             XCTAssertFalse(nodes.contains { $0.label.contains("0 conversations") || $0.label.contains("0\u{00A0}min") })
-                            if let older = nodes.first(where: { $0.isHeader && $0.label == "Yesterday" }) {
-                                XCTAssertLessThan(today.object.accessibilityFrame.minY, older.object.accessibilityFrame.minY)
+                            if let initialToday = nodes.first(where: { $0.isHeader && $0.label == "Today" }),
+                               let older = nodes.first(where: { $0.isHeader && $0.label == "Yesterday" }) {
+                                XCTAssertLessThan(initialToday.object.accessibilityFrame.minY, older.object.accessibilityFrame.minY)
                             }
                         } else {
                             XCTAssertFalse(nodes.contains { $0.label == "Nothing recorded yet today" })

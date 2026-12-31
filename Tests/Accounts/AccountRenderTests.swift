@@ -23,9 +23,9 @@ final class AccountRenderTests: XCTestCase {
                 closed.remote.beforeReply = { closed.remote.error = AccountError.signupsClosed }
                 await closed.model.signIn(anchor: UIWindow())
                 for (screen, fixture, headline, action) in [
-                    ("welcome", welcome, "Recap", "Continue with Apple"),
+                    ("welcome", welcome, "Recap", "Use Without an Account"),
                     ("server-unavailable", unavailable, "Can’t Reach Recap", "Try Again"),
-                    ("signups-closed", closed, "New accounts aren’t open here", "Set Up Later"),
+                    ("signups-closed", closed, "New accounts aren’t open here", "Use Without an Account"),
                     ("name-color", profile, "Who uses this iPhone?", "Next"),
                     ("existing-account", existing, "Recap found your account", "Set Up Later"),
                     ("key-handoff", adoption, "Finish setting up", "Set Up Later")
@@ -65,6 +65,12 @@ final class AccountRenderTests: XCTestCase {
             XCTAssertTrue(nodes.contains { $0.label.contains(action) && $0.isButton }, "\(name): action missing: \(nodes)")
         }
         var visitedNodes = nodes
+        if name.hasPrefix("welcome") {
+            let labels = nodes.map(\.label)
+            let primary = try XCTUnwrap(labels.firstIndex { $0.contains("Use Without an Account") }, "\(name): no account-free start")
+            if let apple = labels.firstIndex(where: { $0.contains("Continue with Apple") }) { XCTAssertLessThan(primary, apple, "\(name): the no-account button leads") }
+            XCTAssertTrue(nodes.contains { $0.label.contains("Use Without an Account") && $0.isButton }, "\(name): the no-account button is a button")
+        }
         if name.hasPrefix("name-color") { XCTAssertTrue(nodes.contains { $0.label == "Name" }) }
         if name.hasPrefix("signups-closed") { XCTAssertFalse(nodes.contains { $0.label == "Try Again" }) }
         func save(_ suffix: String) throws {
@@ -101,6 +107,10 @@ final class AccountRenderTests: XCTestCase {
         // Form rows are lazy at AX5; Sign out is reachable after the existing bottom scroll.
         if name.hasPrefix("account-settings-") {
             XCTAssertTrue(visitedNodes.contains { $0.label.contains(action) && $0.isButton }, "\(name): action unreachable: \(visitedNodes)")
+        }
+        if name.hasPrefix("welcome") {
+            XCTAssertTrue(visitedNodes.contains { $0.label.contains("Continue with Apple") && $0.isButton }, "\(name): Apple sign-in stays reachable")
+            XCTAssertTrue(visitedNodes.contains { $0.label.contains("Use Your Own Server") && $0.isButton }, "\(name): own server stays reachable")
         }
         if name.hasPrefix("name-color") {
             let colours = Set(visitedNodes.filter { ["Cyan","Blue","Purple","Pink","Orange","Green"].contains($0.label) && $0.isButton }.map(\.label))
