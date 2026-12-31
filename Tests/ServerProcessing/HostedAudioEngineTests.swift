@@ -101,6 +101,26 @@ final class HostedAudioEngineTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: f.url.path))
     }
 
+    func testFinishedHostedJobClearsPreviousLimitAndCanFallBackIfResultIsDown() async throws {
+        let f = try makeHosted()
+        _ = await f.engine.tick()
+        let job = try f.job()
+        f.server.event(job, "retry_wait", error: "quota-exceeded",
+                       hostedPause: .init(error: "quota-exceeded", resetAtMs: f.clock + 60_000))
+        _ = await f.engine.tick()
+        XCTAssertNotNil(try f.engine.hostedAudioWait())
+
+        f.advance(minutes: 2)
+        f.server.event(job, "done")
+        f.server.resultUnreachable = true
+        _ = await f.engine.tick()
+        XCTAssertNil(try f.engine.hostedAudioWait())
+        f.advance(minutes: 16)
+        _ = await f.engine.tick()
+        try await f.coordinator.catchUp()
+        XCTAssertEqual(try f.chunkEngines(), ["fake"])
+    }
+
     func testAudioTooLongIsHeldWithoutPollingTheFinishedJobAgain() async throws {
         let f = try makeHosted()
         _ = await f.engine.tick()

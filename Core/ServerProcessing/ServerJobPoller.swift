@@ -76,7 +76,9 @@ final class ServerJobPoller {
             // takes it back by the release path.
             try db.execute(sql: "UPDATE server_processing SET state='queued',last_error='retry_wait',updated_at=? WHERE segment_id=?", arguments: [now, segment])
         case "done":
-            try db.execute(sql: "UPDATE server_processing SET state='done',updated_at=? WHERE segment_id=?", arguments: [now, segment])
+            let clearPause = hosted == nil ? "" : ",last_error=NULL"
+            try db.execute(sql: "UPDATE server_processing SET state='done',updated_at=?\(clearPause) WHERE segment_id=?",
+                           arguments: [now, segment])
         case "cancelled" where mode == .serverOnly:
             // Superseded or deleted on the server: upload again (a whole-segment delete answers `segment-deleted`).
             try db.execute(sql: "UPDATE server_processing SET state='waiting',upload_id=NULL,sha256=NULL,job_id=NULL,lease_expires_at=NULL,last_error='cancelled',updated_at=? WHERE segment_id=?",
