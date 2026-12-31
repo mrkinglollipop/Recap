@@ -258,7 +258,7 @@ final class FakeHostedServer: AccountHTTPTransport, @unchecked Sendable {
             if method == "GET", pieces.count == 6, pieces[4] == "result", pieces[5] == "1" {
                 guard let job = jobs[id], job.state == "ready" else { return capped(request, status: 409, body: #"{"error":"result-not-ready"}"#) }
                 let escaped = String(decoding: try JSONEncoder().encode(job.result), as: UTF8.self)
-                return capped(request, status: 200, body: #"{"choices":[{"message":{"content":#(escaped)},"finish_reason":"stop"}]}"#)
+                return capped(request, status: 200, body: #"{"choices":[{"message":{"content":\#(escaped)},"finish_reason":"stop"}]}"#)
             }
             if method == "POST", pieces.count == 5, pieces[4] == "ack" {
                 let object = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
