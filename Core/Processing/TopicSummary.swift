@@ -4,6 +4,12 @@ import GRDB
 
 protocol TopicSummaryClient {
     func summarize(_ request: StructuredRequest) async throws -> StructuredResult
+    /// True while an active Recap Cloud summary route owns this request, so the personal spending limit does not block it.
+    func hostedSummaryActive(schemaName: String) async -> Bool
+}
+
+extension TopicSummaryClient {
+    func hostedSummaryActive(schemaName: String) async -> Bool { false }
 }
 
 /// Bridges the processing transport's injected data-call API (its production implementation
@@ -80,6 +86,7 @@ actor TopicSummaryService {
         try Task.checkCancellation()
         let stamp = now(), settings = ConversationBuilder.JobSettings.forUse(.topics, defaults: defaults)
         let claim = UUID().uuidString
+        let hosted = await client.hostedSummaryActive(schemaName: "topic_summary")
         let input: (String, Int64, String, Int)? = try write { db in
             guard let row = try Row.fetchOne(db, sql: "SELECT * FROM thread WHERE id=?", arguments: [topic]) else { throw PeopleTopicsStore.EditError.notFound }
             if let started: Int64 = row["summary_started_at"], started > stamp - 1_200_000 { return nil }
@@ -110,8 +117,8 @@ actor TopicSummaryService {
             if automatic, let last: Int64 = row["summary_attempted_at"], stamp - last < Self.throttle { return nil }
             let attempts = (row["summary_attempt_fingerprint"] as String?) == fingerprint ? (row["summary_attempts"] as Int) : 0
             guard !automatic || attempts < ProcessingQueue.maxAttempts else { return nil }
-            guard try !SpendLedger.over(db, now: stamp, timeZone: .current, threshold: SpendThreshold(defaults: defaults).microUSD,
-                                       reserved: SpendHolds.inFlight(db)) else { throw Failure.allowance }
+            if !hosted, try SpendLedger.over(db, now: stamp, timeZone: .current, threshold: SpendThreshold(defaults: defaults).microUSD,
+                                             reserved: SpendHolds.inFlight(db)) { throw Failure.allowance }
             guard try RefreshInputs.purchase(db, item: "topic:\(topic)", fingerprint: fingerprint, now: stamp) else { return nil }
             try db.execute(sql: "UPDATE thread SET summary_claim=?,summary_started_at=?,summary_attempted_at=?,summary_attempt_fingerprint=?,summary_attempts=? WHERE id=?",
                            arguments: [claim, stamp, stamp, fingerprint, automatic ? attempts + 1 : 1, topic])
@@ -161,6 +168,7 @@ actor TopicSummaryService {
             // private, cancelled before the send, no key, offline) bought nothing. It is rolled back
             // rather than left as a counted call whose cost is never reported.
             let unsent = result == nil && (!sent || (paid?.error ?? error as? ProviderError) == .authentication
+                || HostedSummaryError.isUnsent(error)
                 || (error is URLError && ProcessingTransport.classify(error, cancelled: false) == .offline))
             try? write { db in
                 if unsent {

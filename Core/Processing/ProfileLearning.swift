@@ -408,6 +408,7 @@ actor ProfileLearningService {
         let model = AIPreferences.model(for: .people, defaults)
         guard cloudAllowed, let provider = AIModels.vendor(of: model) else { return false }
         let item = "profile:\(id)"
+        let hosted = await client.hostedSummaryActive(schemaName: "profile_facts")
         let claimed: Claimed? = try write { db in
             guard let job = try Row.fetchOne(db, sql: "SELECT * FROM profile_learning_job WHERE conversation_id=? AND state='queued'", arguments: [id]),
                   let current = try Int64.fetchOne(db, sql: "SELECT transcript_rev FROM conversation WHERE id=? AND state!='merged'", arguments: [id]) else { return nil }
@@ -426,8 +427,8 @@ actor ProfileLearningService {
                 try db.execute(sql: "UPDATE profile_learning_job SET state='skipped',updated_at=? WHERE conversation_id=?", arguments: [stamp, id])
                 return nil
             }
-            guard try !SpendLedger.over(db, now: stamp, timeZone: timeZone, threshold: SpendThreshold(defaults: defaults).microUSD,
-                                       reserved: SpendHolds.inFlight(db)) else { return nil }
+            if !hosted, try SpendLedger.over(db, now: stamp, timeZone: timeZone, threshold: SpendThreshold(defaults: defaults).microUSD,
+                                             reserved: SpendHolds.inFlight(db)) { return nil }
             let fingerprint = RefreshInputs.hash(model + "\nprofile-prompt-v\(ProfileExtractionContract.promptVersion)\n" + input.text)
             guard try RefreshInputs.purchase(db, item: item, fingerprint: fingerprint, now: stamp) else { return nil }
             try db.execute(sql: """
@@ -482,6 +483,7 @@ actor ProfileLearningService {
             // and charged the request, so it stays a counted attempt with unknown cost, as the recap queue's `.lost`;
             // otherwise repeated timeouts could buy the same read again and again.
             let unsent = (paid?.error ?? error as? ProviderError) == .authentication
+                || HostedSummaryError.isUnsent(error)
                 || (error is URLError && ProcessingTransport.classify(error, cancelled: false) == .offline)
             do {
                 try write { db in

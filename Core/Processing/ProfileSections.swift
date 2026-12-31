@@ -357,12 +357,13 @@ final class ProfileSummaryService: @unchecked Sendable {
         guard started else { return false }
         defer { _ = lock.withLock { inFlight.remove(id) } }
         let item = "profile-summary:\(id)", stamp = now()
+        let hosted = await client.hostedSummaryActive(schemaName: "profile_sections")
         let attempt: Int64?
         do {
             attempt = try write { db -> Int64? in
                 guard try ProfileSummaries.stored(db, person: id)?.hash != hash else { return nil }
-                guard try !SpendLedger.over(db, now: stamp, timeZone: timeZone, threshold: SpendThreshold(defaults: defaults).microUSD,
-                                           reserved: SpendHolds.inFlight(db)) else { return nil }
+                if !hosted, try SpendLedger.over(db, now: stamp, timeZone: timeZone, threshold: SpendThreshold(defaults: defaults).microUSD,
+                                                 reserved: SpendHolds.inFlight(db)) { return nil }
                 guard try RefreshInputs.purchase(db, item: item, fingerprint: hash, now: stamp) else { return nil }
                 try db.execute(sql: "INSERT INTO ask_attempt(provider,model,started_at,purpose) VALUES(?,?,?,'profile')", arguments: [provider.rawValue, model, stamp])
                 return db.lastInsertedRowID
@@ -391,6 +392,7 @@ final class ProfileSummaryService: @unchecked Sendable {
         } catch {
             let paid = error as? ProviderFailure
             let unsent = (paid?.error ?? error as? ProviderError) == .authentication
+                || HostedSummaryError.isUnsent(error)
                 || (error is URLError && ProcessingTransport.classify(error, cancelled: false) == .offline)
             try? write { db in
                 if unsent && result == nil {

@@ -90,7 +90,11 @@ struct PersonPage: View {
         guard let value = await ProfileSnapshot.load(model.profiles, person: personID, subject: subject) else { return }
         profile = value
         guard value.summary == nil, let database = model.store?.database else { return }
-        if summaries == nil { summaries = ProfileSummaryService(database: database) }
+        if summaries == nil {
+            let personal = CloudTopicSummaryClient()
+            summaries = ProfileSummaryService(database: database,
+                                              client: HostedSummaryRouter.wrap(personal, database: database, defaults: .standard))
+        }
         guard let summaries, await summaries.refresh(person: personID, name: subject.name, isPet: subject.isPet, isSelf: subject.isSelf,
                                                      facts: value.current, contact: value.contact) else { return }
         if let fresh = await ProfileSnapshot.load(model.profiles, person: personID, subject: subject) {

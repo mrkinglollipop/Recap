@@ -307,6 +307,7 @@ actor TopicGrouper {
         let settings = ConversationBuilder.JobSettings.forUse(.ideas, defaults: defaults)
         let model = settings.model
         let stamp = now(), threshold = SpendThreshold(defaults: defaults).microUSD
+        let hosted = await client.hostedSummaryActive(schemaName: schemaName)
         let prepared: Prepared<Context, Proposal> = try await database.queue.write { db in
             let payload = try input(db)
             let fingerprint = SHA256.hash(data: payload.data + payload.local + Data((system + model).utf8)).map { String(format: "%02x", $0) }.joined()
@@ -314,8 +315,8 @@ actor TopicGrouper {
                let cache = try? JSONDecoder().decode(Cache<Proposal>.self, from: data), cache.fingerprint == fingerprint {
                 return .cached(cache.proposal)
             }
-            guard try !SpendLedger.over(db, now: stamp, timeZone: .current, threshold: threshold,
-                                       reserved: SpendHolds.inFlight(db)) else { throw Failure.allowance }
+            if !hosted, try SpendLedger.over(db, now: stamp, timeZone: .current, threshold: threshold,
+                                             reserved: SpendHolds.inFlight(db)) { throw Failure.allowance }
             // Counted with the other small organizing calls (template ideas, Suggest Sections) under Summaries.
             try db.execute(sql: "INSERT INTO template_result_attempt(started_at,model,provider) VALUES(?,?,?)", arguments: [stamp, model, settings.provider])
             return .send(payload, fingerprint, db.lastInsertedRowID)
@@ -338,7 +339,7 @@ actor TopicGrouper {
         do { reply = try await client.summarize(request) } catch { failure = error }
         let paid = failure as? ProviderFailure
         let offline = (failure as? URLError).map { ProcessingTransport.classify($0, cancelled: false) == .offline } ?? false
-        let unsent = reply == nil && ((paid?.error ?? failure as? ProviderError) == .authentication || offline)
+        let unsent = reply == nil && ((paid?.error ?? failure as? ProviderError) == .authentication || failure.map(HostedSummaryError.isUnsent) == true || offline)
         let proposal = reply.flatMap { $0.outcome == .completed ? validate($0.json, payload) : nil }
         let ended = now()
         try? await database.queue.write { db in

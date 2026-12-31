@@ -303,6 +303,7 @@ actor TemplateResultService {
         }
         static func from(_ error: Error) -> Failure {
             if let failure = error as? Failure { return failure }
+            if let hosted = error as? HostedSummaryError { return .provider(hosted.message) }
             if error is URLError { return .network }
             let provider = (error as? ProviderFailure)?.error ?? (error as? ProviderError)
             switch provider {
@@ -414,14 +415,15 @@ actor TemplateResultService {
         let stamp = now(), settings = ConversationBuilder.JobSettings.current(defaults: defaults).firstRecapSettings
         let model = settings.model
         let item = "template:\(conversationID):\(template.uid)"
+        let hosted = await client.hostedSummaryActive(schemaName: "template_result")
         enum Claim { case saved(TemplateResultRecord), call(Input, Int64) }
         let claim: Claim = try write { db in
             guard try !RuleProcessingIntervals.conversation(db, id: conversationID).isKeptPrivate else { throw Failure.keptPrivate }
             guard let input = try Self.input(db, database: database, conversationID: conversationID, outline: template.outline) else { throw Failure.noTranscript }
             if !force, let saved = try TemplateResults.load(db, conversationID: conversationID, templateUID: template.uid),
                saved.fingerprint == input.fingerprint { return .saved(saved) }
-            guard try !SpendLedger.over(db, now: stamp, timeZone: .current, threshold: SpendThreshold(defaults: defaults).microUSD,
-                                       reserved: SpendHolds.inFlight(db)) else { throw Failure.allowance }
+            if !hosted, try SpendLedger.over(db, now: stamp, timeZone: .current, threshold: SpendThreshold(defaults: defaults).microUSD,
+                                             reserved: SpendHolds.inFlight(db)) { throw Failure.allowance }
             guard try RefreshInputs.purchase(db, item: item, fingerprint: input.purchaseFingerprint, now: stamp) else { throw Failure.repeated }
             try db.execute(sql: "INSERT INTO template_result_attempt(started_at,model,provider) VALUES(?,?,?)", arguments: [stamp, model, settings.provider])
             return .call(input, db.lastInsertedRowID)
@@ -471,6 +473,7 @@ actor TemplateResultService {
             // `.offline`: no connection, no host, DNS). A timeout or a dropped connection may come after Claude read and
             // charged the request, so it stays a counted attempt with unknown cost, as in ProfileLearning.
             let unsent = (paid?.error ?? error as? ProviderError) == .authentication
+                || HostedSummaryError.isUnsent(error)
                 || (error is URLError && ProcessingTransport.classify(error, cancelled: false) == .offline)
             try? write { db in
                 if unsent && result == nil {

@@ -389,14 +389,15 @@ actor TemplateIdeaDrafter {
         let settings = ConversationBuilder.JobSettings.forUse(.ideas, defaults: defaults)
         let model = settings.model
         let stamp = now(), threshold = SpendThreshold(defaults: defaults).microUSD
+        let hosted = await client.hostedSummaryActive(schemaName: "template_idea")
         let prepared: (String, String, Int64)?
         do {
             prepared = try await database.queue.write { db -> (String, String, Int64)? in
                 guard let data = try makeInput(db) else { return nil }
                 let fingerprint = SHA256.hash(data: data + Data((system + model).utf8)).map { String(format: "%02x", $0) }.joined()
                 if let cached = Self.cached(db, key: cacheKey, fingerprint: fingerprint) { throw Cached(draft: cached) }
-                guard try !SpendLedger.over(db, now: stamp, timeZone: .current, threshold: threshold,
-                                           reserved: SpendHolds.inFlight(db)) else { return nil }
+                if !hosted, try SpendLedger.over(db, now: stamp, timeZone: .current, threshold: threshold,
+                                                 reserved: SpendHolds.inFlight(db)) { return nil }
                 // Counted with the other template calls under Summaries.
                 try db.execute(sql: "INSERT INTO template_result_attempt(started_at,model,provider) VALUES(?,?,?)", arguments: [stamp, model, settings.provider])
                 return (String(decoding: data, as: UTF8.self), fingerprint, db.lastInsertedRowID)
@@ -419,6 +420,7 @@ actor TemplateIdeaDrafter {
         do { reply = try await client.summarize(request) } catch { failure = error }
         let paid = failure as? ProviderFailure
         let unsent = reply == nil && ((paid?.error ?? failure as? ProviderError) == .authentication
+            || failure.map(HostedSummaryError.isUnsent) == true
             || (failure is URLError && ProcessingTransport.classify(failure!, cancelled: false) == .offline))
         let draft = reply.flatMap { $0.outcome == .completed ? Self.validated($0.json, name: fallbackName, context: fallbackContext) : nil }
         let ended = now()

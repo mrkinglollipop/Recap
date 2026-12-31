@@ -130,11 +130,13 @@ final class AskStore {
                 if message.contains("credit balance") { return "The Claude account is out of credit." }
                 if message.contains("too long") || message.contains("context") { return "This question needs more than Claude can read at once. Ask about a shorter span." }
                 return "Recap sent a request Claude couldn't accept. This is a Recap problem, not your question."
+            case "hosted": return error.message.isEmpty ? nil : error.message
             case "": return error.message.isEmpty ? nil : "Something went wrong reaching Claude. Try again."
             default: return "Something went wrong reaching Claude. Try again."
             }
         }
         var modelLabel: String {
+            if engine == "hosted" { return "Recap Cloud" }
             if engine == "device" { return "On this iPhone" }
             guard let model = answeringModel else { return "Cloud model" }
             if let index = ClaudeAPI.models.firstIndex(of: model.components(separatedBy: "/").last ?? model) {
@@ -212,7 +214,7 @@ final class AskStore {
                        engine: String = "", attachments: [AskAttachment] = []) throws -> (threadID: Int64, exchangeID: Int64, exchangeUID: String) {
         try atomically(db) {
             let question = question.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !question.isEmpty, ["", "cloud", "device"].contains(engine) else { throw StoreError.invalidInput }
+            guard !question.isEmpty, ["", "cloud", "device", "hosted"].contains(engine) else { throw StoreError.invalidInput }
             let columns = try Self.columns(of: scope)
             let at = now()
             let uid = makeUID()
@@ -272,7 +274,7 @@ final class AskStore {
     @discardableResult
     func finishExchange(_ db: Database, exchangeID: Int64, exchangeUID: String, answer: String, sources: [Anchor], engine: String) throws -> Bool {
         try atomically(db) {
-            guard engine == "cloud" || engine == "device" else { throw StoreError.invalidInput }
+            guard ["cloud", "device", "hosted"].contains(engine) else { throw StoreError.invalidInput }
             try sources.forEach(Self.validateAnchor)
             guard let row = try Row.fetchOne(db, sql: "SELECT thread_id,state FROM ask_exchange WHERE id=? AND uid=?", arguments: [exchangeID, exchangeUID]),
                   row["state"] as String == "asking" else { return false }

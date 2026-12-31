@@ -45,8 +45,11 @@ struct AskPrompt {
     Combining also joins any conversations between the selected two; explain that after it is done.
     File tools only propose: create, rename and delete require a card tap. place_import accepts only attachment ids explicitly selected by the owner, including pasted transcripts; it does no cloud processing. Files already confirmed survive a cancellation. For code files not returned by the server, call save_file.
     """
+    /// `hostedAfter` keeps a Recap Cloud prompt to this phone's hosted exchanges started after joining:
+    /// questions asked before joining or in a chat begun with a personal key never travel to the hosted relay.
     func request(question: String, scope: AskStore.Scope, threadID: Int64?, excluding exchangeID: Int64? = nil,
-                 model: String = "x-ai/grok-4.7", screenHint: String = "", timeZone: TimeZone = .autoupdatingCurrent) throws -> AskWireRequest {
+                 model: String = "x-ai/grok-4.7", screenHint: String = "", timeZone: TimeZone = .autoupdatingCurrent,
+                 hostedAfter: Int64? = nil) throws -> AskWireRequest {
         try database.queue.read { db in
             // Only what the sql tool can read: no hidden-only tables and no coordinates (Audit 2 #19).
             let schema = try AskSQLSandbox.schema(db)
@@ -68,7 +71,10 @@ struct AskPrompt {
             var attachments: [AskAttachment] = []
             let store = AskStore(database: database)
             if let threadID {
-                for row in try Row.fetchAll(db, sql: "SELECT id,question,answer FROM ask_exchange WHERE thread_id=? ORDER BY asked_at,id", arguments: [threadID]) {
+                let historySQL = "SELECT id,question,answer FROM ask_exchange WHERE thread_id=?"
+                    + (hostedAfter == nil ? "" : " AND asked_at > ? AND engine='hosted'") + " ORDER BY asked_at,id"
+                let historyArguments: StatementArguments = hostedAfter.map { [threadID, $0] } ?? [threadID]
+                for row in try Row.fetchAll(db, sql: historySQL, arguments: historyArguments) {
                     let id: Int64 = row["id"]
                     if let exchangeID, id > exchangeID { continue }
                     let files = try store.attachments(db, exchangeID: id)
@@ -81,7 +87,10 @@ struct AskPrompt {
                         history += "\n\(action.kind) '\(action.title)': \(action.state)" + (action.detail.isEmpty ? "" : " · " + action.detail) + "\n"
                     }
                 }
-                for row in try Row.fetchAll(db, sql: "SELECT m.uid,m.title,m.kind FROM made_item m JOIN ask_exchange e ON e.id=m.exchange_id WHERE e.thread_id=? AND m.retained_until IS NULL ORDER BY m.created_at,m.id", arguments: [threadID]) {
+                let filesSQL = "SELECT m.uid,m.title,m.kind FROM made_item m JOIN ask_exchange e ON e.id=m.exchange_id WHERE e.thread_id=? AND m.retained_until IS NULL"
+                    + (hostedAfter == nil ? "" : " AND e.asked_at > ? AND e.engine='hosted'") + " ORDER BY m.created_at,m.id"
+                let filesArguments: StatementArguments = hostedAfter.map { [threadID, $0] } ?? [threadID]
+                for row in try Row.fetchAll(db, sql: filesSQL, arguments: filesArguments) {
                     history += "\nFile: \(row["uid"] as String) · \(row["title"] as String) · \(row["kind"] as String)"
                 }
             }

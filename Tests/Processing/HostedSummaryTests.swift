@@ -1,0 +1,280 @@
+import XCTest
+import GRDB
+@testable import Recap
+
+/// Hosted summary routing: every background summary writer uses summary jobs with the 400/24 h allowance
+/// while a membership is active, and keeps the existing personal-key path otherwise.
+final class HostedSummaryTests: XCTestCase {
+    private let configInfo: [String: Any] = [
+        "RecapHostedURL": "https://cloud.example.com",
+        "RecapHostedProcessingDisclosure": "Synthetic disclosure for this test.",
+        "RecapSignInWithApple": true
+    ]
+
+    private static let schema: ProviderJSON = .object([
+        "type": .string("object"), "additionalProperties": .bool(false),
+        "required": .array([.string("summary")]),
+        "properties": .object(["summary": .object(["type": .string("string")])])
+    ])
+
+    private func request(_ schemaName: String = "topic_summary", input: String = "Fixture input.", system: String = "Fixture system.") -> StructuredRequest {
+        StructuredRequest(model: "fixture-model", system: system, input: input, schemaName: schemaName, schema: Self.schema)
+    }
+
+    private func changedUsage(used: Int = 0, reset: Int64? = nil, stop: String? = nil, limit: [String: Any]? = nil) throws -> String {
+        var usage = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(FakeHostedServer.defaultUsageJSON.utf8)) as? [String: Any])
+        var summary = try XCTUnwrap(usage["summary"] as? [String: Any])
+        summary["used"] = used
+        summary["reset_at_ms"] = reset.map { $0 as Any } ?? NSNull()
+        usage["summary"] = summary
+        usage["stop_reason"] = stop.map { $0 as Any } ?? NSNull()
+        if let limit {
+            var limits = try XCTUnwrap(usage["request_limits"] as? [String: Any])
+            limits["summary"] = limit
+            usage["request_limits"] = limits
+        }
+        return String(decoding: try JSONSerialization.data(withJSONObject: usage, options: [.sortedKeys]), as: UTF8.self)
+    }
+
+    private final class Harness {
+        let config: HostedCloudConfiguration
+        let items = FakeArchiveSecItems()
+        let store: HostedCloudMembershipStore
+        let root: URL
+        let jobs: HostedJobStore
+        let server = FakeHostedServer()
+        let personal = RecordingSummaryClient()
+        let router: HostedSummaryRouter
+        init(info: [String: Any], active: Bool = true, joinedAt: Int64 = 0, now: @escaping () -> Int64 = { 1_800_000_000_000 },
+             onDeviceOnly: @escaping @Sendable () -> Bool = { false }) throws {
+            config = try XCTUnwrap(HostedCloudConfiguration(info: info))
+            store = HostedCloudMembershipStore(items: items)
+            try store.save(HostedCloudMembership(origin: config.origin,
+                session: AccountSession(token: "hosted-token", accountID: "fixture-account", appleUser: "fixture-user", created: true),
+                joinedAt: joinedAt, active: active))
+            root = FileManager.default.temporaryDirectory.appendingPathComponent("hosted-summary-\(UUID().uuidString)", isDirectory: true)
+            jobs = HostedJobStore(root: root)
+            let executor = HostedSummaryExecutor(configuration: config, membershipStore: store, jobStore: jobs, http: server,
+                                                 now: now, onDeviceOnly: onDeviceOnly, pollInterval: .milliseconds(5), timeout: .seconds(2))
+            router = HostedSummaryRouter(personal: personal, hosted: executor, configuration: config, membershipStore: store,
+                                         onDeviceOnly: onDeviceOnly)
+        }
+        deinit { try? FileManager.default.removeItem(at: root) }
+        func join(active: Bool = true, joinedAt: Int64 = 0) throws {
+            try store.save(HostedCloudMembership(origin: config.origin,
+                session: AccountSession(token: "hosted-token", accountID: "fixture-account", appleUser: "fixture-user", created: true),
+                joinedAt: joinedAt, active: active))
+        }
+    }
+
+    // MARK: - Routing
+
+    func testActiveMembershipSendsEachSummaryWriterKindAsAHostedSummaryJobWithoutPersonalClient() async throws {
+        let h = try Harness(info: configInfo, now: { 1_800_000_000_000 })
+        h.server.dayResult = #"{"summary":"Hosted fixture summary."}"#
+        let names = ["topic_summary", "profile_facts", "profile_sections", "template_result", "template_idea", "topic_groups"]
+        for (index, name) in names.enumerated() {
+            let result = try await h.router.summarize(request(name, input: "Fixture input \(index)."))
+            XCTAssertEqual(result.json?["summary"]?.string, "Hosted fixture summary.")
+        }
+        XCTAssertEqual(h.server.putKinds, Array(repeating: "summary", count: names.count))
+        XCTAssertEqual(h.server.ackOutcomes, Array(repeating: "applied", count: names.count))
+        XCTAssertTrue(h.personal.requests.isEmpty, "No summary writer may spend the person's own key while hosted is active")
+        let put = try XCTUnwrap(h.server.putRequests.first)
+        XCTAssertEqual(put.value(forHTTPHeaderField: "Authorization"), "Bearer hosted-token")
+        let envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(put.httpBody)) as? [String: Any])
+        XCTAssertEqual(envelope["kind"] as? String, "summary")
+        let requests = try XCTUnwrap(envelope["requests"] as? [[String: Any]])
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(Set(requests[0].keys), ["messages", "max_tokens", "response_format"])
+        XCTAssertEqual((requests[0]["messages"] as? [[String: Any]])?.compactMap { $0["role"] as? String }, ["system", "user"])
+        XCTAssertNil(requests[0]["reasoning_effort"])
+    }
+
+    func testTopicTidyAndInactiveMembershipKeepThePersonalKeyPath() async throws {
+        let h = try Harness(info: configInfo)
+        h.personal.result = StructuredResult(json: .object(["summary": .string("Personal")]), usage: ProviderUsage(),
+                                             cost: ProviderCost(microUSD: 1, source: .provider), responseID: nil, outcome: .completed)
+        _ = try await h.router.summarize(request("topic_tidy"))
+        XCTAssertEqual(h.personal.requests.count, 1)
+        XCTAssertTrue(h.server.putRequests.isEmpty, "Whole-library Topic Tidy is outside hosted v1")
+        try h.join(active: false)
+        _ = try await h.router.summarize(request("topic_summary"))
+        XCTAssertEqual(h.personal.requests.count, 2)
+        XCTAssertTrue(h.server.putRequests.isEmpty, "Leaving returns summary writers to the existing path")
+    }
+
+    func testFactoryKeepsOrdinaryBuildsUnchangedAndWrapsHostedBuilds() throws {
+        let fixture = try QueueFixture(onDisk: true)
+        let defaults = try AccountSettings(database: fixture.database)
+        let plain = RecordingSummaryClient()
+        let ordinary = HostedSummaryRouter.wrap(plain, database: fixture.database, defaults: defaults, info: [:])
+        XCTAssertTrue(ordinary is RecordingSummaryClient)
+        let root = try XCTUnwrap(fixture.database.storageRoot)
+        defer { try? FileManager.default.removeItem(at: root.appendingPathComponent("hosted-summary-jobs", isDirectory: true)) }
+        let hosted = HostedSummaryRouter.wrap(plain, database: fixture.database, defaults: defaults, info: configInfo)
+        XCTAssertTrue(hosted is HostedSummaryRouter)
+    }
+
+    // MARK: - Limits
+
+    func testPausedSummaryAllowanceUsesExistingWordingAndSendsNothing() async throws {
+        let reset: Int64 = 1_799_971_200_000
+        let h = try Harness(info: configInfo)
+        h.server.usageJSON = try changedUsage(used: 400, reset: reset)
+        do {
+            _ = try await h.router.summarize(request())
+            XCTFail("Expected paused summary allowance")
+        } catch let error as HostedSummaryError {
+            let notice = HostedCloudUsageNotice.paused(.summary, resetAt: reset)
+            XCTAssertEqual(error.message, "\(notice.title). \(notice.detail)")
+            XCTAssertTrue(error.unsent, "A paused allowance rolls the writer's attempt back")
+        }
+        XCTAssertTrue(h.server.putRequests.isEmpty)
+        XCTAssertTrue(h.personal.requests.isEmpty, "It never switches to the own paid key")
+    }
+
+    func testServerPauseAlsoSendsNothingAndRollsBack() async throws {
+        let h = try Harness(info: configInfo)
+        h.server.usageJSON = try changedUsage(stop: "spending-paused")
+        do {
+            _ = try await h.router.summarize(request())
+            XCTFail("Expected server pause")
+        } catch let error as HostedSummaryError {
+            let notice = HostedCloudUsageNotice.servicePaused()
+            XCTAssertEqual(error.message, "\(notice.title). \(notice.detail)")
+            XCTAssertTrue(error.unsent)
+        }
+        XCTAssertTrue(h.server.putRequests.isEmpty)
+        XCTAssertTrue(h.personal.requests.isEmpty)
+    }
+
+    // MARK: - Bounding to the summary caps
+
+    func testOversizedSummaryInputsAreBoundedToTheAdvertisedLimits() throws {
+        let limits = HostedCloudUsage.RequestLimit(maxBodyBytes: 1_000_000, maxPartBytes: 65_536, maxInputTokens: 1_500, maxOutputTokens: 1_000, maxParts: 1)
+        let conversations = (0..<200).map { index in ["id": String(index), "title": "Fixture topic \(index)", "summary": String(repeating: "fixture summary detail ", count: 30)] }
+        let conversationInput = try String(decoding: JSONSerialization.data(withJSONObject: ["topic": "Fixture", "conversations": conversations], options: [.sortedKeys]), as: UTF8.self)
+        let fittedConversations = try XCTUnwrap(HostedSummaryFitting.body(for: request("topic_summary", input: conversationInput), limits: limits))
+        let firstBody = try XCTUnwrap(JSONSerialization.jsonObject(with: fittedConversations) as? [String: Any])
+        XCTAssertEqual(firstBody["max_tokens"] as? Int, 1_000)
+        let userText = try XCTUnwrap((firstBody["messages"] as? [[String: Any]])?.last?["content"] as? String)
+        let parsed = try JSONSerialization.jsonObject(with: Data(userText.utf8)) as? [String: Any]
+        XCTAssertEqual(parsed?["topic"] as? String, "Fixture")
+        let kept = try XCTUnwrap(parsed?["conversations"] as? [[String: Any]])
+        XCTAssertFalse(kept.isEmpty); XCTAssertLessThan(kept.count, conversations.count)
+        XCTAssertLessThanOrEqual(fittedConversations.count, limits.maxPartBytes)
+
+        let topics = (0..<500).map { index in ["id": String(index), "title": "Fixture topic \(index)", "summary": String(repeating: "fixture summary detail ", count: 20)] }
+        let topicsInput = try String(decoding: JSONSerialization.data(withJSONObject: ["topics": topics], options: [.sortedKeys]), as: UTF8.self)
+        let fittedTopics = try XCTUnwrap(HostedSummaryFitting.body(for: request("topic_groups", input: topicsInput), limits: limits))
+        let topicsBody = try XCTUnwrap(JSONSerialization.jsonObject(with: fittedTopics) as? [String: Any])
+        let topicsText = try XCTUnwrap((topicsBody["messages"] as? [[String: Any]])?.last?["content"] as? String)
+        let parsedTopics = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(topicsText.utf8)) as? [String: Any])
+        let keptTopics = try XCTUnwrap(parsedTopics["topics"] as? [[String: Any]])
+        XCTAssertFalse(keptTopics.isEmpty); XCTAssertLessThan(keptTopics.count, topics.count)
+        XCTAssertTrue(keptTopics.allSatisfy { $0["summary"] == nil }, "Organize trims summaries before dropping topics")
+
+        let longText = String(repeating: "Fixture transcript line.\n", count: 2_000)
+        let fittedText = try XCTUnwrap(HostedSummaryFitting.body(for: request("template_result", input: longText), limits: limits))
+        let textBody = try XCTUnwrap(JSONSerialization.jsonObject(with: fittedText) as? [String: Any])
+        let textInput = try XCTUnwrap((textBody["messages"] as? [[String: Any]])?.last?["content"] as? String)
+        XCTAssertFalse(textInput.isEmpty); XCTAssertLessThan(textInput.count, longText.count)
+        XCTAssertLessThanOrEqual(fittedText.count, limits.maxPartBytes)
+    }
+
+    // MARK: - Duplicates and lost replies
+
+    func testLostAdmissionReplyRecoversTheSameHostedJobIdWithoutSendingTwice() async throws {
+        let h = try Harness(info: configInfo)
+        h.server.dayResult = #"{"summary":"Recovered hosted summary."}"#
+        h.server.putBehavior = .storeThenLoseReply
+        do {
+            _ = try await h.router.summarize(request())
+            XCTFail("A lost PUT reply is not a completed summary")
+        } catch let error as HostedSummaryError {
+            XCTAssertFalse(error.unsent, "The server may have admitted the job")
+        }
+        XCTAssertEqual(h.server.putIDs.count, 1)
+        let result = try await h.router.summarize(request())
+        XCTAssertEqual(result.json?["summary"]?.string, "Recovered hosted summary.")
+        XCTAssertEqual(h.server.putIDs.count, 1, "The same hosted job ID is followed, never resubmitted under a new one")
+        XCTAssertEqual(h.server.ackOutcomes, ["applied"])
+        XCTAssertTrue(h.personal.requests.isEmpty)
+    }
+
+    func testFailedHostedJobShowsPlainFailureAndIsNotReplacedAutomatically() async throws {
+        let h = try Harness(info: configInfo)
+        h.server.terminalFailure = "output-truncated"
+        do {
+            _ = try await h.router.summarize(request())
+            XCTFail("Expected failed job")
+        } catch let error as HostedSummaryError {
+            XCTAssertFalse(error.unsent)
+            XCTAssertTrue(error.message.contains("too long") || error.message.contains("Recap Cloud"))
+        }
+        XCTAssertEqual(h.server.putIDs.count, 1, "A failed unread summary is never replaced automatically")
+        XCTAssertTrue(h.personal.requests.isEmpty)
+    }
+
+    // MARK: - Writer integration
+
+    func testTopicSummaryWriterUsesHostedSummaryAndRollsBackWhenPaused() async throws {
+        let fixture = try QueueFixture()
+        let conversation = try fixture.conversation([("Cedar for the deck fixture", t0, t0 + 10_000)])
+        try fixture.extract(conversation, extraction(title: "Deck boards", gist: "Cedar costs $4,800", items: []))
+        let store = PeopleTopicsStore(database: fixture.database, now: { fixture.now })
+        let topic = try store.createTopic(title: "Deck")
+        let defaults = try AccountSettings(database: fixture.database)
+        defaults.set(ClaudeAPI.models[1], forKey: "processing.model.anthropic")
+        let h = try Harness(info: configInfo, now: { fixture.now })
+        h.server.dayResult = #"{"summary":"Hosted topic line."}"#
+        let service = TopicSummaryService(database: fixture.database, defaults: defaults, client: h.router, now: { fixture.now })
+        XCTAssertTrue(try await service.regenerate(topic: topic))
+        XCTAssertEqual(try store.topic(topic)?.summary, "Hosted topic line.")
+        XCTAssertEqual(h.server.putKinds, ["summary"])
+        XCTAssertTrue(h.personal.requests.isEmpty)
+
+        let paused = try Harness(info: configInfo, now: { fixture.now })
+        paused.server.usageJSON = try changedUsage(used: 400, reset: 1_799_971_200_000)
+        let pausedService = TopicSummaryService(database: fixture.database, defaults: defaults, client: paused.router, now: { fixture.now })
+        try fixture.database.queue.write { try $0.execute(sql: "UPDATE thread SET title='Deck changed' WHERE id=?", arguments: [topic]) }
+        do { _ = try await pausedService.regenerate(topic: topic); XCTFail("Expected paused summary") }
+        catch let error as HostedSummaryError { XCTAssertTrue(error.unsent) }
+        XCTAssertTrue(paused.server.putRequests.isEmpty)
+        XCTAssertTrue(paused.personal.requests.isEmpty)
+    }
+
+    func testTopicGrouperOrganizeRoutesToHostedSummary() async throws {
+        let fixture = try QueueFixture()
+        let store = PeopleTopicsStore(database: fixture.database, now: { fixture.now })
+        let titles = ["Seed starting", "Herb garden", "Planter boxes", "Orion charging", "Orion dashboard", "Model P roof rack", "Pottery class", "Glaze mixing", "Credit card payoff"]
+        var ids: [String: Int64] = [:]
+        for title in titles { ids[title] = try store.createTopic(title: title) }
+        let topics = titles.compactMap { ids[$0] }.map { String($0) }
+        let carTitles = ["Orion charging", "Orion dashboard", "Model P roof rack"]
+        let carTopics = carTitles.compactMap { ids[$0] }.map { String($0) }
+        let gardenTopics = topics.filter { !carTopics.contains($0) }
+        let reply: [String: Any] = ["groups": [["name": "Garden", "topics": gardenTopics], ["name": "Cars", "topics": carTopics]], "merge": []]
+        let h = try Harness(info: configInfo, now: { fixture.now })
+        h.server.dayResult = String(decoding: try JSONSerialization.data(withJSONObject: reply), as: UTF8.self)
+        let grouper = TopicGrouper(database: fixture.database, defaults: try AccountSettings(database: fixture.database),
+                                   client: h.router, now: { fixture.now })
+        let proposal = try await grouper.proposal()
+        XCTAssertEqual(h.server.putKinds, ["summary"])
+        XCTAssertEqual(Set(proposal.groups.flatMap(\.topics)), Set(topics.compactMap { Int64($0) }))
+        XCTAssertTrue(h.personal.requests.isEmpty)
+    }
+}
+
+final class RecordingSummaryClient: TopicSummaryClient, @unchecked Sendable {
+    var requests: [StructuredRequest] = []
+    var result = StructuredResult(json: .object(["summary": .string("Personal")]), usage: ProviderUsage(),
+                                  cost: ProviderCost(microUSD: 0, source: .priceTable), responseID: nil, outcome: .completed)
+    var error: Error?
+    func summarize(_ request: StructuredRequest) async throws -> StructuredResult {
+        requests.append(request)
+        if let error { throw error }
+        return result
+    }
+}

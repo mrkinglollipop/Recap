@@ -225,7 +225,8 @@ final class ProcessingRuntime {
          sendWindow: (@Sendable () async -> TimeInterval)? = nil) {
         SpendThreshold.settle(defaults: defaults, database: database)  // SO-F: No Limit for new installs only.
         topicSummaries = TopicSummaryService(database: database, defaults: defaults,
-            client: CloudTopicSummaryClient(keys: keys, http: TopicSummaryProcessingHTTP(http: http), defaults: defaults), now: now)
+            client: HostedSummaryRouter.wrap(CloudTopicSummaryClient(keys: keys, http: TopicSummaryProcessingHTTP(http: http), defaults: defaults),
+                                             database: database, defaults: defaults, now: now), now: now)
         // Related links follow their own model (AI › Other Uses), not the recap model.
         // `RelatedLinksService.refresh` checks its own vendor, the On-device only switch and the key.
         relatedLinks = RelatedLinksService(database: database, defaults: defaults, keys: keys,
@@ -238,9 +239,11 @@ final class ProcessingRuntime {
             ProfileLearningService.released && (ProcessingProvider(rawValue: (jobSettings?() ?? .current(defaults: defaults)).provider)?.hasAccounts ?? false)
         }
         profileLearning = ProfileLearningService(database: database, defaults: defaults,
-            client: CloudTopicSummaryClient(keys: keys, http: TopicSummaryProcessingHTTP(http: http), defaults: defaults), now: now, isEnabled: learnProfiles)
+            client: HostedSummaryRouter.wrap(CloudTopicSummaryClient(keys: keys, http: TopicSummaryProcessingHTTP(http: http), defaults: defaults),
+                                             database: database, defaults: defaults, now: now), now: now, isEnabled: learnProfiles)
         templateResults = TemplateResultService(database: database, defaults: defaults,
-            client: CloudTopicSummaryClient(keys: keys, http: TopicSummaryProcessingHTTP(http: http), defaults: defaults), now: now)
+            client: HostedSummaryRouter.wrap(CloudTopicSummaryClient(keys: keys, http: TopicSummaryProcessingHTTP(http: http), defaults: defaults),
+                                             database: database, defaults: defaults, now: now), now: now)
         TemplateResultServices.register(templateResults, for: database)
         let queue = ProcessingQueue(store: ProcessingStore(database: database, now: now), uploads: uploads, now: now, authorizeServerRecap: { db, entry in
             try ServerFirstRecapPolicy.allowsReceipt(entry, keys: keys)
