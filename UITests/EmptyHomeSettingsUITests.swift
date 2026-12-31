@@ -34,7 +34,7 @@ final class EmptyHomeSettingsUITests: XCTestCase {
     @MainActor private func freshStart(_ app: XCUIApplication) {
         app.terminate()
         app.launchArguments = ["-RecapSampleData", "NO", "-account.recordNow", "NO", "-processing.onDeviceOnly", "YES",
-                               "-RecapAppearance", "light", "-recaps.sidebarShown", "YES"]
+                               "-RecapAppearance", "light", "-recaps.sidebarShown", "YES", "-RecapTourNoAppleModel"]
         app.launch()
         dismissSystemAlerts()
         let start = app.buttons["Use Without an Account"].firstMatch
