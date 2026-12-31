@@ -246,7 +246,8 @@ def test_marked_routes_keep_the_existing_writer_guard(env):
     assert h.rows('SELECT count(*) FROM processing_upload') == [(0,)]
     assert h.rows('SELECT count(*) FROM processing_forget') == [(0,)]
 
-def test_marked_forget_purges_staged_chunks_before_complete(env):
+@pytest.mark.parametrize('whole', [True, False])
+def test_marked_forget_purges_staged_chunks_before_complete(env, whole):
     h, client, a = env
     enrolled(h, a)
     seg = uid()
@@ -267,7 +268,8 @@ def test_marked_forget_purges_staged_chunks_before_complete(env):
                   (scope, upload_id)) == [(1,)]
 
     forget = {'forgets': [{'forget_id': 'fr-staged', 'segment_uid': seg,
-                           'start_ms': meta['start_ms'], 'end_ms': meta['end_ms']}]}
+                           'start_ms': meta['start_ms'] if whole else meta['start_ms'] + 20,
+                           'end_ms': meta['end_ms'] if whole else meta['start_ms'] + 40}]}
     answer = client.post('/v1/processing/forgets', json=forget, headers=mheaders(a))
     assert answer.status_code == 200, answer.text
     assert answer.json()['forgets'] == [{'forget_id': 'fr-staged', 'state': 'done'}]
@@ -276,10 +278,11 @@ def test_marked_forget_purges_staged_chunks_before_complete(env):
                   (scope, upload_id)) == [(0,)]
     assert h.rows('SELECT count(*) FROM processing_purge WHERE account_id=?', (scope,)) == [(0,)]
     assert h.rows('SELECT whole,state FROM processing_forget WHERE account_id=? AND forget_id=?',
-                  (scope, 'fr-staged')) == [(1, 'done')]
+                  (scope, 'fr-staged')) == [(int(whole), 'done')]
 
     late = marked_complete(client, a, seg, upload_id)
-    assert (late.status_code, late.json()) == (409, {'error': 'segment-deleted'})
+    expected = (409, 'segment-deleted') if whole else (404, 'not-found')
+    assert (late.status_code, late.json()['error']) == expected
     assert not staged.exists()
 
 def test_marked_duplicate_begin_and_complete_summaries_carry_error_and_pause(env):
