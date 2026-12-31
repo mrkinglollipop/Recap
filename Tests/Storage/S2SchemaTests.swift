@@ -26,6 +26,7 @@ final class S2SchemaTests: XCTestCase {
         let path = folder.appendingPathComponent("recap.sqlite").path
         let before = try RecapDatabase(path: path, stopAfter: "srv3-hosted-audio")
         try before.queue.write { db in
+            XCTAssertFalse(try db.columns(in: "server_processing").contains { $0.name == "hosted_upload_conflicts" })
             try db.execute(sql: """
                 INSERT INTO segment(id,start_time) VALUES(1,100);
                 INSERT INTO server_processing(segment_id,state,updated_at,upload_id) VALUES(1,'uploading',1,'fixture-upload');

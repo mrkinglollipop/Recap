@@ -1181,6 +1181,9 @@ final class RecapDatabase {
         migrator.registerMigration(ServerProcessingSchema.migration) { try ServerProcessingSchema.migrate($0) }
         migrator.registerMigration(ServerProcessingSchema.enrollmentForgetMigration) { try ServerProcessingSchema.migrateEnrollmentForget($0) }
         migrator.registerMigration(HostedAudioStorage.migration, foreignKeyChecks: .immediate) { try HostedAudioStorage.migrate($0) }
+        migrator.registerMigration(HostedAudioStorage.uploadConflictMigration, foreignKeyChecks: .immediate) {
+            try HostedAudioStorage.migrateUploadConflicts($0)
+        }
         // LCL2: per recording segment, that Cloud could not be reached for some of its audio, so this iPhone
         // wrote it and Cloud gets it once it can be reached (OfflineCloudRetry). Phone-local bookkeeping:
         // a new empty table, no existing row is read or changed; it cascades with its segment.

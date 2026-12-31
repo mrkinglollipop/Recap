@@ -5,6 +5,7 @@ import GRDB
 /// Keep its destination independently of the segment row, which a Forget or restore may remove.
 enum HostedAudioStorage {
     static let migration = "srv3-hosted-audio"
+    static let uploadConflictMigration = "srv4-hosted-upload-conflicts"
 
     struct Destination: Equatable {
         let origin: String
@@ -21,7 +22,6 @@ enum HostedAudioStorage {
             ALTER TABLE server_processing ADD COLUMN hosted_origin TEXT;
             ALTER TABLE server_processing ADD COLUMN hosted_account TEXT;
             ALTER TABLE server_processing ADD COLUMN hosted_pause_reset INTEGER;
-            ALTER TABLE server_processing ADD COLUMN hosted_upload_conflicts INTEGER NOT NULL DEFAULT 0;
             CREATE TABLE hosted_audio_copy (
                 origin TEXT NOT NULL, account TEXT NOT NULL, segment_uid TEXT NOT NULL,
                 PRIMARY KEY (origin,account,segment_uid)
@@ -46,6 +46,12 @@ enum HostedAudioStorage {
                   FROM segment s JOIN hosted_audio_copy h ON h.segment_uid=s.uid WHERE s.id=new.segment_id;
             END;
             """)
+    }
+
+    static func migrateUploadConflicts(_ db: Database) throws {
+        // Earlier development builds may already have the additive column.
+        guard try !db.columns(in: "server_processing").contains(where: { $0.name == "hosted_upload_conflicts" }) else { return }
+        try db.execute(sql: "ALTER TABLE server_processing ADD COLUMN hosted_upload_conflicts INTEGER NOT NULL DEFAULT 0")
     }
 
     static func permits(_ db: Database, segment: Int64, joinedAt: Int64, fileEnd: Int64? = nil) throws -> Bool {
