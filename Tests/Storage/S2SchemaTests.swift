@@ -13,10 +13,32 @@ final class S2SchemaTests: XCTestCase {
         var validation: [String] = []
         let after = try RecapDatabase(path: path, onStatement: { sql in
             if sql.lowercased().contains("foreign_key_check") { validation.append(sql) }
-        }, stopAfter: "srv3-hosted-audio")
+        }, stopAfter: "srv4-hosted-upload-conflicts")
         defer { try? after.queue.close() }
         XCTAssertTrue(validation.isEmpty, "\(validation)")
         XCTAssertTrue(try after.queue.read { try $0.tableExists("hosted_audio_copy") })
+    }
+
+    func testHostedUploadCounterUpgradesPreviouslyMigratedLibrary() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let path = folder.appendingPathComponent("recap.sqlite").path
+        let before = try RecapDatabase(path: path, stopAfter: "srv3-hosted-audio")
+        try before.queue.write { db in
+            try db.execute(sql: """
+                INSERT INTO segment(id,start_time) VALUES(1,100);
+                INSERT INTO server_processing(segment_id,state,updated_at,upload_id) VALUES(1,'uploading',1,'fixture-upload');
+                """)
+        }
+        try before.queue.close()
+
+        let after = try RecapDatabase(path: path, stopAfter: "srv4-hosted-upload-conflicts")
+        defer { try? after.queue.close() }
+        try after.queue.read { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT hosted_upload_conflicts FROM server_processing WHERE segment_id=1"), 0)
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT upload_id FROM server_processing WHERE segment_id=1"), "fixture-upload")
+        }
     }
 
     // Exact SQL shipped by base 0a0bf9e under the short v1 identifier.
