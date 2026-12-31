@@ -3,6 +3,22 @@ import GRDB
 @testable import Recap
 
 final class S2SchemaTests: XCTestCase {
+    func testHostedAudioUpgradeDoesNotCheckForeignKeysAcrossTheLibrary() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let path = folder.appendingPathComponent("recap.sqlite").path
+        let before = try RecapDatabase(path: path, stopAfter: "srv2-enrollment-forget")
+        try before.queue.close()
+        var validation: [String] = []
+        let after = try RecapDatabase(path: path, onStatement: { sql in
+            if sql.lowercased().contains("foreign_key_check") { validation.append(sql) }
+        }, stopAfter: "srv3-hosted-audio")
+        defer { try? after.queue.close() }
+        XCTAssertTrue(validation.isEmpty, "\(validation)")
+        XCTAssertTrue(try after.queue.read { try $0.tableExists("hosted_audio_copy") })
+    }
+
     // Exact SQL shipped by base 0a0bf9e under the short v1 identifier.
     static let shippedV1SQL = """
                 CREATE TABLE segment (

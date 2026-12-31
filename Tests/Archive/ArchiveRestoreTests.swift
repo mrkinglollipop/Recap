@@ -406,6 +406,40 @@ import Combine
             XCTAssertTrue(FileManager.default.fileExists(atPath: f.root.appendingPathComponent("archive/restore/previous/recap.sqlite").path))
         }
     }
+    func testCutoverKeepsHostedDestinationsAndPendingForgetAcrossInterruption() async throws {
+        for interrupted in ["previous", "installed", "receipt"] {
+            let f = try Fixture(); defer { f.close() }
+            try f.source.restoreWrite { db in
+                try db.execute(sql: "INSERT INTO forgotten_range(segment_id,start_time,end_time) VALUES(42,100,200)")
+            }
+            try f.live.restoreWrite { db in
+                try db.execute(sql: """
+                    INSERT INTO hosted_audio_copy VALUES('https://cloud.example.com','hosted-fixture','segment-42');
+                    INSERT INTO hosted_audio_copy VALUES('https://cloud.example.com','hosted-fixture','missing-from-snapshot');
+                    INSERT INTO hosted_audio_forget VALUES('https://cloud.example.com','hosted-fixture','pending-id','missing-from-snapshot',300,400,1);
+                    """)
+            }
+            try f.snapshot(); await f.restore()
+            XCTAssertEqual(f.driver.phase, .readyToReopen)
+            try f.live.queue.close()
+            XCTAssertThrowsError(try ArchiveRestoreCutover.apply(root: f.root, session: f.session, afterStep: {
+                if $0 == interrupted { throw ArchiveRestoreError.changed }
+            }))
+            XCTAssertTrue(try ArchiveRestoreCutover.apply(root: f.root, session: f.session))
+            let restored = try RecapDatabase(path: f.root.appendingPathComponent("recap.sqlite").path)
+            defer { try? restored.queue.close() }
+            try restored.queue.write { db in
+                XCTAssertEqual(try String.fetchAll(db, sql: "SELECT segment_uid FROM hosted_audio_copy ORDER BY segment_uid"),
+                               ["missing-from-snapshot", "segment-42"])
+                XCTAssertEqual(try String.fetchAll(db, sql: "SELECT forget_id FROM hosted_audio_forget ORDER BY forget_id"),
+                               ["hosted-segment-42-100-200", "pending-id"])
+                XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT pending FROM hosted_audio_forget WHERE forget_id='pending-id'"), 1)
+                try db.execute(sql: "INSERT INTO forgotten_range(segment_id,start_time,end_time) VALUES(42,500,600)")
+                XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM hosted_audio_forget"), 3)
+            }
+        }
+    }
+
     func testCutoverQuarantinesOldAudioSoLaunchDoesNotImportItTwice() async throws {
         let f = try Fixture(); defer { f.close() }; try f.snapshot(); await f.restore()
         XCTAssertEqual(f.driver.phase, .readyToReopen, f.driver.failure ?? "")

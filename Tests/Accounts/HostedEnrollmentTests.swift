@@ -177,6 +177,16 @@ import XCTest
         XCTAssertEqual(f.model.session?.issuingOrigin, configuration.origin)
     }
 
+    func testHostedSetupNeverNeedsAnArchiveKeyOrRestore() async throws {
+        let f = try Fixture()
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
+        _ = try await f.model.joinHosted(code: "Fixture-Code", anchor: UIWindow(), configuration: configuration)
+        XCTAssertEqual(f.model.step, .profileDetails)
+        try f.model.saveProfile(name: "Fixture", color: "Cyan")
+        XCTAssertEqual(f.model.step, .ready)
+        XCTAssertNil(try f.db.queue.read { try String.fetchOne($0, sql: "SELECT account_key_id FROM profile WHERE id=1") })
+    }
+
     func testJoiningLiftsAutomaticOnDeviceOnlyButKeepsAManualChoice() async throws {
         let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
         for (stored, manual) in [(NSNumber(value: 2), false), (NSNumber(value: true), true)] {
