@@ -2268,15 +2268,17 @@ final class ProcessingQueue {
                   let material = try RollupInputBuilder.collect(db, key: job.target, timeZone: store.timeZone) else { return job.inputRev < rev }
             let template = job.kind == "day" ? try RecapTemplates.dayOutline(db, key: job.target) : nil
             let current = RollupInputBuilder.fingerprint(material, timeZone: store.timeZone, template: template)
-            if let stored = try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key=?",
-                                                arguments: ["rollup.fingerprint." + job.generation]),
-               stored == current { return false }
-            return RefreshInputs.hash(input) != current
+            let fingerprint = try rollupSourceFingerprint(db, generation: job.generation) ?? RefreshInputs.hash(input)
+            return fingerprint != current
         }
         guard job.desired, let id = Int64(job.target),
               let conv = try Row.fetchOne(db, sql: "SELECT state,transcript_rev FROM conversation WHERE id=?", arguments: [id]) else { return true }
         if (conv["state"] as String) == "merged" || job.inputRev < (conv["transcript_rev"] as Int64) { return true }
         return try citesForgotten(db, job)
+    }
+
+    private func rollupSourceFingerprint(_ db: Database, generation: String) throws -> String? {
+        try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key=?", arguments: ["rollup.fingerprint." + generation])
     }
 
     private func citesForgotten(_ db: Database, _ job: Job) throws -> Bool {
@@ -2397,6 +2399,8 @@ final class ProcessingQueue {
             let source = RollupInputBuilder.fingerprint(material, timeZone: store.timeZone, template: template)
             try db.execute(sql: "INSERT INTO setting(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                            arguments: ["rollup.fingerprint." + job.generation, source])
+        } else {
+            try db.execute(sql: "DELETE FROM setting WHERE key=?", arguments: ["rollup.fingerprint." + job.generation])
         }
         let map = String(decoding: try JSONEncoder().encode(chosenMaterial.refs), as: UTF8.self)
         var inputs = Inputs()
@@ -2488,7 +2492,8 @@ final class ProcessingQueue {
                 // Audit 2 #16: isObsolete just matched this request to the current input, so the
                 // week's current material is what was sent; keep its zone- and name-free identity.
                 let material = try job.kind == "week" ? RollupInputBuilder.collect(db, key: job.target, timeZone: store.timeZone) : nil
-                try RefreshInputs.saveBuilt(db, scope: job.target, run: run, fingerprint: RefreshInputs.hash(input),
+                let fingerprint = try rollupSourceFingerprint(db, generation: job.generation) ?? RefreshInputs.hash(input)
+                try RefreshInputs.saveBuilt(db, scope: job.target, run: run, fingerprint: fingerprint,
                                             content: material.map { RollupInputBuilder.contentFingerprint($0) })
             }
             try db.execute(sql: """

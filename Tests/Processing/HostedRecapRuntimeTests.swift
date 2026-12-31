@@ -575,6 +575,12 @@ import Security
             try String.fetchOne(db, sql: "SELECT body FROM summary WHERE scope='week' AND scope_key=?", arguments: ["2026-W46"])
         }
         XCTAssertTrue(try XCTUnwrap(summary).contains("A hosted week."))
+        fixture.now += 31 * 60_000
+        XCTAssertFalse(try scheduler.requestWeek("2026-W46"), "Finishing a compacted request must not forget its full-source fingerprint.")
+        try await fixture.database.queue.write { db in
+            try db.execute(sql: "UPDATE item SET text = text || ' updated' WHERE id=(SELECT min(id) FROM item)")
+        }
+        XCTAssertTrue(try scheduler.requestWeek("2026-W46"), "A real change to the underlying items still needs a new summary.")
     }
 
     func testHostedBatchRouteJobIsPickedBeforePersonalBatchFilter() async throws {
