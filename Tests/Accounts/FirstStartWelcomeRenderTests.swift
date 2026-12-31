@@ -91,7 +91,7 @@ import UIKit
             let cover = try await waitForPresented(from: host)
             let button = try XCTUnwrap(LiveAccessibility.elements(in: cover).first { $0.isButton && $0.label.contains("Use Without an Account") })
             XCTAssertTrue(button.object.accessibilityActivate())
-            await waitForDismissal(from: host)
+            try await waitForDismissal(from: host)
             XCTAssertNil(host.window?.rootViewController?.presentedViewController, "First start dismisses after choosing no account")
         }
         XCTAssertTrue(account.recordingWithoutSetup)
