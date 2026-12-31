@@ -305,16 +305,24 @@ def _claim(conn, ctx, upstream):
     # Equality is safe: every admitted part already has a hold. A lowered ceiling pauses dispatch too.
     if spent + held > ctx.config.hosted_budget_microusd:
         return None
-    row = conn.execute(
+    rows = conn.execute(
         'SELECT j.account_id,j.id,j.scope_id,p.part,p.request,s.ceiling_microusd,j.kind FROM hosted_job j '
         'JOIN hosted_job_part p ON p.account_id=j.account_id AND p.job_id=j.id '
         'JOIN hosted_spend_reservation s ON s.account_id=j.account_id AND s.feature=j.kind '
         "AND s.operation_id=j.id AND s.part=p.part WHERE j.state='queued' AND j.upstream=? "
         'AND p.request IS NOT NULL AND p.send_id IS NULL AND s.cost_microusd IS NULL '
-        'ORDER BY j.created_at,j.id,p.part LIMIT 1', (upstream.signature,),
-    ).fetchone()
-    if row is None:
+        'ORDER BY j.created_at,j.id,p.part', (upstream.signature,),
+    ).fetchall()
+    if not rows:
         return None
+    active = {account for (account,) in conn.execute(
+        "SELECT DISTINCT account_id FROM hosted_job WHERE state='sending'")}
+    row = next((candidate for candidate in rows if candidate[0] not in active), None)
+    if row is None:
+        waiting = {candidate[0] for candidate in rows}
+        if len(waiting) != 1:
+            return None  # every waiting tester already holds a send; let one finish first
+        row = rows[0]
     account, job, scope, part, request, ceiling, kind = row
     try:
         cipher = keys.account_key(conn, ctx.config, scope, create=False)
@@ -421,11 +429,33 @@ def tick(ctx, *, send=None):
     return True
 
 
-async def worker(ctx):
-    while True:
+async def _worker_loop(ctx, stop):
+    while not stop.is_set():
         try:
-            if await run_in_threadpool(tick, ctx):
-                continue
+            did = await run_in_threadpool(tick, ctx)
+        except asyncio.CancelledError:
+            raise
         except Exception as error:  # A committed send remains fenced; the receipt expires on the next pass.
             LOG.error('hosted relay pass failed: %s', type(error).__name__)
-        await asyncio.sleep(1)
+            did = False
+        if stop.is_set():
+            break
+        if did:
+            continue
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=1)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def worker(ctx):
+    """Up to the configured number of concurrent sends, each claiming and settling in its own transaction."""
+    count = max(1, int(getattr(ctx.config, 'hosted_concurrency', 3)))
+    stop = asyncio.Event()
+    loops = [asyncio.create_task(_worker_loop(ctx, stop), name=f'hosted-relay-{index + 1}')
+             for index in range(count)]
+    try:
+        await asyncio.wait(loops)  # cancellation stops new claims and lets in-flight sends finish
+    finally:
+        stop.set()
+        await asyncio.gather(*loops, return_exceptions=True)
