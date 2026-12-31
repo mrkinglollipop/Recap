@@ -35,7 +35,7 @@ actor HostedRecapRuntime {
     func owns(_ job: ProcessingQueue.Job) -> Bool {
         guard let membership = currentMembership(), membership.active,
               !onDeviceOnly(), job.desired, job.state == "queued",
-              ["extract", "day", "week"].contains(job.kind), job.reason != "ask", !job.route.hasPrefix("hosted:") else { return false }
+              ["extract", "day", "week"].contains(job.kind), job.reason != "ask" else { return false }
         do {
             guard try !queue.isKeptPrivate(job) else { return false }
             return try queue.store.database.queue.read { db in
@@ -47,7 +47,7 @@ actor HostedRecapRuntime {
     private static func eligible(_ db: Database, _ job: ProcessingQueue.Job, membership: HostedCloudMembership,
                                  queue: ProcessingQueue, onDeviceOnly: Bool) throws -> Bool {
         guard !onDeviceOnly, job.desired, ["extract", "day", "week"].contains(job.kind), job.reason != "ask",
-              !job.route.hasPrefix("hosted:"), try !queue.isKeptPrivate(db, job) else { return false }
+              try !queue.isKeptPrivate(db, job) else { return false }
         if job.kind == "extract" {
             guard let id = Int64(job.target),
                   let conv = try Row.fetchOne(db, sql: "SELECT state,start_time,transcript_rev FROM conversation WHERE id=?", arguments: [id]),
@@ -124,7 +124,18 @@ actor HostedRecapRuntime {
             let target = HostedJobTarget(key: "\(picked.kind):\(job.target)", version: job.generation)
             let stored = try await jobStore.prepare(scope: scope, target: target, kind: kind, body: envelope, id: hostedID)
             let progress = try await advance(stored, scope: scope, allowSubmit: true)
-            if progress == .pending { try? queue.scheduleHostedPoll(hostedID: hostedID, until: now() + pollDelay) }
+            switch progress {
+            case .pending:
+                try? queue.scheduleHostedPoll(hostedID: hostedID, until: now() + pollDelay)
+            case .replacement(let newID):
+                try? queue.rebindHosted(generation: job.generation, to: newID)
+                try? queue.scheduleHostedPoll(hostedID: newID, until: now() + pollDelay)
+            case .closed:
+                try? queue.clearHosted(hostedID: hostedID)
+            case .notFound:
+                try? queue.releaseUnsentHosted(generation: job.generation)
+                try? await jobStore.close(stored.id, scope: scope)
+            }
         } catch {
             lastFailure = "advance: \(error)"
             try? queue.scheduleHostedPoll(hostedID: hostedID, until: now() + pollDelay)
@@ -206,7 +217,7 @@ actor HostedRecapRuntime {
                 case .pending:
                     try? queue.scheduleHostedPoll(hostedID: id, until: now() + pollDelay)
                 case .closed:
-                    break
+                    try? queue.clearHosted(hostedID: id)
                 }
             } catch {
                 // Keep the same identity and bytes. A network error or interrupted wake only postpones lookup.

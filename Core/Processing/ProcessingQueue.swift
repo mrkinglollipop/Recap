@@ -465,7 +465,7 @@ final class ProcessingQueue {
         try store.database.queue.read { db in
             try Int64.fetchOne(db, sql: """
                 SELECT MIN(next_attempt_at) FROM job j
-                WHERE ? AND (state='queued' OR (state='sending' AND route LIKE 'hosted:%')) AND desired=1 AND next_attempt_at>?
+                WHERE ? AND (state='queued' OR (state='sending' AND EXISTS(SELECT 1 FROM setting s WHERE s.key='hosted.current.'||j.generation))) AND desired=1 AND next_attempt_at>?
                   AND kind IN ('extract','day','week')
                   AND NOT EXISTS(SELECT 1 FROM server_first_recap_handoff h WHERE h.generation=j.generation)
                 """, arguments: [includePhone, stamp])
@@ -607,8 +607,11 @@ final class ProcessingQueue {
                     guard let part = try prepare(db, jobID: id, stamp: stamp, gate: { true }, hosted: limits) else { return .rollback }
                     parts.append(part)
                 }
-                let route = "hosted:" + hostedID.uuidString.lowercased()
-                try db.execute(sql: "UPDATE job SET route=? WHERE generation=? AND part<=parts", arguments: [route, job.generation])
+                let hosted = hostedID.uuidString.lowercased()
+                try db.execute(sql: "INSERT INTO setting(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                               arguments: ["hosted.id." + hosted, job.generation])
+                try db.execute(sql: "INSERT INTO setting(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                               arguments: ["hosted.current." + job.generation, hosted])
                 for part in parts { try Self.markStaging(db, attempt: part.attemptID) }
                 result = (job, parts)
                 return .commit
@@ -832,13 +835,15 @@ final class ProcessingQueue {
     /// Rows claimed for one hosted job ID, for collection and crash recovery.
     func hostedSnapshot(hostedID: UUID) throws -> HostedQueueSnapshot? {
         try store.database.queue.read { db in
-            let rows = try Row.fetchAll(db, sql: "SELECT * FROM job WHERE route=? ORDER BY part", arguments: ["hosted:" + hostedID.uuidString.lowercased()])
+            guard let generation = try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key=?",
+                                                      arguments: ["hosted.id." + hostedID.uuidString.lowercased()]) else { return nil }
+            let rows = try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? AND part<=parts ORDER BY part", arguments: [generation])
             guard let first = rows.first else { return nil }
             let jobs = rows.map(Job.init)
             guard let kind: String = first["kind"], let target: String = first["target"] else { return nil }
             let bodies = jobs.compactMap(\.requestBody)
             guard !bodies.isEmpty, bodies.count == jobs.count else { return nil }
-            return HostedQueueSnapshot(generation: jobs[0].generation, kind: kind, target: target,
+            return HostedQueueSnapshot(generation: generation, kind: kind, target: target,
                                        inputRevision: jobs[0].inputRev, requestBodies: bodies)
         }
     }
@@ -848,9 +853,14 @@ final class ProcessingQueue {
     /// Pending hosted queue route IDs, for reconstructing a reservation after a kill before its file was written.
     func hostedRouteIDs() throws -> [(id: UUID, generation: String)] {
         try store.database.queue.read { db in
-            try Row.fetchAll(db, sql: "SELECT DISTINCT route, generation FROM job WHERE route LIKE 'hosted:%' AND state IN ('sending','received') ORDER BY generation").compactMap { row in
-                let route: String = row["route"], generation: String = row["generation"]
-                guard let id = UUID(uuidString: String(route.dropFirst("hosted:".count))) else { return nil }
+            try Row.fetchAll(db, sql: """
+                SELECT key, value FROM setting
+                WHERE key LIKE 'hosted.id.%'
+                  AND EXISTS(SELECT 1 FROM job j WHERE j.generation=setting.value AND j.state IN ('sending','received'))
+                ORDER BY value
+                """).compactMap { row in
+                let key: String = row["key"], generation: String = row["value"]
+                guard let id = UUID(uuidString: String(key.dropFirst("hosted.id.".count))) else { return nil }
                 return (id, generation)
             }
         }
@@ -858,7 +868,9 @@ final class ProcessingQueue {
 
     func hostedNeed(forHostedID id: UUID) throws -> (generation: String, need: HostedQueueNeed)? {
         try store.database.queue.read { db in
-            let jobs = try Row.fetchAll(db, sql: "SELECT * FROM job WHERE route=? ORDER BY part", arguments: ["hosted:" + id.uuidString.lowercased()]).map(Job.init)
+            guard let generation = try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key=?",
+                                                      arguments: ["hosted.id." + id.uuidString.lowercased()]) else { return nil }
+            let jobs = try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? AND part<=parts ORDER BY part", arguments: [generation]).map(Job.init)
             guard let first = jobs.first else { return nil }
             if jobs.allSatisfy({ $0.state == "done" }) { return (first.generation, .alreadyApplied) }
             if !first.desired || jobs.contains(where: { $0.state == "failed" || $0.state == "superseded" }) { return (first.generation, .obsolete) }
@@ -870,8 +882,21 @@ final class ProcessingQueue {
 
     func rebindHosted(generation: String, to hostedID: UUID) throws {
         try store.database.queue.write { db in
-            try db.execute(sql: "UPDATE job SET route=? WHERE generation=? AND part<=parts AND state IN ('sending','queued','received')",
-                           arguments: ["hosted:" + hostedID.uuidString.lowercased(), generation])
+            let hosted = hostedID.uuidString.lowercased()
+            try db.execute(sql: "DELETE FROM setting WHERE key LIKE 'hosted.id.%' AND value=?", arguments: [generation])
+            try db.execute(sql: "INSERT INTO setting(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                           arguments: ["hosted.id." + hosted, generation])
+            try db.execute(sql: "INSERT INTO setting(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                           arguments: ["hosted.current." + generation, hosted])
+        }
+    }
+
+    /// Remove the row-to-hosted-job mapping once the collector closes it.
+    func clearHosted(hostedID: UUID) throws {
+        try store.database.queue.write { db in
+            guard let generation = try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key=?",
+                                                      arguments: ["hosted.id." + hostedID.uuidString.lowercased()]) else { return }
+            try db.execute(sql: "DELETE FROM setting WHERE key IN (?,?)", arguments: ["hosted.id." + hostedID.uuidString.lowercased(), "hosted.current." + generation])
         }
     }
 
@@ -896,7 +921,8 @@ final class ProcessingQueue {
         let preparation: Preparation = try store.database.queue.write { db in
             let jobs = try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? AND part<=parts ORDER BY part", arguments: [generation]).map(Job.init)
             guard !jobs.isEmpty, jobs.count == parts.count,
-                  jobs.allSatisfy({ $0.route == "hosted:" + hostedID.uuidString.lowercased() }) else { return .invalid }
+                  try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key=?", arguments: ["hosted.current." + generation]) == hostedID.uuidString.lowercased()
+            else { return .invalid }
             if jobs.contains(where: { !$0.desired || $0.state == "superseded" }) {
                 try retire(db, generation: generation, at: stamp)
                 return .obsolete
@@ -958,8 +984,10 @@ final class ProcessingQueue {
     func scheduleHostedPoll(hostedID: UUID, until: Int64) throws {
         let stamp = now()
         try store.database.queue.write { db in
-            try db.execute(sql: "UPDATE job SET next_attempt_at=?, updated_at=? WHERE route=? AND state IN ('sending','received') AND desired=1",
-                           arguments: [until, stamp, "hosted:" + hostedID.uuidString.lowercased()])
+            guard let generation = try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key=?",
+                                                      arguments: ["hosted.id." + hostedID.uuidString.lowercased()]) else { return }
+            try db.execute(sql: "UPDATE job SET next_attempt_at=?, updated_at=? WHERE generation=? AND state IN ('sending','received') AND desired=1",
+                           arguments: [until, stamp, generation])
         }
     }
 
@@ -975,16 +1003,19 @@ final class ProcessingQueue {
     func releaseUnsentHosted(generation: String) throws {
         let stamp = now()
         try store.database.queue.write { db in
-            for job in try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? AND part<=parts AND state='sending' AND route LIKE 'hosted:%' ORDER BY part",
+            guard let hosted = try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key=?",
+                                                  arguments: ["hosted.current." + generation]) else { return }
+            for job in try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? AND part<=parts AND state='sending' ORDER BY part",
                                         arguments: [generation]).map(Job.init) {
                 for attempt in try Int64.fetchAll(db, sql: "SELECT id FROM job_attempt WHERE job_id=? AND ended_at IS NULL", arguments: [job.id]) {
                     try close(db, attempt, outcome: nil, fallback: "error", at: stamp)
                     try Self.closedUnsent(db, attempt)
                 }
                 try unsentPurchase(db, job: job)
-                try db.execute(sql: "UPDATE job SET state='queued', route='live', error=NULL, next_attempt_at=?, updated_at=? WHERE id=? AND state='sending'",
+                try db.execute(sql: "UPDATE job SET state='queued', error=NULL, next_attempt_at=?, updated_at=? WHERE id=? AND state='sending'",
                                arguments: [stamp, stamp, job.id])
             }
+            try db.execute(sql: "DELETE FROM setting WHERE key IN (?,?)", arguments: ["hosted.current." + generation, "hosted.id." + hosted])
         }
     }
 
@@ -1329,8 +1360,9 @@ final class ProcessingQueue {
             // Ids first, then a fresh read of each row: stopping one part retires its whole
             // generation, so a sibling's earlier snapshot would still say desired (fix 4, C1).
             for id in try Int64.fetchAll(db, sql: """
-                SELECT j.id FROM job j WHERE j.state='sending' AND j.route NOT LIKE 'hosted:%' AND NOT EXISTS(
-                    SELECT 1 FROM server_first_recap_handoff h WHERE h.generation=j.generation) ORDER BY j.id
+                SELECT j.id FROM job j WHERE j.state='sending'
+                  AND NOT EXISTS(SELECT 1 FROM setting s WHERE s.key='hosted.current.'||j.generation)
+                  AND NOT EXISTS(SELECT 1 FROM server_first_recap_handoff h WHERE h.generation=j.generation) ORDER BY j.id
                 """) {
                 guard let job = try Self.job(db, id: id), job.state == "sending" else { continue }
                 if try Self.stagedOnly(db, job: job) {
@@ -1359,7 +1391,8 @@ final class ProcessingQueue {
                 WHERE ended_at IS NULL AND id NOT IN (SELECT attempt_id FROM batch_member WHERE result_at IS NULL)
                   AND NOT EXISTS(SELECT 1 FROM job j JOIN server_first_recap_handoff h ON h.generation=j.generation
                                  WHERE j.id=job_attempt.job_id)
-                  AND NOT EXISTS(SELECT 1 FROM job j WHERE j.id=job_attempt.job_id AND j.route LIKE 'hosted:%')
+                  AND NOT EXISTS(SELECT 1 FROM job j WHERE j.id=job_attempt.job_id
+                                 AND EXISTS(SELECT 1 FROM setting s WHERE s.key='hosted.current.'||j.generation))
                 """, arguments: [stamp])
         }
         if let settings { try replaceGenerations(settings: settings) }
