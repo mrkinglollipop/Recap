@@ -11,6 +11,35 @@ final class OwnModelAskRoutingTests: XCTestCase {
         }
     }
 
+    func testOnDeviceOnlyOverridesThePersonalSelectionForAsk() async throws {
+        struct Device: AskDeviceEngine {
+            func respond(request: AskWireRequest, tools: [ProviderToolDefinition],
+                         call: @escaping @Sendable (ProviderToolCall) async throws -> String) async throws -> String {
+                "Fixture on-phone answer"
+            }
+        }
+        let fixture = try QueueFixture()
+        let defaults = try AccountSettings(database: fixture.database)
+        let selection = OwnModelSelection(defaults: defaults, items: FakeArchiveSecItems())
+        try selection.activate(endpoint: OwnModelEndpoint("https://desk.example.com"), model: .init(id: "fixture"), key: nil)
+        let client = OwnModelClient { _, _, _ in
+            XCTFail("On-Device Only must not reach the selected personal model")
+            throw OwnModelError.unreachable
+        }
+        let asks = AskStore(database: fixture.database)
+        let service = AskService(database: fixture.database, asks: asks, http: NeverCloud(), keys: FakeKeys(),
+                                 defaults: defaults, device: Device(), isOnDeviceOnly: { true },
+                                 ownModel: selection, ownModelClient: client)
+        let question = "A fixture on-device question"
+        let exchange = try service.start(question: question, scope: .everything, label: "")
+        guard case .answered = await service.run(exchange, question: question, scope: .everything) else {
+            return XCTFail("Expected the on-phone answer")
+        }
+        let row = try XCTUnwrap(asks.exchanges(threadID: exchange.threadID).last)
+        XCTAssertNil(row.ownModelSelection)
+        XCTAssertEqual(row.engine, "device")
+        XCTAssertTrue(row.answer.contains("Fixture on-phone answer"))
+    }
     func testOlderHostedAndDeviceRowsKeepTheirEngineWhenPersonalMarkIsAdded() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
