@@ -51,8 +51,7 @@ struct RecapApp: App {
     }
     private var normalRoot: some View {
             AskRoot(sample: RecapLaunch.sampleDay || SearchLaunch.sampleTerm != nil, recapSidebar: $recapSidebar)
-                .environment(\.hostedCloudSettings, HostedCloudModel.shared?.context)
-                .modifier(OptionalAccountGate())
+                .modifier(HostedAccountGate(context: HostedCloudModel.shared?.context))
                 .modifier(ContactsFirstAskModifier())
                 .modifier(ClaudeNoticeBanner())
                 .modifier(ColdLaunchRevealModifier())

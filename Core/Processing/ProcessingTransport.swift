@@ -440,8 +440,11 @@ actor ProcessingTransport {
         var picked: [ProcessingQueue.Job] = []
         // Every provider, not only those with a due job: Improve-only and batch-only work must not stay paused.
         for provider in ProcessingProvider.allCases { liftMissingKeyPause(provider) }
-        for job in try queue.due() where inFlight[job.id] == nil && (sends[job.id] ?? 0) < 3 {
+        for job in try queue.due(includeBatch: hostedRecaps != nil) where inFlight[job.id] == nil && (sends[job.id] ?? 0) < 3 {
             guard picked.count + inFlight.count < maxLive, let provider = ProcessingProvider(rawValue: job.provider) else { continue }
+            // Hosted eligibility comes before separating personal batch work from the live pick.
+            let hosted = if let hostedRecaps { await hostedRecaps.owns(job) } else { false }
+            if !hosted, job.route == "batch", !queue.batchRouteLive(provider) { continue }
             guard pauses.pause(provider: provider, model: job.model) == nil else { continue }
             if job.route == "batch" {
                 guard batchRoute < 2 else { continue }

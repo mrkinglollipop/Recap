@@ -369,6 +369,9 @@ final class ProcessingQueue {
     /// P9: true while a provider's batch route is unusable, so its jobs go live (2 at a time, `pick`).
     /// Each job follows its own provider's route, not Improve With's (`BatchRouteState.isUsable(for:)`).
     var batchRouteLive: (ProcessingProvider) -> Bool = { (_: ProcessingProvider) -> Bool in false }
+    /// True when the active hosted membership owns this job, so live hosted routing and personal
+    /// batch admission agree on the same boundary.
+    var isHostedOwned: ((Job) -> Bool)? = nil
     /// P9 (flow 10): true while month-to-date spend, plus the micro-USD reserved for batch lines
     /// still uncosted in submissions in flight (`SpendHolds.inFlight`, fix 2) and those already
     /// chosen in the same `prepareBatch`, is over the threshold; read inside `prepare`. A nil
@@ -436,7 +439,7 @@ final class ProcessingQueue {
     /// while the other model (first recap or improve) is Claude's and its batch route is usable. Every
     /// other job follows its own provider's route: a Claude first recap waits for Claude's batches
     /// while Improve With is ChatGPT.
-    func due() throws -> [Job] {
+    func due(includeBatch: Bool = false) throws -> [Job] {
         let stamp = now()
         let claudeLive: Bool = batchRouteLive(.anthropic), xaiLive: Bool = batchRouteLive(.xai)
         let openRouterLive: Bool = batchRouteLive(.openrouter)
@@ -445,7 +448,7 @@ final class ProcessingQueue {
                 SELECT j.* FROM job j LEFT JOIN conversation c ON j.kind='extract' AND c.id=CAST(j.target AS INTEGER)
                 WHERE j.kind IN ('extract','day','week') AND j.state='queued' AND j.desired=1 AND j.next_attempt_at<=?
                   AND NOT EXISTS(SELECT 1 FROM server_first_recap_handoff h WHERE h.generation=j.generation)
-                  AND (j.route='live' OR (j.route='batch' AND (CASE j.provider WHEN 'anthropic' THEN ? WHEN 'xai' THEN ? WHEN 'openrouter' THEN ? ELSE 1 END)))
+                  AND (j.route='live' OR ? OR (j.route='batch' AND (CASE j.provider WHEN 'anthropic' THEN ? WHEN 'xai' THEN ? WHEN 'openrouter' THEN ? ELSE 1 END)))
                   AND (NOT EXISTS(SELECT 1 FROM setting v WHERE v.key='cost1.voice_edit.' || j.generation) OR NOT EXISTS(
                     SELECT 1 FROM job_attempt a JOIN job v ON v.id=a.job_id
                     WHERE v.target=j.target AND v.generation!=j.generation AND v.kind='extract' AND EXISTS(SELECT 1 FROM setting mark WHERE mark.key='cost1.voice_edit.' || v.generation) AND a.started_at>?))
@@ -454,7 +457,7 @@ final class ProcessingQueue {
                   COALESCE(c.start_time,0) DESC,
                   CASE j.kind WHEN 'day' THEN 0 WHEN 'week' THEN 1 ELSE 2 END,
                   CASE WHEN j.kind!='extract' THEN j.target END DESC, j.target, j.part
-                """, arguments: [stamp, claudeLive, xaiLive, openRouterLive, stamp - 3_600_000]).map(Job.init)
+                """, arguments: [stamp, includeBatch ? 1 : 0, claudeLive, xaiLive, openRouterLive, stamp - 3_600_000]).map(Job.init)
         }
     }
 
@@ -778,13 +781,41 @@ final class ProcessingQueue {
     }
     private func refreshDisabledCalendar(_ db: Database, job: Job, at stamp: Int64) throws -> Bool {
         guard job.kind == "extract", let body = job.requestBody, try !calendarPermits(body) else { return false }
+        try retireDisabledCalendar(db, job: job, at: stamp)
+        return true
+    }
+
+    private func retireDisabledCalendar(_ db: Database, job: Job, at stamp: Int64) throws {
         try retire(db, generation: job.generation, at: stamp)
         try db.execute(sql: "UPDATE conversation SET transcript_rev=transcript_rev+1 WHERE id=?", arguments: [job.target])
         if let rev = try Int64.fetchOne(db, sql: "SELECT transcript_rev FROM conversation WHERE id=?", arguments: [job.target]) {
             let settings = ConversationBuilder.JobSettings(provider: job.provider, model: job.model, effort: job.effort)
             try ExtractionJobs.queue(db, target: job.target, rev: rev, reason: "stale", settings: settings, now: stamp)
         }
-        return true
+    }
+
+    /// Before replaying stored hosted bytes, retire calendar context if the owner has since turned Use Calendar off.
+    func retireDisabledCalendarHosted(hostedID: UUID) throws -> Bool {
+        let stamp = now()
+        return try store.database.queue.write { db in
+            guard let generation = try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key=?",
+                                                       arguments: ["hosted.id." + hostedID.uuidString.lowercased()]),
+                  let job = try Row.fetchOne(db, sql: "SELECT * FROM job WHERE generation=? AND part=1", arguments: [generation]).map(Job.init),
+                  job.kind == "extract", let body = job.requestBody, try !calendarPermits(body) else { return false }
+            try retireDisabledCalendar(db, job: job, at: stamp)
+            for row in try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? AND state='sending'", arguments: [generation]).map(Job.init) {
+                for attempt in try Int64.fetchAll(db, sql: "SELECT id FROM job_attempt WHERE job_id=? AND ended_at IS NULL", arguments: [row.id]) {
+                    try close(db, attempt, outcome: nil, fallback: "error", at: stamp)
+                    try Self.clearStaging(db, attempt: attempt)
+                }
+            }
+            try db.execute(sql: """
+                UPDATE job SET state='superseded', desired=0, request_body=NULL, source_map=NULL,
+                  response_body=NULL, output_cap=NULL, inputs_unknown=0, updated_at=?
+                WHERE generation=? AND state!='done' AND state!='superseded'
+                """, arguments: [stamp, generation])
+            return true
+        }
     }
     private static func hasCalendarLine(_ body: Data) -> Bool {
         guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return false }
@@ -3005,6 +3036,7 @@ extension ProcessingQueue {
         for generation in generations {
             var rows = try batchParts(db, generation)
             guard let first = rows.first else { continue }
+            if isHostedOwned?(first) == true { continue }
             if try blockUnresolvedFirstRecapPurchase(db, job: first, at: stamp) { continue }
             if firstRecapsOnly, try !ServerFirstRecapReference.isEligible(db, job: first) { continue }
             if firstRecapsOnly, try ServerFirstRecapPolicy.chosePhone(db, generation: generation) { continue }
