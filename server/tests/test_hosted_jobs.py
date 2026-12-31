@@ -182,7 +182,7 @@ def test_uncertain_send_never_replays_and_keeps_only_the_unresolved_hold(relay):
         assert _get(client, owner, job).json()['job']['error'] == 'send-unconfirmed'
         assert _usage(client, owner)['recap']['reserved'] == 0
     held, = h.rows('SELECT reserved_microusd FROM hosted_spend_total')[0]
-    assert held == 32968  # 32,768 max prompt tokens, plus 100 output tokens at twice the rate.
+    assert held == 318 + 131072 * 2  # byte-bound input tokens, plus the full server output cap at twice the rate.
 
 
 def test_deletion_during_send_erases_jobs_without_losing_known_cost(relay):
@@ -213,6 +213,7 @@ def test_invalid_client_provider_controls_are_never_admitted(relay):
     owner = _enroll(h)
     with h.client() as client:
         for bad in [{'model': 'not-ours'}, {'stream': True}, {'max_tokens': -1}, {'tools': []},
+                    {'reasoning_effort': 'max'},
                     {'messages': [{'role': 'user', 'content': [{'type': 'image'}]}]}]:
             response = _put(client, owner, _job_id(), _body(parts=[{**REQUEST, **bad}]))
             assert response.status_code == 422
@@ -270,10 +271,12 @@ def test_restart_after_process_loss_does_not_repeat_a_dispatched_part(relay):
         with pytest.raises(RuntimeError, match='synthetic process loss'):
             _tick(h, process_lost)
         assert _get(client, owner, job).json()['job']['state'] == 'sending'
+    from recap_server import hosted_jobs
+
     h = relay()
     with h.client() as client:
         assert not _tick(h, lambda *_: pytest.fail('dispatched part was sent a second time'))
-        h.clock.advance(10 * 60_000)
+        h.clock.advance(hosted_jobs.SEND_MS + 1)
         assert _get(client, owner, job).json()['job']['error'] == 'send-unconfirmed'
         assert _get(client, owner, job, '/result/1').status_code == 409
 
@@ -286,11 +289,13 @@ def test_upstream_wire_uses_only_configured_destination_model_and_key(relay):
     owner = _enroll(h)
     job = _job_id()
     seen = []
+    upstream = hosted_provider.configured(h.config)
 
     def fake_provider(request):
         seen.append(request)
         body = json.loads(request.content)
-        assert body == {'model': 'fixture-model', **REQUEST}
+        assert body == {'model': 'fixture-model', 'reasoning_effort': 'high', **REQUEST, 'max_tokens': 131072}
+        assert upstream.effort('recap') == 'high' and upstream.effort('summary') == 'low' and upstream.effort('ask') == 'low'
         assert str(request.url) == 'https://provider.example/v1/chat/completions'
         assert request.headers['Authorization'] == 'Bearer synthetic-secret-not-a-provider-key'
         return httpx.Response(200, json={'choices': [{'finish_reason': 'stop', 'message': {'content': 'fixture result'}}],
@@ -407,7 +412,7 @@ def test_provider_transport_does_not_follow_redirects_or_decode_compressed_repli
 
     h = relay()
     upstream = hosted_provider.configured(h.config)
-    wire, _ = hosted_provider.prepare(REQUEST, hosted_provider.LIMITS['recap'])
+    wire, _, _ = hosted_provider.prepare(REQUEST, hosted_provider.LIMITS['recap'])
     count = 0
 
     def upstream_response(_):
@@ -508,4 +513,183 @@ def test_success_without_billing_usage_keeps_cost_unresolved_not_zero(relay):
         assert client.post(f'{ROOT}/{job}/ack', headers=owner.headers, json={'outcome': 'applied'}).status_code == 204
         assert _usage(client, owner)['recap']['used'] == 1
     assert h.rows('SELECT cost_microusd FROM hosted_spend_reservation') == [(None,)]
-    assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(0, 32968)]
+    assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(0, 318 + 131072 * 2)]
+
+def test_real_extraction_sized_recap_fits_the_advertised_relay_limits(relay):
+    """A request matching the app's 120,000-token estimator and v48/v9 static prefix fits."""
+    h = relay()
+    owner = _enroll(h)
+    # Measured from ExtractionContract.swift and RecapNaming: 18,408-byte prompt, 3,203-byte schema.
+    # ExtractionInputBuilder splits at 120,000 estimated tokens at (UTF-8 bytes + 2) // 3.
+    system = 'S' * 18_408
+    schema = {'type': 'object', 'properties': {'recap': {'type': 'string', 'description': 'D' * 3_000}}}
+    prompt_and_schema = system + json.dumps(schema, separators=(',', ':'))
+    input_bytes = 359_000 - len(prompt_and_schema)
+    request = {
+        'messages': [{'role': 'system', 'content': system},
+                     {'role': 'user', 'content': 'T' * input_bytes}],
+        'response_format': {'type': 'json_schema', 'json_schema': {
+            'name': 'recap_extraction_v9', 'strict': True, 'schema': schema}},
+        'max_tokens': 16_000,
+    }
+    content = json.dumps({'kind': 'recap', 'requests': [request]}, separators=(',', ':')).encode()
+    assert 350_000 < len(content) < 400_000
+    with h.client() as client:
+        limits = _usage(client, owner)['request_limits']
+        assert limits['recap'] == {
+            'max_body_bytes': 1_000_000, 'max_part_bytes': 524288, 'max_input_tokens': 131072,
+            'max_output_tokens': 131072, 'max_parts': 64,
+        }
+        assert limits['summary']['max_output_tokens'] == 16384
+        job = _job_id()
+        response = _put(client, owner, job, content)
+        assert (response.status_code, response.json()['job']['state']) == (202, 'queued')
+        assert _usage(client, owner)['recap']['reserved'] == 1
+
+
+def test_relay_still_refuses_parts_over_its_input_and_output_caps(relay):
+    h = relay()
+    owner = _enroll(h)
+    with h.client() as client:
+        too_big = _body(parts=[{'messages': [{'role': 'user', 'content': 'x' * 393_000}]}])
+        assert _put(client, owner, _job_id(), too_big).status_code == 413
+        too_long = _body(parts=[{'messages': [{'role': 'user', 'content': 'prompt'}], 'max_tokens': 131_073}])
+        assert _put(client, owner, _job_id(), too_long).status_code == 422
+        assert _usage(client, owner)['recap']['reserved'] == 0
+
+
+def test_relay_adds_the_operator_reasoning_effort_and_lists_the_client_field_as_unsupported(relay, monkeypatch):
+    import httpx
+    from recap_server import hosted_provider
+
+    from dataclasses import replace
+
+    h = relay()
+    h.app.state.context.config = replace(h.config, hosted_recap_reasoning_effort='medium')
+    owner = _enroll(h)
+    job = _job_id()
+    captured = []
+
+    def fake_provider(request):
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            'choices': [{'finish_reason': 'stop', 'message': {'content': 'fixture result'}}],
+            'usage': {'prompt_tokens': 1, 'completion_tokens': 1},
+        })
+
+    with h.client() as client:
+        assert _put(client, owner, job, _body()).status_code == 202
+        assert _put(client, owner, _job_id(), _body(parts=[{
+            **REQUEST, 'reasoning_effort': 'max'}])).status_code == 422
+        upstream = hosted_provider.configured(h.app.state.context.config)
+        assert _tick(h, lambda upstream, raw: hosted_provider.send(
+            upstream, raw, transport=httpx.MockTransport(fake_provider)))
+    assert captured == [{'model': 'fixture-model', 'reasoning_effort': 'medium', **REQUEST, 'max_tokens': 131072}]
+
+
+def test_reasoning_effort_is_operator_configuration_and_rejects_unknown_values(monkeypatch):
+    from recap_server.config import Config
+
+    env = {'RECAP_DATA_DIR': '/synthetic/data'}
+    defaults = Config.from_env(env)
+    assert (defaults.hosted_recap_reasoning_effort, defaults.hosted_summary_reasoning_effort,
+            defaults.hosted_ask_reasoning_effort) == ('high', 'low', 'low')
+    for feature in ('recap', 'summary', 'ask'):
+        name = 'RECAP_HOSTED_' + feature.upper() + '_REASONING_EFFORT'
+        for value in ('none', 'low', 'medium', 'high', 'xhigh', 'max'):
+            assert getattr(Config.from_env({**env, name: value}), 'hosted_' + feature + '_reasoning_effort') == value
+        with pytest.raises(SystemExit):
+            Config.from_env({**env, name: 'ultra'})
+
+
+def test_long_answer_can_wait_without_exceeding_send_cap_or_dispatch_lease(relay, monkeypatch):
+    import httpx
+    from recap_server import hosted_provider
+
+    h = relay()
+    upstream = hosted_provider.configured(h.config)
+    wire, _, _ = hosted_provider.prepare(REQUEST, hosted_provider.LIMITS['recap'])
+    timeout = hosted_provider.http_timeout()
+    assert timeout.read == hosted_provider.SEND_SECONDS
+    assert hosted_provider.SEND_SECONDS >= 40 * 60
+    from recap_server import hosted_jobs
+    assert hosted_jobs.SEND_MS >= (hosted_provider.SEND_SECONDS + 5 * 60) * 1000
+    # Simulate the full forty-minute window without response bytes.
+    end = float(hosted_provider.SEND_SECONDS - 1)
+    times = iter([0.0, 0.0, end])
+    monkeypatch.setattr(hosted_provider.time, 'monotonic', lambda: next(times, end))
+
+    def slow_provider(_):
+        return httpx.Response(200, json={
+            'choices': [{'finish_reason': 'stop', 'message': {'content': 'long synthetic answer'}}],
+            'usage': {'prompt_tokens': 1, 'completion_tokens': 1},
+        })
+
+    reply = hosted_provider.send(upstream, wire, transport=httpx.MockTransport(slow_provider))
+    assert reply.content == 'long synthetic answer'
+    assert reply.error is None
+
+
+def test_digit_heavy_recap_reserves_spending_on_its_full_byte_bound(relay):
+    h = relay()
+    owner = _enroll(h)
+    request = {'messages': [{'role': 'user', 'content': '1 ' * 180_000}], 'max_tokens': 100}
+    with h.client() as client:
+        response = _put(client, owner, _job_id(), _body(parts=[request]))
+        assert (response.status_code, response.json()['job']['state']) == (202, 'queued')
+    # bytes/3 still admits the phone's 120k-token split, but a token is never smaller than a byte:
+    # reserve using the full UTF-8 content bytes plus message framing, not the 131072 token cap.
+    assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [
+        (0, 256 + len(b'1 ' * 180_000) + 32 + 131072 * 2)]
+
+
+def test_provider_length_cutoff_refunds_the_unit_and_reports_truncated(relay):
+    import httpx
+    from recap_server import hosted_provider
+
+    h = relay()
+    owner = _enroll(h)
+    job = _job_id()
+
+    def truncated(_request):
+        return httpx.Response(200, json={
+            'choices': [{'finish_reason': 'length', 'message': {'content': 'partial synthetic answer'}}],
+            'usage': {'prompt_tokens': 10, 'completion_tokens': 2},
+        })
+
+    with h.client() as client:
+        assert _put(client, owner, job, _body()).status_code == 202
+        assert _tick(h, lambda upstream, raw: hosted_provider.send(
+            upstream, raw, transport=httpx.MockTransport(truncated)))
+        receipt = _get(client, owner, job).json()['job']
+        assert (receipt['state'], receipt['error']) == ('failed', 'output-truncated')
+        assert _get(client, owner, job, '/result/1').json() == {'error': 'output-truncated'}
+        assert _usage(client, owner)['recap']['used'] == 0
+        assert _usage(client, owner)['recap']['reserved'] == 0
+    assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(14, 0)]
+
+def test_send_total_deadline_returns_unconfirmed_while_transport_read_stalls(relay, monkeypatch):
+    import threading
+    import httpx
+    from recap_server import hosted_provider
+
+    h = relay()
+    upstream = hosted_provider.configured(h.config)
+    wire, _, _ = hosted_provider.prepare(REQUEST, hosted_provider.LIMITS['recap'])
+    started, release = threading.Event(), threading.Event()
+
+    def stalled(_request):
+        started.set()
+        release.wait(5)
+        return httpx.Response(200, json={
+            'choices': [{'finish_reason': 'stop', 'message': {'content': 'thank you'}}],
+            'usage': {'prompt_tokens': 1, 'completion_tokens': 1},
+        })
+
+    monkeypatch.setattr(hosted_provider, 'SEND_SECONDS', 0.05)
+    try:
+        reply = hosted_provider.send(upstream, wire, transport=httpx.MockTransport(stalled))
+        assert reply.error == 'send-unconfirmed'
+        assert started.is_set()
+    finally:
+        release.set()
