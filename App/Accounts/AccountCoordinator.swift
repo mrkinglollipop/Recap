@@ -548,8 +548,10 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
     }
     private var onBundledServer = AccountConfiguration.usesBundledServer
     func resumeSetup() { recordingWithoutSetup = false; defaults.set(false, forKey: "account.recordNow") }
-    private func transport(for ending: AccountSession) -> any AccountTransport {
-        guard let origin = ending.issuingOrigin else { return transport }
+    private func transport(for ending: AccountSession) throws -> any AccountTransport {
+        let membership = try hostedMembership.read()
+        let legacyOrigin = membership?.session.token == ending.token ? membership?.origin : nil
+        guard let origin = ending.issuingOrigin ?? legacyOrigin else { return transport }
         return hostedTransport?(origin) ?? RecapAccountTransport(baseURL: origin)
     }
     func signOut() async {

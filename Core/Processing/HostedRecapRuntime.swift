@@ -211,9 +211,10 @@ actor HostedRecapRuntime {
         let membershipStore = self.membershipStore
         let onDeviceOnly = self.onDeviceOnly
         let queue = self.queue
-        let remote = HostedJobClient(configuration: configuration, http: http) { _ in
+        let remote = HostedJobClient(configuration: configuration, http: http) { job in
             // Recheck the privacy switch before every hosted network call, including a lost-reply recovery PUT.
             guard !onDeviceOnly(), let membership = (try? membershipStore.read()) ?? nil else { return nil }
+            guard try !queue.retireDisabledCalendarHosted(hostedID: job.id) else { return nil }
             return membership
         }
         let collector = HostedJobCollector(store: jobStore, remote: remote)

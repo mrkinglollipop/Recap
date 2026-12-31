@@ -802,8 +802,10 @@ final class ProcessingQueue {
             guard let generation = try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key=?",
                                                        arguments: ["hosted.id." + hostedID.uuidString.lowercased()]),
                   let job = try Row.fetchOne(db, sql: "SELECT * FROM job WHERE generation=? AND part=1", arguments: [generation]).map(Job.init),
-                  job.kind == "extract", let body = job.requestBody, Self.hasCalendarLine(Self.serverBody(body)),
-                  try !Self.settingEnabled(db, CalendarPreferences.enabledKey) else { return false }
+                  job.kind == "extract", try !Self.settingEnabled(db, CalendarPreferences.enabledKey) else { return false }
+            let bodies = try Data.fetchAll(db, sql: "SELECT request_body FROM job WHERE generation=? AND request_body IS NOT NULL",
+                                           arguments: [generation])
+            guard bodies.contains(where: { Self.hasCalendarLine(Self.serverBody($0)) }) else { return false }
             try retireDisabledCalendar(db, job: job, at: stamp)
             for row in try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? AND state='sending'", arguments: [generation]).map(Job.init) {
                 for attempt in try Int64.fetchAll(db, sql: "SELECT id FROM job_attempt WHERE job_id=? AND ended_at IS NULL", arguments: [row.id]) {
