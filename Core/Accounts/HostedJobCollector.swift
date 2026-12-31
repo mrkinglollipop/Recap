@@ -51,7 +51,11 @@ actor HostedJobCollector {
         switch receipt.state {
         case .queued, .sending, .uncertain:
             return try await need(job) == .obsolete ? discardPending(job) : .pending
-        case .failed, .acknowledged, .cancelled:
+        case .failed:
+            let reason = receipt.error
+            _ = try await close(job)
+            return .failed(reason)
+        case .acknowledged, .cancelled:
             return try await close(job)
         case .expired:
             if try await need(job) == .needed,
