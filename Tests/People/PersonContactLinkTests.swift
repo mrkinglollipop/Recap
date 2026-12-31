@@ -34,4 +34,37 @@ import GRDB
         XCTAssertEqual(stored, contact.link)
         withExtendedLifetime(subscription) {}
     }
+    func testLastQuickChoiceWinsAndFailedSaveLeavesCommittedChoiceVisible() async throws {
+        let database = try RecapDatabase(path: ":memory:")
+        try await database.queue.write { db in
+            try db.execute(sql: "INSERT INTO person(id,name) VALUES(2,'Fixture')")
+        }
+        let contact = PersonContactLink(personID: 2, database: database, contacts: ContactsSource(preference: { false }))
+        let final = expectation(description: "last choice committed")
+        let saved = contact.$link.dropFirst().sink { link in
+            if link.contactID == "fixture-last" { final.fulfill() }
+        }
+        contact.save(contactID: "fixture-first", pickedName: "First")
+        contact.unlink()
+        contact.save(contactID: "fixture-last", pickedName: "Last")
+        await fulfillment(of: [final], timeout: 5)
+        let last = try await database.queue.read { try PersonContactLinks.link($0, person: 2) }
+        XCTAssertEqual(last.contactID, "fixture-last")
+        XCTAssertEqual(contact.name, "Last")
+
+        try await database.queue.write { db in
+            try db.execute(sql: """
+                CREATE TRIGGER refuse_contact_edit BEFORE UPDATE OF contact_id ON person BEGIN
+                    SELECT RAISE(ABORT, 'fixture');
+                END;
+                """)
+        }
+        let failed = expectation(description: "failed edit reported")
+        let errors = contact.$saveFailed.sink { if $0 { failed.fulfill() } }
+        contact.unlink()
+        await fulfillment(of: [failed], timeout: 5)
+        XCTAssertEqual(contact.link, last)
+        XCTAssertEqual(contact.name, "Last")
+        withExtendedLifetime((saved, errors)) {}
+    }
 }
