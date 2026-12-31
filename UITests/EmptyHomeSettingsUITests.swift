@@ -68,11 +68,23 @@ final class EmptyHomeSettingsUITests: XCTestCase {
     }
 
     @MainActor private func closeSettings(_ app: XCUIApplication) -> Bool {
-        let close = app.buttons["Close"].firstMatch
-        guard close.waitForExistence(timeout: 6) else { return false }
-        close.tap()
         let importRow = app.descendants(matching: .any)["recaps.imports.empty"].firstMatch
-        return waitUntil(timeout: 15, condition: { importRow.exists })
+        func homeShown() -> Bool { importRow.exists && importRow.isHittable }
+        for _ in 0..<4 {
+            if homeShown() { return true }
+            let close = app.buttons["Close"].firstMatch
+            if close.exists && close.isHittable {
+                close.tap()
+                if waitUntil(timeout: 8, condition: homeShown) { return true }
+            }
+            let back = app.buttons["BackButton"].firstMatch
+            if back.exists && back.isHittable { back.tap() }
+            else if app.navigationBars.buttons.firstMatch.exists && app.navigationBars.buttons.firstMatch.isHittable {
+                app.navigationBars.buttons.firstMatch.tap()
+            } else { break }
+            usleep(400_000)
+        }
+        return waitUntil(timeout: 8, condition: homeShown)
     }
 
     @MainActor private func dismissSystemAlerts() {
