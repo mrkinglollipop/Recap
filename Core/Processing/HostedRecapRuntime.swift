@@ -31,7 +31,7 @@ actor HostedRecapRuntime {
     private let http: any AccountHTTPTransport
     private let now: () -> Int64
     private let onDeviceOnly: @Sendable () -> Bool
-    private let pollDelay: Int64 = 5_000
+    private let pollDelay: Int64 = 30_000
     private let retryDelay: Int64 = 60_000
     /// The last local refusal while preparing a test or diagnosing a submit; never contains content or credentials.
     private(set) var lastFailure: String?
@@ -114,7 +114,8 @@ actor HostedRecapRuntime {
         case .available, .near:
             break
         case .paused(let reset):
-            try? queue.deferHosted(generation: picked.generation, until: max(now() + retryDelay, reset ?? 0))
+            let until = min(max(now() + retryDelay, reset ?? 0), now() + 3_600_000)
+            try? queue.deferHosted(generation: picked.generation, until: until)
             return true
         case .unavailable, .servicePaused:
             try? queue.deferHosted(generation: picked.generation, until: now() + 5 * retryDelay)
@@ -156,10 +157,14 @@ actor HostedRecapRuntime {
                 try? queue.rebindHosted(generation: job.generation, to: newID)
                 try? queue.scheduleHostedPoll(hostedID: newID, until: now() + pollDelay)
             case .closed:
+                try? queue.settleClosedHosted(generation: job.generation)
                 try? queue.clearHosted(hostedID: hostedID)
             case .failed(let reason):
                 try? queue.failHosted(generation: job.generation, reason: reason ?? "hosted_failed")
                 try? queue.clearHosted(hostedID: hostedID)
+            case .refused(let status, let code):
+                await settleRefusal(generation: job.generation, hostedID: hostedID, storedID: stored.id, scope: scope,
+                                    status: status, code: code)
             case .notFound:
                 try? queue.releaseUnsentHosted(generation: job.generation)
                 try? await jobStore.close(stored.id, scope: scope)
@@ -200,18 +205,42 @@ actor HostedRecapRuntime {
         })
     }
 
+    /// A definite admission refusal did not create a server job. Too-large/invalid fails visibly;
+    /// limits, busy and sign-in refusals put the queue rows back with a delay for a fresh attempt.
+    private func settleRefusal(generation: String, hostedID: UUID, storedID: UUID, scope: HostedJobScope,
+                               status: Int, code: String?) async {
+        if status == 413 || status == 422 || code == "too-large" || code == "invalid" {
+            try? queue.failHosted(generation: generation, reason: code ?? "hosted_refused")
+            try? queue.clearHosted(hostedID: hostedID)
+            try? await jobStore.close(storedID, scope: scope)
+            return
+        }
+        try? queue.releaseUnsentHosted(generation: generation)
+        try? await jobStore.close(storedID, scope: scope)
+        let delay: Int64
+        switch (status, code) {
+        case (_, "busy"): delay = 60_000
+        case (_, "quota-exceeded"), (_, "spending-paused"), (_, "hosted-disabled"): delay = 15 * 60_000
+        case (409, "not-writer"), (401, _): delay = 3_600_000
+        default: delay = retryDelay
+        }
+        try? queue.deferHosted(generation: generation, until: now() + delay)
+    }
+
     /// At every wake, recover any reservation first, then follow its original ID. A per-job lock is implicit
     /// in this actor; a task cancelled by iOS stops before a new ID could ever be minted.
     func reconcile() async {
         guard let membership = currentMembership() else {
             // Hosted enrollment was deleted (or this build no longer points at it): give any local rows back
             // to the phone's ordinary path and close the device outbox. Nothing is sent hosted again.
+            try? queue.clearHostedWaits()
             for pending in (try? await jobStore.allPendingIDs()) ?? [] where !Task.isCancelled {
                 if let route = try? queue.hostedNeed(forHostedID: pending.id) { try? queue.releaseUnsentHosted(generation: route.generation) }
                 try? await jobStore.close(pending.id, scope: pending.scope)
             }
             return
         }
+        if !membership.active || onDeviceOnly() { try? queue.clearHostedWaits() }
         if onDeviceOnly() { return }
         let scope = HostedJobScope(origin: membership.origin, accountID: membership.session.accountID)
         let pendingNow = (try? await jobStore.pendingIDs(scope: scope)) ?? []
@@ -276,10 +305,14 @@ actor HostedRecapRuntime {
                 case .pending:
                     try? queue.scheduleHostedPoll(hostedID: id, until: now() + pollDelay)
                 case .closed:
+                    try? queue.settleClosedHosted(generation: route.generation)
                     try? queue.clearHosted(hostedID: id)
                 case .failed(let reason):
                     try? queue.failHosted(generation: route.generation, reason: reason ?? "hosted_failed")
                     try? queue.clearHosted(hostedID: id)
+                case .refused(let status, let code):
+                    await settleRefusal(generation: route.generation, hostedID: id, storedID: id, scope: scope,
+                                        status: status, code: code)
                 }
             } catch {
                 // Keep the same identity and bytes. A network error or interrupted wake only postpones lookup.

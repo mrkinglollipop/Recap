@@ -282,7 +282,7 @@ actor ProcessingTransport {
                 // selection (R53): nothing queued under an older choice is picked.
                 if let settings { try queue.replaceGenerations(settings: settings) }
                 try scheduler?.pass()
-                let picked = try pick(excluding: sends)
+                let picked = try await pick(excluding: sends)
                 if picked.isEmpty { break }
                 for job in picked { sends[job.id, default: 0] += 1 }
                 try await withThrowingTaskGroup(of: Void.self) { group in
@@ -435,17 +435,17 @@ actor ProcessingTransport {
         try LocalExtractorRunner.redoSweep(database: queue.store.database, settings: settings(), now: now(), budget: reviveBudget)
     }
 
-    private func pick(excluding sends: [Int64: Int]) throws -> [ProcessingQueue.Job] {
+    private func pick(excluding sends: [Int64: Int]) async throws -> [ProcessingQueue.Job] {
         var batchRoute = 0
         var picked: [ProcessingQueue.Job] = []
         // Every provider, not only those with a due job: Improve-only and batch-only work must not stay paused.
         for provider in ProcessingProvider.allCases { liftMissingKeyPause(provider) }
         for job in try queue.due(includeBatch: hostedRecaps != nil) where inFlight[job.id] == nil && (sends[job.id] ?? 0) < 3 {
             guard picked.count + inFlight.count < maxLive, let provider = ProcessingProvider(rawValue: job.provider) else { continue }
-            // Hosted eligibility comes before separating personal batch work from the live pick.
+            // Hosted eligibility comes before the personal batch/live split and before personal provider pauses.
             let hosted = if let hostedRecaps { await hostedRecaps.owns(job) } else { false }
             if !hosted, job.route == "batch", !queue.batchRouteLive(provider) { continue }
-            guard pauses.pause(provider: provider, model: job.model) == nil else { continue }
+            if !hosted, pauses.pause(provider: provider, model: job.model) != nil { continue }
             if job.route == "batch" {
                 guard batchRoute < 2 else { continue }
                 batchRoute += 1

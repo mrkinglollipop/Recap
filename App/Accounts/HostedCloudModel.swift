@@ -78,6 +78,7 @@ import Combine
                 } catch {
                     throw error
                 }
-            }, finished: { [weak self] in self?.reload() })
+            }, finished: { [weak self] in self?.reload() },
+               onDeviceOnlyAfterJoin: { [weak account] in account?.onDeviceOnlyEnabled() ?? false })
     }
 }

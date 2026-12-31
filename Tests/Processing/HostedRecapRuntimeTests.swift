@@ -346,6 +346,216 @@ import GRDB
         XCTAssertTrue(mappings.isEmpty)
     }
 
+    func testDefiniteAdmissionRefusalRequeuesWithDelayAndTooLargeFailsVisibly() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+        try sandbox.join(joinedAt: t0 - 1_000)
+        let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+        server.putRefusal = (503, "busy")
+        _ = await sandbox.runtime.submit(job, settings: { fixture.settings })
+        var rows = try fixture.jobs(conversation)
+        XCTAssertEqual(rows.map(\.state), ["queued"])
+        XCTAssertEqual(rows.map(\.requestBody), [nil])
+        let retryAt = try XCTUnwrap(rows.first?.nextAttemptAt)
+        XCTAssertGreaterThan(retryAt, fixture.now)
+        let membership = try XCTUnwrap(try sandbox.membership.read())
+        let scope = HostedJobScope(origin: sandbox.configuration.origin, accountID: membership.session.accountID)
+        let pending = try await sandbox.jobs.pendingIDs(scope: scope)
+        XCTAssertTrue(pending.isEmpty, "A refused admission closes the failed hosted ID.")
+
+        fixture.now = retryAt + 1
+        let retryJob = try XCTUnwrap(rows.first)
+        server.putRefusal = (413, "too-large")
+        _ = await sandbox.runtime.submit(retryJob, settings: { fixture.settings })
+        rows = try fixture.jobs(conversation)
+        XCTAssertEqual(rows.map(\.state), ["failed"])
+        XCTAssertEqual(rows.map(\.error), ["too-large"])
+    }
+
+    func testHostedRecapRunsWhenPersonalProviderIsPausedForAMissingKey() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+        try sandbox.join(joinedAt: t0 - 1_000)
+        if let provider = ProcessingProvider(rawValue: fixture.settings.provider) {
+            fixture.pauses.pauseProviderForMissingKey(provider)
+        }
+        let processing = FakeProcessingHTTP { _, _ in XCTFail("A hosted recap must not touch the personal path"); return (Data(), 500, [:]) }
+        let transport = ProcessingTransport(queue: fixture.queue, http: processing, keys: NoProviderKeys(), pauses: fixture.pauses,
+                                            isOnDeviceOnly: { false }, now: { fixture.now }, hostedRecaps: sandbox.runtime)
+        try await transport.launch()
+        XCTAssertEqual(server.putIDs.count, 1)
+        XCTAssertTrue(processing.uploads.isEmpty)
+    }
+
+    func testPausedUsageCapsHostedDelayAtOneHourAndLeavingClearsIt() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+        try sandbox.join(joinedAt: t0 - 1_000)
+        var usage = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(FakeHostedServer.defaultUsageJSON.utf8)) as? [String: Any])
+        var recap = try XCTUnwrap(usage["recap"] as? [String: Any])
+        recap["used"] = 300
+        recap["reset_at_ms"] = 1_800_000_000_000
+        usage["recap"] = recap
+        server.usageJSON = String(decoding: try JSONSerialization.data(withJSONObject: usage, options: [.sortedKeys]), as: UTF8.self)
+        let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+        _ = await sandbox.runtime.submit(job, settings: { fixture.settings })
+        var rows = try fixture.jobs(conversation)
+        XCTAssertEqual(rows.map(\.state), ["queued"])
+        let retryAt = try XCTUnwrap(rows.first?.nextAttemptAt)
+        XCTAssertGreaterThan(retryAt, fixture.now)
+        XCTAssertLessThanOrEqual(retryAt, fixture.now + 3_600_000, "A lifted limit is noticed within an hour.")
+
+        try fixture.queue.deferHosted(generation: job.generation, until: fixture.now + 30 * 86_400_000)
+        let membership = try XCTUnwrap(try sandbox.membership.read())
+        try sandbox.membership.save(HostedCloudMembership(origin: membership.origin, session: membership.session,
+                                                          joinedAt: membership.joinedAt, active: false))
+        await sandbox.runtime.reconcile()
+        rows = try fixture.jobs(conversation)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(rows.first?.nextAttemptAt), fixture.now, "Leaving clears a hosted wait.")
+    }
+
+    func testReleasingOrFailingAHostedJobClearsHostedWireFields() async throws {
+        let fixture = try QueueFixture()
+        let sandbox = try Sandbox(fixture: fixture, server: FakeHostedServer())
+        let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+        let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+        let limit = HostedCloudUsage.RequestLimit(maxBodyBytes: 1_000_000, maxPartBytes: 524_288,
+                                                  maxInputTokens: 131_072, maxOutputTokens: 65_536, maxParts: 64)
+        _ = try XCTUnwrap(try fixture.queue.prepareHosted(job, limits: limit, hostedID: UUID(), gate: { _ in true }))
+        try fixture.queue.releaseUnsentHosted(generation: job.generation)
+        var rows = try fixture.rows("SELECT state,request_body,source_map,output_cap FROM job WHERE target=?", [String(conversation)])
+        XCTAssertEqual(rows.first?["state"] as String?, "queued")
+        XCTAssertNil(rows.first?["request_body"] as Data?)
+        XCTAssertNil(rows.first?["source_map"] as String?)
+        XCTAssertNil(rows.first?["output_cap"] as Int?)
+        let again = try XCTUnwrap(try fixture.jobs(conversation).first)
+        _ = try XCTUnwrap(try fixture.queue.prepareHosted(again, limits: limit, hostedID: UUID(), gate: { _ in true }))
+        try fixture.queue.failHosted(generation: job.generation, reason: "fixture")
+        rows = try fixture.rows("SELECT state,request_body,source_map,output_cap FROM job WHERE target=?", [String(conversation)])
+        XCTAssertEqual(rows.first?["state"] as String?, "failed")
+        XCTAssertNil(rows.first?["request_body"] as Data?)
+        XCTAssertNil(rows.first?["source_map"] as String?)
+        XCTAssertNil(rows.first?["output_cap"] as Int?)
+        _ = sandbox
+    }
+
+    func testClosedHostedJobRequeuesExpiredRequestAndRetiresObsoleteRows() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+        try sandbox.join(joinedAt: t0 - 1_000)
+        let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+        server.terminalExpired = "request-expired"
+        _ = await sandbox.runtime.submit(job, settings: { fixture.settings })
+        await sandbox.runtime.reconcile()
+        var rows = try fixture.jobs(conversation)
+        XCTAssertEqual(rows.map(\.state), ["queued"])
+        XCTAssertEqual(rows.map(\.requestBody), [nil])
+
+        let fixture2 = try QueueFixture()
+        let server2 = FakeHostedServer()
+        let sandbox2 = try Sandbox(fixture: fixture2, server: server2)
+        let conversation2 = try fixture2.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+        try sandbox2.join(joinedAt: t0 - 1_000)
+        let job2 = try XCTUnwrap(try fixture2.jobs(conversation2).first)
+        _ = await sandbox2.runtime.submit(job2, settings: { fixture2.settings })
+        try await fixture2.database.queue.write { db in
+            try db.execute(sql: "UPDATE conversation SET transcript_rev=transcript_rev+1 WHERE id=?", arguments: [conversation2])
+        }
+        await sandbox2.runtime.reconcile()
+        rows = try fixture2.jobs(conversation2)
+        XCTAssertEqual(rows.map(\.state), ["superseded"])
+    }
+
+    func testKeychainReadErrorKeepsHostedOwnershipAndDoesNotReleaseJobs() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        let first = try fixture.conversation([("The first hosted talk", t0, t0 + 5_000)])
+        let queued = try fixture.conversation([("A later hosted talk", t0 + 10_000, t0 + 15_000)])
+        try sandbox.join(joinedAt: t0 - 1_000)
+        let sent = try XCTUnwrap(try fixture.jobs(first).first)
+        _ = await sandbox.runtime.submit(sent, settings: { fixture.settings })
+        XCTAssertEqual(server.putIDs.count, 1)
+        sandbox.items.statuses["copyMatching"] = Array(repeating: errSecInteractionNotAllowed, count: 20)
+        let waiting = try XCTUnwrap(try fixture.jobs(queued).first)
+        let owned = await sandbox.runtime.owns(waiting)
+        XCTAssertTrue(owned, "A locked Keychain is not proof the hosted membership was deleted.")
+        let handled = await sandbox.runtime.submit(waiting, settings: { fixture.settings })
+        XCTAssertTrue(handled)
+        XCTAssertEqual(server.putIDs.count, 1, "No new hosted request is sent while membership cannot be read.")
+        let deferred = try XCTUnwrap(try fixture.jobs(queued).first)
+        XCTAssertEqual(deferred.state, "queued")
+        XCTAssertGreaterThan(deferred.nextAttemptAt, fixture.now)
+        await sandbox.runtime.reconcile()
+        let stillSent = try XCTUnwrap(try fixture.jobs(first).first)
+        XCTAssertEqual(stillSent.state, "sending", "Reconcile must not hand a hosted job back on a Keychain read error.")
+        let pending = try await sandbox.jobs.allPendingIDs()
+        XCTAssertEqual(pending.count, 1)
+    }
+
+    func testBuildWithoutHostedAddressReturnsPreparedHostedJobToOrdinaryPath() async throws {
+        let fixture = try QueueFixture()
+        let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+        let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+        let limit = HostedCloudUsage.RequestLimit(maxBodyBytes: 1_000_000, maxPartBytes: 524_288,
+                                                  maxInputTokens: 131_072, maxOutputTokens: 65_536, maxParts: 64)
+        _ = try XCTUnwrap(try fixture.queue.prepareHosted(job, limits: limit, hostedID: UUID(), gate: { _ in true }))
+        try fixture.queue.deferHosted(generation: job.generation, until: fixture.now + 86_400_000)
+        let processing = FakeProcessingHTTP { _, _ in (xai(extraction(items: [])), 200, [:]) }
+        let transport = ProcessingTransport(queue: fixture.queue, http: processing, keys: FakeKeys(), pauses: fixture.pauses,
+                                            isOnDeviceOnly: { false }, now: { fixture.now })
+        try await transport.launch()
+        XCTAssertEqual(processing.uploads.count, 1, "A build without a hosted address must not strand the row.")
+        let stored = try XCTUnwrap(try fixture.jobs(conversation).first)
+        XCTAssertEqual(stored.state, "done")
+    }
+
+    func testBusyWeekSummaryTrimsInputToTheHostedLimitAndStillApplies() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        server.dayResult = #"{"summary":"A hosted week.","themes":[]}"#
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        let conversation = try fixture.conversation([("The fixture week has a very busy schedule", t0, t0 + 5_000)])
+        let long = String(repeating: "fixture detail ", count: 12)
+        let items = (0..<600).map { XItem(kind: "fact", text: "item \($0) " + long, chunks: ["c1"]) }
+        try fixture.extract(conversation, extraction(title: "Fixture week talk", gist: "Fixture gist", items: items))
+        let scheduler = RollupScheduler(queue: fixture.queue, settings: { fixture.settings }, now: { fixture.now })
+        XCTAssertTrue(try scheduler.requestWeek("2026-W46"))
+        let week = try XCTUnwrap(try fixture.rows("SELECT * FROM job WHERE kind='week' AND target=?", ["2026-W46"])
+            .map(ProcessingQueue.Job.init).last)
+        try sandbox.join(joinedAt: t0 - 1_000)
+        _ = await sandbox.runtime.submit(week, settings: { fixture.settings })
+        XCTAssertEqual(server.putIDs.count, 1, "The oversized week summary must be trimmed and sent, not failed.")
+        XCTAssertEqual(server.putKinds, ["summary"])
+        let body = try XCTUnwrap(server.putRequests.first?.httpBody)
+        let envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let requests = try XCTUnwrap(envelope["requests"] as? [[String: Any]])
+        let messages = try XCTUnwrap(requests[0]["messages"] as? [[String: Any]])
+        let content = try XCTUnwrap(messages.last?["content"] as? String)
+        let format = try XCTUnwrap(requests[0]["response_format"])
+        let formatBytes = try HostedChatWire.encodedByteCount(format)
+        let estimate = HostedChatWire.inputTokenEstimate(system: RollupContract.prompt("week"), input: content,
+                                                          responseFormatBytes: formatBytes)
+        XCTAssertLessThanOrEqual(estimate, 16_384)
+        XCTAssertLessThan(content.components(separatedBy: "\n").filter { $0.contains("item ") }.count, items.count)
+        fixture.now += 31_000
+        await sandbox.runtime.reconcile()
+        let stored = try XCTUnwrap(try fixture.rows("SELECT state FROM job WHERE kind='week' AND target=?", ["2026-W46"]).last)
+        XCTAssertEqual(stored["state"] as String?, "done")
+        let summary = try await fixture.database.queue.read { db in
+            try String.fetchOne(db, sql: "SELECT body FROM summary WHERE scope='week' AND scope_key=?", arguments: ["2026-W46"])
+        }
+        XCTAssertTrue(try XCTUnwrap(summary).contains("A hosted week."))
+    }
+
     func testHostedBatchRouteJobIsPickedBeforePersonalBatchFilter() async throws {
         let fixture = try QueueFixture()
         let server = FakeHostedServer()

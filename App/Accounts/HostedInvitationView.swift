@@ -10,6 +10,7 @@ struct HostedInvitationView: View {
     let eligible: Bool
     let redeem: (String, UIWindow) async throws -> Void
     let finished: () -> Void
+    let onDeviceOnlyAfterJoin: () -> Bool
 
     @Environment(\.dismiss) private var dismiss
     @AccessibilityFocusState private var focusHeading: Bool
@@ -22,11 +23,13 @@ struct HostedInvitationView: View {
     @State private var unavailable = false
 
     init(configuration: HostedCloudConfiguration, initialCode: String? = nil, eligible: Bool,
-         redeem: @escaping (String, UIWindow) async throws -> Void, finished: @escaping () -> Void) {
+         redeem: @escaping (String, UIWindow) async throws -> Void, finished: @escaping () -> Void,
+         onDeviceOnlyAfterJoin: @escaping () -> Bool = { false }) {
         self.configuration = configuration
         self.eligible = eligible
         self.redeem = redeem
         self.finished = finished
+        self.onDeviceOnlyAfterJoin = onDeviceOnlyAfterJoin
         let invite = initialCode.flatMap(HostedCloudConfiguration.invitationCode)
         _code = State(initialValue: invite ?? "")
         _page = State(initialValue: invite == nil ? .code : .review)
@@ -129,9 +132,15 @@ struct HostedInvitationView: View {
 
     private var success: some View {
         Group {
-            intro("You’re in", detail: "Recap Cloud is on. You won’t be charged during the test.")
+            intro("You’re in", detail: Self.successDetail(onDeviceOnly: onDeviceOnlyAfterJoin()))
             primary("Done") { finished(); dismiss() }
         }
+    }
+
+    static func successDetail(onDeviceOnly: Bool) -> String {
+        onDeviceOnly
+            ? "Recap Cloud is on. On-Device Only is on in Settings, so new conversations stay on this iPhone until you turn it off."
+            : "Recap Cloud is on. You won’t be charged during the test."
     }
 
     private func intro(_ title: String, detail: String) -> some View {
