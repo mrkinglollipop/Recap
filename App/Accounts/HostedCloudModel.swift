@@ -55,7 +55,8 @@ import Combine
     }
 
     func changeSetup() {
-        externalSetupAction?()
+        if let externalSetupAction { externalSetupAction() }
+        else { NotificationCenter.default.post(name: .hostedChangeSetupRequested, object: self) }
     }
     var externalSetupAction: (() -> Void)?
 
