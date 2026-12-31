@@ -2193,7 +2193,7 @@ final class ProcessingQueue {
                 return false
             }
         } else { body = try Self.adapter(provider).body(for: request) }
-        let map = String(decoding: try JSONEncoder().encode(reason: material.refs), as: UTF8.self)
+        let map = String(decoding: try JSONEncoder().encode(material.refs), as: UTF8.self)
         var inputs = Inputs()
         for note in material.conversations {
             inputs.spans.insert([note.startTime, note.endTime])
