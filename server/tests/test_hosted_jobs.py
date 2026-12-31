@@ -309,7 +309,8 @@ def test_upstream_wire_uses_only_configured_destination_model_and_key(relay):
     def fake_provider(request):
         seen.append(request)
         body = json.loads(request.content)
-        assert body == {'model': 'fixture-model', 'reasoning_effort': 'high', **REQUEST, 'max_tokens': 131072}
+        assert body == {'model': 'fixture-model', 'reasoning_effort': 'high', 'stream': True,
+                       'stream_options': {'include_usage': True}, **REQUEST, 'max_tokens': 131072}
         assert upstream.effort('recap') == 'high' and upstream.effort('summary') == 'low' and upstream.effort('ask') == 'low'
         assert str(request.url) == 'https://provider.example/v1/chat/completions'
         assert request.headers['Authorization'] == 'Bearer synthetic-secret-not-a-provider-key'
@@ -599,7 +600,8 @@ def test_relay_adds_the_operator_reasoning_effort_and_lists_the_client_field_as_
         upstream = hosted_provider.configured(h.app.state.context.config)
         assert _tick(h, lambda upstream, raw: hosted_provider.send(
             upstream, raw, transport=httpx.MockTransport(fake_provider)))
-    assert captured == [{'model': 'fixture-model', 'reasoning_effort': 'medium', **REQUEST, 'max_tokens': 131072}]
+    assert captured == [{'model': 'fixture-model', 'reasoning_effort': 'medium', 'stream': True,
+                         'stream_options': {'include_usage': True}, **REQUEST, 'max_tokens': 131072}]
 
 
 def test_reasoning_effort_is_operator_configuration_and_rejects_unknown_values(monkeypatch):
@@ -929,3 +931,265 @@ def test_fair_claiming_holds_one_send_per_tester_while_another_is_waiting(relay,
                 await task
 
     asyncio.run(run())
+
+def _sse(payload):
+    return b'data: ' + json.dumps(payload).encode() + b'\n\n'
+
+
+def _sse_delta(content):
+    return _sse({'choices': [{'index': 0, 'delta': {'content': content}, 'finish_reason': None}]})
+
+
+def _sse_stop(reason='stop'):
+    return _sse({'choices': [{'index': 0, 'delta': {}, 'finish_reason': reason}]})
+
+
+def _sse_usage(prompt, completion):
+    return _sse({'choices': [], 'usage': {'prompt_tokens': prompt, 'completion_tokens': completion}})
+
+
+def _stream_transport(chunks):
+    import httpx
+    body = b''.join(chunks)
+    response = httpx.Response(200, headers={'Content-Type': 'text/event-stream'}, content=body)
+    return httpx.MockTransport(lambda _request: response)
+
+
+def test_streamed_recap_uses_usage_and_saves_content(relay):
+    from recap_server import hosted_provider
+
+    h = relay()
+    owner = _enroll(h)
+    job = _job_id()
+    transport = _stream_transport([_sse_delta('{"ok":true}'), _sse_stop(), _sse_usage(10, 5), b'data: [DONE]\n\n'])
+    with h.client() as client:
+        assert _put(client, owner, job, _body()).status_code == 202
+        assert _tick(h, lambda upstream, raw: hosted_provider.send(upstream, raw, transport=transport))
+        assert _get(client, owner, job, '/result/1').json()['choices'][0]['message']['content'] == '{"ok":true}'
+        assert client.post(f'{ROOT}/{job}/ack', headers=owner.headers, json={'outcome': 'applied'}).status_code == 204
+        assert _usage(client, owner)['recap']['used'] == 1
+    assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(20, 0)]
+
+
+def test_complete_json_is_kept_when_runaway_whitespace_is_stopped(relay):
+    from recap_server import hosted_provider
+
+    h = relay()
+    owner = _enroll(h)
+    job = _job_id()
+    run = hosted_provider.WHITESPACE_RUN_LIMIT
+    transport = _stream_transport([
+        _sse_delta('{"answer":"complete"}'),
+        _sse_delta(' ' * (run + 100)),
+        _sse_delta(' ' * 10000),
+        b'data: [DONE]\n\n',
+    ])
+    with h.client() as client:
+        assert _put(client, owner, job, _body()).status_code == 202
+        hold = h.rows('SELECT reserved_microusd FROM hosted_spend_total')[0][0]
+        assert _tick(h, lambda upstream, raw: hosted_provider.send(upstream, raw, transport=transport))
+        assert _get(client, owner, job).json()['job']['state'] == 'ready'
+        assert _get(client, owner, job, '/result/1').json()['choices'][0]['message']['content'] == '{"answer":"complete"}'
+        assert client.post(f'{ROOT}/{job}/ack', headers=owner.headers, json={'outcome': 'applied'}).status_code == 204
+        assert _usage(client, owner)['recap']['used'] == 1
+    assert h.rows('SELECT cost_microusd FROM hosted_spend_reservation') == [(None,)]
+    assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(0, hold)]
+
+
+def test_incomplete_json_after_runaway_whitespace_fails_refunds_and_keeps_hold(relay):
+    from recap_server import hosted_provider
+
+    h = relay()
+    owner = _enroll(h)
+    job = _job_id()
+    run = hosted_provider.WHITESPACE_RUN_LIMIT
+    transport = _stream_transport([
+        _sse_delta('{"answer": "unfinished'),
+        _sse_delta(' ' * (run + 5)),
+        _sse_delta(' ' * 10000),
+    ])
+    with h.client() as client:
+        assert _put(client, owner, job, _body()).status_code == 202
+        hold = h.rows('SELECT reserved_microusd FROM hosted_spend_total')[0][0]
+        assert _tick(h, lambda upstream, raw: hosted_provider.send(upstream, raw, transport=transport))
+        receipt = _get(client, owner, job).json()['job']
+        assert (receipt['state'], receipt['error']) == ('failed', 'output-runaway')
+        assert _get(client, owner, job, '/result/1').json() == {'error': 'output-runaway'}
+        assert _usage(client, owner)['recap']['used'] == 0
+        assert _usage(client, owner)['recap']['reserved'] == 0
+        # The refunded unit lets the phone retry once with a fresh job ID.
+        assert _put(client, owner, _job_id(), _body()).status_code == 202
+    assert h.rows('SELECT cost_microusd FROM hosted_spend_reservation WHERE operation_id=?', (job,)) == [(None,)]
+    assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(0, hold * 2)]
+
+
+def test_streamed_reply_with_an_unpaired_surrogate_is_an_invalid_reply(relay):
+    from recap_server import hosted_provider
+
+    h = relay()
+    owner = _enroll(h)
+    job = _job_id()
+    transport = _stream_transport([_sse_delta('\ud800'), _sse_stop(), _sse_usage(2, 1), b'data: [DONE]\n\n'])
+    with h.client() as client:
+        assert _put(client, owner, job, _body()).status_code == 202
+        assert _tick(h, lambda upstream, raw: hosted_provider.send(upstream, raw, transport=transport))
+        receipt = _get(client, owner, job).json()['job']
+        assert (receipt['state'], receipt['error']) == ('failed', 'provider-invalid-reply')
+        assert _usage(client, owner)['recap']['used'] == 0
+        assert _usage(client, owner)['recap']['reserved'] == 0
+
+
+def test_queued_stream_allows_reasoning_larger_than_ask_stream_bound(relay):
+    from recap_server import hosted_provider
+
+    h = relay()
+    owner = _enroll(h)
+    job = _job_id()
+    reasoning = 'r' * (9 * 1024 * 1024)
+    content = _sse({'choices': [{'index': 0, 'delta': {'reasoning_content': reasoning},
+                                 'finish_reason': None}]})
+    transport = _stream_transport([content, _sse_delta('{"ok":true}'), _sse_stop(),
+                                   _sse_usage(5, 2), b'data: [DONE]\n\n'])
+    with h.client() as client:
+        assert _put(client, owner, job, _body()).status_code == 202
+        assert _tick(h, lambda upstream, raw: hosted_provider.send(upstream, raw, transport=transport))
+        assert _get(client, owner, job).json()['job']['state'] == 'ready'
+        assert _get(client, owner, job, '/result/1').json()['choices'][0]['message']['content'] == '{"ok":true}'
+
+
+def test_refused_queued_stream_collects_final_usage_before_failing(relay):
+    from recap_server import hosted_provider
+
+    h = relay()
+    owner = _enroll(h)
+    job = _job_id()
+    refusal = _sse({'choices': [{'index': 0, 'delta': {'content': 'partial'}, 'finish_reason': 'content_filter'}]})
+    transport = _stream_transport([refusal, _sse_usage(10, 2), b'data: [DONE]\n\n'])
+    with h.client() as client:
+        assert _put(client, owner, job, _body()).status_code == 202
+        assert _tick(h, lambda upstream, raw: hosted_provider.send(upstream, raw, transport=transport))
+        receipt = _get(client, owner, job).json()['job']
+        assert (receipt['state'], receipt['error']) == ('failed', 'provider-refused')
+        assert _usage(client, owner)['recap']['used'] == 0
+        assert _usage(client, owner)['recap']['reserved'] == 0
+    assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(14, 0)]
+
+
+def test_length_finish_overrides_whitespace_rescue(relay):
+    from recap_server import hosted_provider
+
+    h = relay()
+    owner = _enroll(h)
+    job = _job_id()
+    run = hosted_provider.WHITESPACE_RUN_LIMIT
+    frame = _sse({'choices': [{'index': 0, 'delta': {'content': '{"ok":true}' + ' ' * run},
+                               'finish_reason': 'length'}]})
+    transport = _stream_transport([frame, _sse_usage(10, 2), b'data: [DONE]\n\n'])
+    with h.client() as client:
+        assert _put(client, owner, job, _body()).status_code == 202
+        assert _tick(h, lambda upstream, raw: hosted_provider.send(upstream, raw, transport=transport))
+        receipt = _get(client, owner, job).json()['job']
+        assert (receipt['state'], receipt['error']) == ('failed', 'output-truncated')
+        assert _usage(client, owner)['recap']['used'] == 0
+        assert _usage(client, owner)['recap']['reserved'] == 0
+
+
+def test_refused_whitespace_tail_fails_after_collecting_usage(relay):
+    from recap_server import hosted_provider
+
+    h = relay()
+    owner = _enroll(h)
+    job = _job_id()
+    run = hosted_provider.WHITESPACE_RUN_LIMIT
+    frame = _sse({'choices': [{'index': 0, 'delta': {'content': '{"ok":true}' + ' ' * run},
+                               'finish_reason': 'content_filter'}]})
+    transport = _stream_transport([frame, _sse_usage(10, 2), b'data: [DONE]\n\n'])
+    with h.client() as client:
+        assert _put(client, owner, job, _body()).status_code == 202
+        assert _tick(h, lambda upstream, raw: hosted_provider.send(upstream, raw, transport=transport))
+        receipt = _get(client, owner, job).json()['job']
+        assert (receipt['state'], receipt['error']) == ('failed', 'provider-refused')
+        assert _usage(client, owner)['recap']['used'] == 0
+    assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(14, 0)]
+
+
+def test_streamed_reply_checks_assembled_content_for_the_upstream_key(relay):
+    from recap_server import hosted_provider
+
+    h = relay()
+    owner = _enroll(h)
+    job = _job_id()
+    key = hosted_provider.configured(h.config).key
+    split = key[:10]
+    rest = key[10:]
+    transport = _stream_transport([
+        _sse_delta(split),
+        _sse({'choices': [{'index': 0, 'delta': {'reasoning_content': 'thinking'}, 'finish_reason': None}]}),
+        _sse_delta(rest),
+        _sse_stop(), _sse_usage(3, 2), b'data: [DONE]\n\n',
+    ])
+    with h.client() as client:
+        assert _put(client, owner, job, _body()).status_code == 202
+        assert _tick(h, lambda upstream, raw: hosted_provider.send(upstream, raw, transport=transport))
+        receipt = _get(client, owner, job).json()['job']
+        assert (receipt['state'], receipt['error']) == ('failed', 'provider-invalid-reply')
+        assert _usage(client, owner)['recap']['used'] == 0
+
+
+def test_oversized_streamed_content_is_rejected(relay):
+    from recap_server import hosted_provider
+
+    h = relay()
+    owner = _enroll(h)
+    job = _job_id()
+    transport = _stream_transport([
+        _sse_delta('x' * (hosted_provider.MAX_REPLY + 1)),
+        _sse_stop(), _sse_usage(3, 2), b'data: [DONE]\n\n',
+    ])
+    with h.client() as client:
+        assert _put(client, owner, job, _body()).status_code == 202
+        assert _tick(h, lambda upstream, raw: hosted_provider.send(upstream, raw, transport=transport))
+        receipt = _get(client, owner, job).json()['job']
+        assert (receipt['state'], receipt['error']) == ('failed', 'provider-invalid-reply')
+        assert _usage(client, owner)['recap']['used'] == 0
+
+
+def test_whitespace_inside_a_delta_with_later_content_does_not_stop_the_stream(relay):
+    from recap_server import hosted_provider
+
+    h = relay()
+    owner = _enroll(h)
+    job = _job_id()
+    run = hosted_provider.WHITESPACE_RUN_LIMIT
+    transport = _stream_transport([
+        _sse_delta('{"answer":' + ' ' * run + '"hello"'),
+        _sse_delta('}'),
+        _sse_stop(), _sse_usage(3, 2), b'data: [DONE]\n\n',
+    ])
+    with h.client() as client:
+        assert _put(client, owner, job, _body()).status_code == 202
+        assert _tick(h, lambda upstream, raw: hosted_provider.send(upstream, raw, transport=transport))
+        assert _get(client, owner, job).json()['job']['state'] == 'ready'
+        result = _get(client, owner, job, '/result/1').json()['choices'][0]['message']['content']
+        assert json.loads(result) == {'answer': 'hello'}
+
+
+def test_tool_calls_reject_whitespace_rescue(relay):
+    from recap_server import hosted_provider
+
+    h = relay()
+    owner = _enroll(h)
+    job = _job_id()
+    run = hosted_provider.WHITESPACE_RUN_LIMIT
+    frame = _sse({'choices': [{'index': 0, 'delta': {
+        'content': '{"ok":true}' + ' ' * run,
+        'tool_calls': [{'index': 0, 'id': 'call_1', 'type': 'function',
+                        'function': {'name': 'search', 'arguments': '{}'}}],
+    }, 'finish_reason': 'stop'}]})
+    transport = _stream_transport([frame, _sse_usage(3, 2), b'data: [DONE]\n\n'])
+    with h.client() as client:
+        assert _put(client, owner, job, _body()).status_code == 202
+        assert _tick(h, lambda upstream, raw: hosted_provider.send(upstream, raw, transport=transport))
+        receipt = _get(client, owner, job).json()['job']
+        assert (receipt['state'], receipt['error']) == ('failed', 'provider-invalid-reply')
+        assert _usage(client, owner)['recap']['used'] == 0
