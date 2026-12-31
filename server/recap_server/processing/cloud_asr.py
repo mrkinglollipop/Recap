@@ -1,7 +1,10 @@
 """Cloud transcripts from OpenRouter for the voice worker. OFF unless `RECAP_WORKER_CLOUD_ASR=openrouter`.
 
-With the switch off (the default, and whenever the worker is started without deploy/compose.cloud-asr.yaml) this module
-is never used: the worker runs Parakeet alone, with no network, and its results are exactly what they were.
+With the switch off and no Mac relay (`RECAP_STT_RELAY=off`), this module is never used: the worker runs Parakeet
+alone, with no network, and its results are exactly what they were. With cloud off and a Mac relay on, the worker uses
+`CloudSpeech(relay_only=True)` here: the Mac relays answer, Parakeet is the only fallback, and no provider settings,
+key file, egress or OpenRouter client is created or called. With the switch on, the existing relay-then-provider
+behaviour and stamps are unchanged.
 
 With it on, the speech stage wraps the local model (`asr.SpeechModel`) in `CloudSpeech`. For every phone span
 (`asr.spans`, at most 30 s, the same spans the phone sends its own cloud transcriber):
@@ -364,6 +367,13 @@ def relay_stamp(local: SttStamp, model: str, backup: str) -> SttStamp:
     return SttStamp(local.engine, model, RELAY_QUANTIZATION, version)
 
 
+def relay_only_stamp(local: SttStamp, model: str) -> SttStamp:
+    """The stamp when only the Mac relays answered: no paid provider is configured or named."""
+    version = ('stt relay v1 (his Macs); word times from the Mac, else lined up with %s; %s where no Mac could '
+               'answer (%s)') % (local.model, local.model, local.version)
+    return SttStamp(local.engine, model, RELAY_QUANTIZATION, version)
+
+
 def cloud_stamp(local: SttStamp, model: str) -> SttStamp:
     """One fixed stamp per configuration: the cloud model, and in `version` how times were found and what ran where
     the cloud did not. The rank is the server's (20)."""
@@ -376,12 +386,17 @@ def cloud_stamp(local: SttStamp, model: str) -> SttStamp:
 
 
 class CloudSpeech:
-    """`asr.SpeechModel` around the local one: Parakeet's words always, the cloud's text where it works (above)."""
+    """`asr.SpeechModel` around the local one: Parakeet's words always, the cloud's text where it works (above).
 
-    def __init__(self, local, settings: Settings, *, data_dir=None, client=None, prepare=phone_front_end_wav,
-                 clock=time.monotonic, relay=None):
+    With `relay_only=True` (the worker's RECAP_STT_RELAY=on and RECAP_WORKER_CLOUD_ASR=off) it is the local
+    Parakeet plus the Mac relays only: no provider settings, key file, egress or OpenRouter client are created or
+    asked for, and where no Mac can answer Parakeet's own words are kept."""
+
+    def __init__(self, local, settings: Settings | None = None, *, data_dir=None, client=None,
+                 prepare=phone_front_end_wav, clock=time.monotonic, relay=None, relay_only=False):
         self.local = local
-        self.model = settings.model
+        self.relay_only = bool(relay_only)
+        self.model = '' if self.relay_only else settings.model
         self.prepare = prepare
         self.clock = clock
         self.started = clock()
@@ -392,18 +407,30 @@ class CloudSpeech:
         self.cost_known = True
         self.answered = {}  # model -> spans whose text it gave (the stamp names the one with the most)
         self._client = client
-        if client is None:
-            try:
-                self._client = OpenRouter(read_key(settings.key_file, data_dir), settings.model, settings.egress)
-            except KeyUnavailable as error:
-                LOG.warning('openrouter stt off for this job: %s', error)
-        if relay is not None:  # relay.py: the Macs in order, the OpenRouter client (or None) as their backup
+        if self.relay_only:
+            if relay is None:
+                raise ValueError('relay_only needs a relay')
             from . import relay as relay_module
-            self._client = relay_module.Chain(relay, self._client, clock=clock)
+            self._client = relay_module.Chain(relay, None, clock=clock)
+        else:
+            if settings is None:
+                raise ValueError('settings')
+            if client is None:
+                try:
+                    self._client = OpenRouter(read_key(settings.key_file, data_dir), settings.model, settings.egress)
+                except KeyUnavailable as error:
+                    LOG.warning('openrouter stt off for this job: %s', error)
+            if relay is not None:  # relay.py: the Macs in order, the OpenRouter client (or None) as their backup
+                from . import relay as relay_module
+                self._client = relay_module.Chain(relay, self._client, clock=clock)
 
     @property
     def stamp(self) -> SttStamp:
         if self.counts['provider'] or self.counts['aligned']:
+            if self.relay_only:
+                best = max(self.answered.items(), key=lambda item: (item[1], item[0]))[0] \
+                    if self.answered else self.local.stamp.model
+                return relay_only_stamp(self.local.stamp, best)
             best = max(self.answered.items(), key=lambda item: (item[1], item[0] == self.model))[0] \
                 if self.answered else self.model
             if best != self.model:
@@ -412,11 +439,18 @@ class CloudSpeech:
         return self.local.stamp
 
     def _available(self) -> bool:
+        if self.relay_only:
+            return self._client is not None
         now = self.clock()
         return (self._client is not None and now >= _paused_until[0]
                 and now - self.started < JOB_BUDGET_S)
 
     def _stop(self, kind: str, status):
+        if self.relay_only:
+            LOG.warning('stt relay failed: %s; Parakeet for the rest of this job', kind)
+            self.counts['failed'] += 1
+            self._drop_client()
+            return
         pause = PERMANENT_PAUSE_S if kind in PERMANENT else PAUSE_S
         _paused_until[0] = max(_paused_until[0], self.clock() + pause)
         LOG.warning('openrouter stt failed: %s (status %s); Parakeet for the rest of this job, cloud paused %d min',
@@ -545,20 +579,35 @@ class CloudSpeech:
 
     def release(self):
         try:
-            if self.counts['spans'] or self.counts['failed'] or self.counts['skipped'] or self.counts['private']:
-                LOG.info('openrouter stt: model %s, spans sent %d (%.1f s), provider times %d, lined up %d, '
-                         'kept parakeet %d, short replies checked %d (parakeet fuller %d), failed %d, skipped %d, '
-                         'private kept local %d, cost %s',
-                         self.model, self.counts['spans'], self.sent_s, self.counts['provider'], self.counts['aligned'],
-                         self.counts['parakeet'], self.counts['checked'], self.counts['fuller'],
-                         self.counts['failed'], self.counts['skipped'], self.counts['private'],
-                         ('$%.4f' % self.cost_usd) if self.cost_known else 'unknown')
-            chain = getattr(self._client, 'counts', None)
-            if chain:
-                LOG.info('stt relay: Macs answered %d, Macs failed or declined %d, backup answered %d, backup failed '
-                         '%d (%s)', chain['relay'], chain['relay_failed'], chain['secondary'], chain['secondary_failed'],
-                         ', '.join('%s %d/%d/%d' % (name, c['answered'], c['failed'], c['declined'])
-                                   for name, c in getattr(self._client, 'by_agent', {}).items()))
+            if self.relay_only:
+                if self.counts['spans'] or self.counts['failed'] or self.counts['skipped'] or self.counts['private']:
+                    LOG.info('stt relay only: spans sent %d (%.1f s), Mac word times %d, lined up %d, kept parakeet %d, '
+                             'short replies checked %d (parakeet fuller %d), failed %d, skipped %d, private kept local %d',
+                             self.counts['spans'], self.sent_s, self.counts['provider'], self.counts['aligned'],
+                             self.counts['parakeet'], self.counts['checked'], self.counts['fuller'],
+                             self.counts['failed'], self.counts['skipped'], self.counts['private'])
+                chain = getattr(self._client, 'counts', None)
+                if chain:
+                    LOG.info('stt relay only: Macs answered %d, Macs failed or declined %d (%s)',
+                             chain['relay'], chain['relay_failed'],
+                             ', '.join('%s %d/%d/%d' % (name, c['answered'], c['failed'], c['declined'])
+                                       for name, c in getattr(self._client, 'by_agent', {}).items()))
+            else:
+                if self.counts['spans'] or self.counts['failed'] or self.counts['skipped'] or self.counts['private']:
+                    LOG.info('openrouter stt: model %s, spans sent %d (%.1f s), provider times %d, lined up %d, '
+                             'kept parakeet %d, short replies checked %d (parakeet fuller %d), failed %d, skipped %d, '
+                             'private kept local %d, cost %s',
+                             self.model, self.counts['spans'], self.sent_s, self.counts['provider'], self.counts['aligned'],
+                             self.counts['parakeet'], self.counts['checked'], self.counts['fuller'],
+                             self.counts['failed'], self.counts['skipped'], self.counts['private'],
+                             ('$%.4f' % self.cost_usd) if self.cost_known else 'unknown')
+                chain = getattr(self._client, 'counts', None)
+                if chain:
+                    LOG.info('stt relay: Macs answered %d, Macs failed or declined %d, backup answered %d, backup failed '
+                             '%d (%s)', chain['relay'], chain['relay_failed'], chain['secondary'],
+                             chain['secondary_failed'],
+                             ', '.join('%s %d/%d/%d' % (name, c['answered'], c['failed'], c['declined'])
+                                       for name, c in getattr(self._client, 'by_agent', {}).items()))
         finally:
             self._drop_client()
             self.local.release()
@@ -618,3 +667,10 @@ def loader(load_local, settings: Settings, *, data_dir=None, relay=None):
     stamps = []
     return lambda: CloudSpeech(LazyLocal(load_local, stamps), settings, data_dir=data_dir,
                                relay=relay() if relay else None)
+
+
+def relay_only_loader(load_local, relay, *, prepare=phone_front_end_wav, clock=time.monotonic):
+    """The speech loader with the Mac relays only and no paid provider/key/egress: Parakeet where no Mac answers."""
+    stamps = []
+    return lambda: CloudSpeech(LazyLocal(load_local, stamps), relay=relay() if relay else None, relay_only=True,
+                               prepare=prepare, clock=clock)
