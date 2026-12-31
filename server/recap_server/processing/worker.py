@@ -600,7 +600,7 @@ class JobRunner:
         cloud = self.cloud_asr and not hosted
         speech_loader = self.hosted_speech_loader if hosted else self.speech_loader
         if hosted and speech_loader is None:
-            if cloud:
+            if self.cloud_asr:
                 raise RuntimeError('hosted job needs a local speech loader')
             speech_loader = self.speech_loader
         part = self._hosted_audio(job, decoded, forgotten, private, cloud=cloud)

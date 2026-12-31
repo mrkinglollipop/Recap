@@ -336,6 +336,27 @@ def test_hosted_speech_loader_keeps_relay_and_local_but_has_no_cloud_provider(tm
     speech.release()
 
 
+def test_hosted_job_without_its_loader_does_not_open_the_cloud_loader(tmp_path):
+    with _world(tmp_path) as world:
+        person = world.h.account()
+        _enroll(person, world.h)
+        segment, data, job = _capture_job(world, person)
+        opened = []
+        local = world.models.speech()
+        runner = world.runner(cloud_asr=True)
+
+        def cloud_loader():
+            opened.append(True)
+            return local()
+
+        runner.speech_loader = cloud_loader
+        outcome = runner.run_one()
+        assert opened == []
+        assert outcome == 'other'
+        assert world.audio(_storage(world.h, person), segment) == data
+        assert world.feed(person)[job]['state'] == 'queued'
+
+
 def test_zero_sound_audio_still_enforces_hosted_stop_and_counts_minimum_unit(tmp_path, monkeypatch):
     from recap_server.processing import cloud_asr
 
