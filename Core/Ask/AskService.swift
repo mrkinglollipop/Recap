@@ -89,17 +89,14 @@ struct AskService {
     private func write<T>(_ body: (Database) throws -> T) throws -> T { try database.queue.write(body) }
     func start(question: String, scope: AskStore.Scope, label: String, threadID: Int64? = nil, attachments: [AskAttachment] = []) throws -> ExchangeID {
         let onDevice = isOnDeviceOnly()
-        let engine: String
-        if onDevice {
-            engine = "device"
-        } else if let hosted, let membership = try? hosted.membershipStore.read(), membership.active,
-                  membership.origin == hosted.configuration.origin {
-            engine = "hosted"
-        } else {
-            engine = "cloud"
+        var hostedExchange = false
+        if !onDevice, let hosted, let membership = try? hosted.membershipStore.read(), membership.active,
+           membership.origin == hosted.configuration.origin {
+            hostedExchange = true
         }
         return try database.queue.write { db in
-            let ids = try asks.beginExchange(db, threadID: threadID, question: question, scope: scope, scopeLabel: label, engine: engine, attachments: attachments)
+            let ids = try asks.beginExchange(db, threadID: threadID, question: question, scope: scope, scopeLabel: label,
+                                             engine: onDevice ? "device" : "cloud", attachments: attachments, hosted: hostedExchange)
             return .init(threadID: ids.threadID, id: ids.exchangeID, uid: ids.exchangeUID)
         }
     }
@@ -123,17 +120,17 @@ struct AskService {
                         }
                     } catch let failure as HostedAskFailure {
                         let result = recordHostedFailure(failure, exchange: exchange, hostedExchangeID: uuid)
-                        _ = try apply(result, exchange: exchange, engine: "hosted")
+                        _ = try apply(result, exchange: exchange, engine: "cloud")
                         return result.state
                     } catch is CancellationError {
                         let result = AskToolLoop.Outcome(state: .cancelled, text: "", refs: [:], finalAttempt: nil, hostedExchangeID: uuid)
-                        _ = try apply(result, exchange: exchange, engine: "hosted")
+                        _ = try apply(result, exchange: exchange, engine: "cloud")
                         return .cancelled
                     }
                 } else {
                     let failure = HostedAskFailure(message: "Recap Cloud couldn’t start this question. Try again.", notice: nil)
                     let result = recordHostedFailure(failure, exchange: exchange, hostedExchangeID: nil)
-                    _ = try apply(result, exchange: exchange, engine: "hosted")
+                    _ = try apply(result, exchange: exchange, engine: "cloud")
                     return result.state
                 }
             }
@@ -182,10 +179,11 @@ struct AskService {
                 result = await AskToolLoop(database: database, asks: asks, tools: tools, http: http, keys: keys, defaults: defaults, isOnDeviceOnly: isOnDeviceOnly, progress: progress)
                     .run(exchangeID: exchange.id, exchangeUID: exchange.uid, request: request)
             }
-            let engine = onDevice ? "device" : (hostedContext != nil ? "hosted" : "cloud")
-            let saved = try apply(result, exchange: exchange, engine: engine)
+            let saved = try apply(result, exchange: exchange, engine: onDevice ? "device" : "cloud")
             if let id = result.hostedExchangeID, let hosted = hosted, let accountID = hostedAccountID {
-                let outcome: HostedJobOutcome = saved && result.state == .answered ? .applied : .discarded
+                var answered = false
+                if case .answered = result.state { answered = true }
+                let outcome: HostedJobOutcome = saved && answered ? .applied : .discarded
                 await HostedAskWire.acknowledge(http: http, configuration: hosted.configuration, membershipStore: hosted.membershipStore,
                                                 exchangeID: id, accountID: accountID, outcome: outcome)
             }

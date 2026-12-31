@@ -72,7 +72,7 @@ struct AskPrompt {
             let store = AskStore(database: database)
             if let threadID {
                 let historySQL = "SELECT id,question,answer FROM ask_exchange WHERE thread_id=?"
-                    + (hostedAfter == nil ? "" : " AND asked_at > ? AND engine='hosted'") + " ORDER BY asked_at,id"
+                    + (hostedAfter == nil ? "" : " AND asked_at > ? AND hosted=1") + " ORDER BY asked_at,id"
                 let historyArguments: StatementArguments = hostedAfter.map { [threadID, $0] } ?? [threadID]
                 for row in try Row.fetchAll(db, sql: historySQL, arguments: historyArguments) {
                     let id: Int64 = row["id"]
@@ -88,7 +88,7 @@ struct AskPrompt {
                     }
                 }
                 let filesSQL = "SELECT m.uid,m.title,m.kind FROM made_item m JOIN ask_exchange e ON e.id=m.exchange_id WHERE e.thread_id=? AND m.retained_until IS NULL"
-                    + (hostedAfter == nil ? "" : " AND e.asked_at > ? AND e.engine='hosted'") + " ORDER BY m.created_at,m.id"
+                    + (hostedAfter == nil ? "" : " AND e.asked_at > ? AND e.hosted=1") + " ORDER BY m.created_at,m.id"
                 let filesArguments: StatementArguments = hostedAfter.map { [threadID, $0] } ?? [threadID]
                 for row in try Row.fetchAll(db, sql: filesSQL, arguments: filesArguments) {
                     history += "\nFile: \(row["uid"] as String) · \(row["title"] as String) · \(row["kind"] as String)"

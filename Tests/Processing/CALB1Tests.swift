@@ -754,6 +754,7 @@ final class CALB1Tests: XCTestCase {
         let after = try RecapDatabase(path: path)
         try after.queue.write { db in
             let migrationTail = [
+                "hosted-ask-exchanges",
                 "pendant-rest-tail",
                 "connector-recording-evidence",
                 "server-first-recap-incomplete-repair",

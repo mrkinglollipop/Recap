@@ -89,6 +89,8 @@ final class AskStore {
         let answer: String
         let state: String
         let engine: String
+        /// Written through Recap Cloud (engine is still 'cloud'; old libraries default to 0).
+        let hosted: Bool
         let sentLines: Int
         let askedAt: Int64
         let answeredAt: Int64?
@@ -101,7 +103,7 @@ final class AskStore {
         func streamed(answer: String, sources: [Source]) -> Exchange {
             Exchange(id: id, uid: uid, threadID: threadID, scopeKind: scopeKind, scopeStart: scopeStart, scopeEnd: scopeEnd,
                      scopeTopicID: scopeTopicID, scopePersonID: scopePersonID, scopeLabel: scopeLabel, question: question,
-                     answer: answer, state: state, engine: engine, sentLines: sentLines, askedAt: askedAt, answeredAt: answeredAt,
+                     answer: answer, state: state, engine: engine, hosted: hosted, sentLines: sentLines, askedAt: askedAt, answeredAt: answeredAt,
                      sources: sources, attachments: attachments, answeringModel: answeringModel,
                      answeringProvider: answeringProvider, errorDetail: errorDetail)
         }
@@ -136,7 +138,7 @@ final class AskStore {
             }
         }
         var modelLabel: String {
-            if engine == "hosted" { return "Recap Cloud" }
+            if hosted { return "Recap Cloud" }
             if engine == "device" { return "On this iPhone" }
             guard let model = answeringModel else { return "Cloud model" }
             if let index = ClaudeAPI.models.firstIndex(of: model.components(separatedBy: "/").last ?? model) {
@@ -211,10 +213,10 @@ final class AskStore {
 
     /// Flow 1 step 3: the thread on its first question, the exchange (`asking`) and its inputs.
     func beginExchange(_ db: Database, threadID: Int64?, question: String, scope: Scope, scopeLabel: String,
-                       engine: String = "", attachments: [AskAttachment] = []) throws -> (threadID: Int64, exchangeID: Int64, exchangeUID: String) {
+                       engine: String = "", attachments: [AskAttachment] = [], hosted: Bool = false) throws -> (threadID: Int64, exchangeID: Int64, exchangeUID: String) {
         try atomically(db) {
             let question = question.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !question.isEmpty, ["", "cloud", "device", "hosted"].contains(engine) else { throw StoreError.invalidInput }
+            guard !question.isEmpty, ["", "cloud", "device"].contains(engine) else { throw StoreError.invalidInput }
             let columns = try Self.columns(of: scope)
             let at = now()
             let uid = makeUID()
@@ -230,9 +232,9 @@ final class AskStore {
             }
             try db.execute(sql: """
                 INSERT INTO ask_exchange(uid,thread_id,scope_kind,scope_start,scope_end,scope_topic_id,scope_person_id,scope_label,
-                  question,engine,asked_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                  question,engine,hosted,asked_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
                 """, arguments: [uid, thread, columns.kind, columns.start, columns.end, columns.topic, columns.person, scopeLabel,
-                                 question, engine, at])
+                                 question, engine, hosted ? 1 : 0, at])
             let exchange = db.lastInsertedRowID
             for (position, attachment) in attachments.enumerated() {
                 try db.execute(sql: "INSERT INTO ask_attachment(exchange_id,position,uid,name,mime_type,bytes) VALUES(?,?,?,?,?,?)",
@@ -274,7 +276,7 @@ final class AskStore {
     @discardableResult
     func finishExchange(_ db: Database, exchangeID: Int64, exchangeUID: String, answer: String, sources: [Anchor], engine: String) throws -> Bool {
         try atomically(db) {
-            guard ["cloud", "device", "hosted"].contains(engine) else { throw StoreError.invalidInput }
+            guard engine == "cloud" || engine == "device" else { throw StoreError.invalidInput }
             try sources.forEach(Self.validateAnchor)
             guard let row = try Row.fetchOne(db, sql: "SELECT thread_id,state FROM ask_exchange WHERE id=? AND uid=?", arguments: [exchangeID, exchangeUID]),
                   row["state"] as String == "asking" else { return false }
@@ -419,6 +421,7 @@ final class AskStore {
             return Exchange(id: id, uid: row["uid"], threadID: row["thread_id"], scopeKind: row["scope_kind"], scopeStart: row["scope_start"], scopeEnd: row["scope_end"],
                             scopeTopicID: row["scope_topic_id"], scopePersonID: row["scope_person_id"], scopeLabel: row["scope_label"],
                             question: row["question"], answer: row["answer"], state: row["state"], engine: row["engine"],
+                            hosted: ((row["hosted"] as Int64?) ?? 0) != 0,
                             sentLines: row["sent_lines"], askedAt: row["asked_at"], answeredAt: row["answered_at"],
                             sources: try readSources(db, table: "ask_exchange_source", owner: "exchange_id", id: id), attachments: try attachments(db, exchangeID: id),
                             answeringModel: attempt?["model"], answeringProvider: provider.flatMap(ProcessingProvider.init(rawValue:)),

@@ -23,7 +23,7 @@ final class HostedAskTests: XCTestCase {
         return store
     }
 
-    private func service(_ fixture: AskToolFixture, _ http: any AskHTTP, _ route: HostedAskRoute,
+    private func makeService(_ fixture: AskToolFixture, _ http: any AskHTTP, _ route: HostedAskRoute,
                          onDevice: @escaping @Sendable () -> Bool = { false }) -> AskService {
         AskService(database: fixture.database, asks: fixture.asks, http: http, keys: AskToolFixture.Keys(),
                    provider: .openrouter, isOnDeviceOnly: onDevice, hosted: route)
@@ -43,20 +43,75 @@ final class HostedAskTests: XCTestCase {
         return .init(chunks: chunks)
     }
 
+    // MARK: - Real migrations, upgrades and backups
+
+    func testUpgradeAndOldBackupKeepExistingAskAnswersAndStoreTheHostedMark() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("hosted-ask-upgrade-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let path = directory.appendingPathComponent("library.sqlite").path
+        let backupPath = directory.appendingPathComponent("backup.sqlite").path
+        let old = try RecapDatabase(path: path, stopAfter: "pendant-rest-tail")
+        try old.queue.write { db in
+            XCTAssertFalse(try db.columns(in: "ask_exchange").map(\.name).contains("hosted"))
+            try db.execute(sql: "INSERT INTO ask_thread(id,title,created_at,updated_at) VALUES(1,'Old Ask',10,10)")
+            try db.execute(sql: """
+                INSERT INTO ask_exchange(id,uid,thread_id,scope_kind,question,answer,state,engine,asked_at,answered_at) VALUES
+                  (1,'11111111-1111-4111-8111-111111111111',1,'everything','Old personal question','Old personal answer fixture','answered','cloud',10,11),
+                  (2,'22222222-2222-4222-8222-222222222222',1,'everything','Old device question','Old device answer fixture','answered','device',12,13)
+                """)
+        }
+        try old.backup(to: URL(fileURLWithPath: backupPath))
+        try old.queue.close()
+
+        let upgraded = try RecapDatabase(path: path)
+        try upgraded.queue.read { db in
+            XCTAssertTrue(try db.columns(in: "ask_exchange").map(\.name).contains("hosted"))
+            let rows = try Row.fetchAll(db, sql: "SELECT answer,engine,hosted FROM ask_exchange ORDER BY id")
+            XCTAssertEqual(rows.map { $0["answer"] as String }, ["Old personal answer fixture", "Old device answer fixture"])
+            XCTAssertEqual(rows.map { $0["engine"] as String }, ["cloud", "device"])
+            XCTAssertEqual(rows.map { $0["hosted"] as Int64 }, [0, 0])
+        }
+        let asks = AskStore(database: upgraded, now: { 100 }, makeUID: { "33333333-3333-4333-8333-333333333333" })
+        try upgraded.queue.write { db in
+            let ids = try asks.beginExchange(db, threadID: 1, question: "Hosted question", scope: .everything, scopeLabel: "", engine: "cloud", hosted: true)
+            XCTAssertTrue(try asks.finishExchange(db, exchangeID: ids.exchangeID, exchangeUID: ids.exchangeUID,
+                                                  answer: "Hosted answer fixture", sources: [], engine: "cloud"))
+        }
+        let exchanges = try asks.exchanges(threadID: 1)
+        XCTAssertEqual(exchanges.map(\.question), ["Old personal question", "Old device question", "Hosted question"])
+        XCTAssertEqual(exchanges.map(\.hosted), [false, false, true])
+        XCTAssertEqual(exchanges.last?.engine, "cloud")
+        XCTAssertEqual(exchanges.last?.modelLabel, "Recap Cloud")
+        XCTAssertEqual(try upgraded.queue.read { try Int.fetchAll($0, sql: "SELECT hosted FROM ask_exchange ORDER BY id") }, [0, 0, 1])
+
+        let restored = try RecapDatabase(path: backupPath)
+        try restored.queue.read { db in
+            XCTAssertTrue(try db.columns(in: "ask_exchange").map(\.name).contains("hosted"))
+            let rows = try Row.fetchAll(db, sql: "SELECT answer,engine,hosted FROM ask_exchange ORDER BY id")
+            XCTAssertEqual(rows.map { $0["answer"] as String }, ["Old personal answer fixture", "Old device answer fixture"])
+            XCTAssertEqual(rows.map { $0["hosted"] as Int64 }, [0, 0])
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM ask_exchange WHERE hosted=1"), 0)
+        }
+        try upgraded.queue.close(); try restored.queue.close()
+    }
+
     // MARK: - Tool rounds, one exchange ID, one unit
 
     func testToolRoundsUseOneExchangeIdAndKeepPhoneToolsSourcesAndConfirmations() async throws {
         let fixture = try AskToolFixture(), server = HostedAskFakeServer()
         let store = try joined()
         server.rounds = [try toolRound("read", try AskTools.json(AskToolFixture.read)), try textResult("Read fixture [s1]")]
-        let service = service(fixture, server, try route(store))
+        let service = makeService(fixture, server, try route(store))
         let exchange = try service.start(question: "What did the fixture say?", scope: .everything, label: "Everything")
         guard case .answered = await service.run(exchange, question: "What did the fixture say?", scope: .everything) else {
             return XCTFail("Expected hosted answer")
         }
         let saved = try XCTUnwrap(fixture.asks.exchanges(threadID: exchange.threadID).first { $0.uid == exchange.uid })
         XCTAssertEqual(saved.state, "answered")
-        XCTAssertEqual(saved.engine, "hosted")
+        XCTAssertEqual(saved.engine, "cloud")
+        XCTAssertTrue(saved.hosted)
+        XCTAssertEqual(saved.modelLabel, "Recap Cloud")
         XCTAssertEqual(saved.answer, "Read fixture [a1].")
         XCTAssertEqual(saved.sources.count, 1)
         XCTAssertEqual(server.putPaths.count, 2)
@@ -86,7 +141,7 @@ final class HostedAskTests: XCTestCase {
         let fixture = try AskToolFixture(), server = HostedAskFakeServer()
         let reset: Int64 = 1_800_000_000_000
         server.usageJSON = HostedAskFakeServer.usage(askUsed: 300, reset: reset)
-        let service = service(fixture, server, try route(try joined()))
+        let service = makeService(fixture, server, try route(try joined()))
         let exchange = try service.start(question: "Question at the limit", scope: .everything, label: "Everything")
         guard case .hostedFailed(let failure) = await service.run(exchange, question: "Question at the limit", scope: .everything) else {
             return XCTFail("Expected hosted limit failure")
@@ -106,7 +161,7 @@ final class HostedAskTests: XCTestCase {
     func testServerWidePauseUsesTheExistingPausedWordingAndSendsNothing() async throws {
         let fixture = try AskToolFixture(), server = HostedAskFakeServer()
         server.usageJSON = HostedAskFakeServer.usage(stop: "spending-paused")
-        let service = service(fixture, server, try route(try joined()))
+        let service = makeService(fixture, server, try route(try joined()))
         let exchange = try service.start(question: "Paused question", scope: .everything, label: "Everything")
         guard case .hostedFailed(let failure) = await service.run(exchange, question: "Paused question", scope: .everything) else {
             return XCTFail("Expected hosted pause")
@@ -121,7 +176,7 @@ final class HostedAskTests: XCTestCase {
         let reset: Int64 = 1_800_000_000_000
         server.usageJSON = HostedAskFakeServer.usage(askUsed: 300, reset: reset)
         let choices = AskModelSettings(defaults: try AccountSettings(database: try RecapDatabase(path: ":memory:")), keys: AskToolFixture.Keys())
-        let model = AskCoordinator(database: fixture.database, service: service(fixture, server, try route(try joined())), choices: choices)
+        let model = AskCoordinator(database: fixture.database, service: makeService(fixture, server, try route(try joined())), choices: choices)
         model.open(); model.draft = "Paused from the sheet"; model.submit(); await model.settle()
         XCTAssertEqual(model.exchanges.last?.state, "failed")
         XCTAssertEqual(model.hostedNotice, HostedCloudUsageNotice.paused(.ask, resetAt: reset))
@@ -133,7 +188,7 @@ final class HostedAskTests: XCTestCase {
         let fixture = try AskToolFixture(), server = HostedAskFakeServer()
         let reset: Int64 = 1_800_000_000_000
         server.rounds = [.init(status: 429, json: ["error": "quota-exceeded", "feature": "ask", "reset_at_ms": reset])]
-        let service = service(fixture, server, try route(try joined()))
+        let service = makeService(fixture, server, try route(try joined()))
         let exchange = try service.start(question: "Question refused by quota", scope: .everything, label: "Everything")
         guard case .hostedFailed(let failure) = await service.run(exchange, question: "Question refused by quota", scope: .everything) else {
             return XCTFail("Expected quota failure")
@@ -156,7 +211,7 @@ final class HostedAskTests: XCTestCase {
         var round = try toolRound("read", try AskTools.json(AskToolFixture.read))
         round.after = { gate.onDevice = true }
         server.rounds = [round, try textResult("Must not be sent")]
-        let service = service(fixture, server, try route(store), onDevice: { gate.onDevice })
+        let service = makeService(fixture, server, try route(store), onDevice: { gate.onDevice })
         let exchange = try service.start(question: "Turn on-device only during this", scope: .everything, label: "Everything")
         guard case .hostedFailed(let failure) = await service.run(exchange, question: "Turn on-device only during this", scope: .everything) else {
             return XCTFail("Expected stopped exchange")
@@ -174,7 +229,7 @@ final class HostedAskTests: XCTestCase {
         var round = try toolRound("read", try AskTools.json(AskToolFixture.read))
         round.after = { try? store.leave() }
         server.rounds = [round, try textResult("Must not be sent")]
-        let service = service(fixture, server, try route(store))
+        let service = makeService(fixture, server, try route(store))
         let exchange = try service.start(question: "Leave during this", scope: .everything, label: "Everything")
         guard case .hostedFailed(let failure) = await service.run(exchange, question: "Leave during this", scope: .everything) else {
             return XCTFail("Expected stopped exchange")
@@ -192,7 +247,7 @@ final class HostedAskTests: XCTestCase {
                            arguments: [MadeFixture.t1 - 60_000, MadeFixture.t1 + 1_200_000])
         }
         server.rounds = [try toolRound("read", try AskTools.json(AskToolFixture.read)), try textResult("Nothing shared")]
-        let service = service(fixture, server, try route(try joined()))
+        let service = makeService(fixture, server, try route(try joined()))
         let exchange = try service.start(question: "What was private?", scope: .everything, label: "Everything")
         _ = await service.run(exchange, question: "What was private?", scope: .everything)
         let second = try XCTUnwrap(server.putBodies.last)
@@ -206,7 +261,7 @@ final class HostedAskTests: XCTestCase {
     func testAudioAttachmentBytesNeverTravelAndTextAttachmentsDo() async throws {
         let fixture = try AskToolFixture(), server = HostedAskFakeServer()
         server.rounds = [try textResult("Read it")]
-        let service = service(fixture, server, try route(try joined()))
+        let service = makeService(fixture, server, try route(try joined()))
         let audio = AskAttachment(name: "memo.m4a", mimeType: "audio/mp4", bytes: Data([0x01, 0x02, 0xFF, 0xFE]))
         let notes = AskAttachment(name: "notes.txt", mimeType: "text/plain", bytes: Data("Fixture note text".utf8))
         let exchange = try service.start(question: "Read attachments", scope: .everything, label: "Everything", attachments: [audio, notes])
@@ -227,7 +282,7 @@ final class HostedAskTests: XCTestCase {
         try fixture.database.queue.write { db in
             try db.execute(sql: "UPDATE ask_exchange SET asked_at=4000, engine='cloud', state='answered', answer='Personal-key prior secret' WHERE id=?", arguments: [fixture.exchange.id])
         }
-        let service = service(fixture, server, try route(try joined(at: 4_500)))
+        let service = makeService(fixture, server, try route(try joined(at: 4_500)))
         let exchange = try service.start(question: "New hosted question", scope: .everything, label: "Everything", threadID: threadID)
         _ = await service.run(exchange, question: "New hosted question", scope: .everything)
         let wire = String(decoding: try JSONSerialization.data(withJSONObject: try XCTUnwrap(server.putBodies.first)), as: UTF8.self)
@@ -238,7 +293,7 @@ final class HostedAskTests: XCTestCase {
     func testHostedFollowUpKeepsHostedHistoryOnly() async throws {
         let fixture = try AskToolFixture(), server = HostedAskFakeServer()
         server.rounds = [try textResult("Hosted first answer fixture"), try textResult("Hosted second answer")]
-        let service = service(fixture, server, try route(try joined(at: 4_500)))
+        let service = makeService(fixture, server, try route(try joined(at: 4_500)))
         let first = try service.start(question: "First hosted question", scope: .everything, label: "Everything")
         guard case .answered = await service.run(first, question: "First hosted question", scope: .everything) else { return XCTFail("Expected first answer") }
         let second = try service.start(question: "Second hosted question", scope: .everything, label: "Everything", threadID: first.threadID)
@@ -268,7 +323,7 @@ final class HostedAskTests: XCTestCase {
     func testLostStreamIsNotRetriedUnderAnotherIdAndPersonCanAskAgain() async throws {
         let fixture = try AskToolFixture(), server = HostedAskFakeServer()
         server.rounds = [.init(chunks: [try HostedAskFakeServer.delta("Partial fixture answer")])]
-        let service = service(fixture, server, try route(try joined()))
+        let service = makeService(fixture, server, try route(try joined()))
         let first = try service.start(question: "First interrupted question", scope: .everything, label: "Everything")
         guard case .hostedFailed = await service.run(first, question: "First interrupted question", scope: .everything) else {
             return XCTFail("A stream without [DONE] is not a final answer")
@@ -294,7 +349,7 @@ final class HostedAskTests: XCTestCase {
     func testLostConnectionBeforeHeadersShowsPlainMessageAndFreshRetryHasNewExchangeId() async throws {
         let fixture = try AskToolFixture(), server = HostedAskFakeServer()
         server.rounds = [.init(throwError: URLError(.networkConnectionLost))]
-        let service = service(fixture, server, try route(try joined()))
+        let service = makeService(fixture, server, try route(try joined()))
         let first = try service.start(question: "Connection dropped question", scope: .everything, label: "Everything")
         guard case .hostedFailed(let failure) = await service.run(first, question: "Connection dropped question", scope: .everything) else {
             return XCTFail("Expected interrupted exchange")
@@ -316,7 +371,7 @@ final class HostedAskTests: XCTestCase {
     func testStreamErrorFrameFailsWithoutCommittingItsContent() async throws {
         let fixture = try AskToolFixture(), server = HostedAskFakeServer()
         server.rounds = [.init(chunks: [try HostedAskFakeServer.delta("Almost"), try HostedAskFakeServer.event(["error": "provider-refused"])])]
-        let service = service(fixture, server, try route(try joined()))
+        let service = makeService(fixture, server, try route(try joined()))
         let exchange = try service.start(question: "Error frame", scope: .everything, label: "Everything")
         guard case .hostedFailed(let failure) = await service.run(exchange, question: "Error frame", scope: .everything) else {
             return XCTFail("Expected error frame failure")
