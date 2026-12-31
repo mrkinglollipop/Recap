@@ -49,6 +49,32 @@ final class OwnModelQueueTests: XCTestCase {
         XCTAssertTrue(cloud.uploads.isEmpty)
     }
 
+    func testConversationMadePrivateBeforeSendDoesNotProbeComputer() async throws {
+        let fixture = try QueueFixture()
+        let defaults = try AccountSettings(database: fixture.database)
+        let selection = OwnModelSelection(defaults: defaults, items: FakeArchiveSecItems())
+        let route = try selection.activate(endpoint: OwnModelEndpoint("https://computer.example.com"),
+                                           model: .init(id: "fixture-model"), key: nil)
+        fixture.settings = .init(provider: "own_model", model: OwnModelSelection.modelID(route), effort: "none")
+        let conversation = try fixture.conversation([("Synthetic meeting", t0, t0 + 5_000)])
+        try fixture.write { db in
+            try db.execute(sql: "INSERT INTO rule_processing_interval(rule_id,start_time,end_time,private_level,priority) VALUES(?,?,?,?,?)",
+                           arguments: [UUID().uuidString, t0, t0 + 10_000, RulePrivateLevel.noCloudAI.rawValue, 0])
+        }
+        let cloud = FakeProcessingHTTP { _, _ in XCTFail("A kept-private recap must not reach cloud"); return (Data(), 500, [:]) }
+        let client = OwnModelClient { _, _, _ in
+            XCTFail("A kept-private recap must not reach the personal model")
+            throw OwnModelError.unreachable
+        }
+        let transport = ProcessingTransport(queue: fixture.queue, http: cloud, keys: FakeKeys(), pauses: fixture.pauses,
+                                            isOnDeviceOnly: { false }, now: { fixture.now },
+                                            defaults: defaults, ownModel: selection, ownModelClient: client)
+        try await transport.launch()
+        let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+        XCTAssertEqual(job.state, "failed")
+        XCTAssertEqual(job.error, "Kept private")
+        XCTAssertNil(job.requestBody)
+    }
     func testOnDeviceOnlyDoesNotPrepareOrReachPersonalModel() async throws {
         let fixture = try QueueFixture()
         let defaults = try AccountSettings(database: fixture.database)

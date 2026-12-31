@@ -25,6 +25,7 @@ struct OwnModelAskLoop {
         var state = AskTools.State(), text = "", steps: [AskActivity.Step] = []
         var prior: [OwnModelAskWire.Turn] = []
         var receipt: AskToolLoop.Receipt?
+        let client = client.gated(by: permitsSend)
 
         func outcome(_ result: State, receipt finished: AskToolLoop.Receipt? = nil) -> Reply {
             .init(state: result, text: text, refs: state.refs, receipt: finished)

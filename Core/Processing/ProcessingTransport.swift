@@ -418,7 +418,7 @@ actor ProcessingTransport {
     }
     /// P9: `cancelPurged`'s P10 body, synchronous so GRDB's synchronous read is the one called.
     private func cancelMarked() {
-        guard !deleted, !inFlight.isEmpty,
+        guard !deleted, (!inFlight.isEmpty || !ownModelCalls.isEmpty),
               let marked = try? queue.store.database.queue.read({ try Int64.fetchAll($0, sql: "SELECT id FROM job WHERE purge_files=1") }) else { return }
         for id in marked { inFlight[id]?.cancel(); ownModelCalls[id]?.cancel() }
     }
@@ -618,6 +618,11 @@ actor ProcessingTransport {
         }
         let queue = self.queue, ownModel = self.ownModel, client = self.ownModelClient, isOnDeviceOnly = self.isOnDeviceOnly
         let task = Task { [admission] in
+            let client = client.gated {
+                guard !admission.isClosed, !isOnDeviceOnly(), ownModel.id == profile.id,
+                      try !queue.isKeptPrivate(job) else { return false }
+                return try queue.job(id: job.id)?.desired == true
+            }
             guard !Task.isCancelled, !admission.isClosed, !isOnDeviceOnly(), ownModel.id == profile.id else { return }
             let model: OwnModelDescription
             do {

@@ -117,6 +117,34 @@ final class OwnModelClientTests: XCTestCase {
         }
     }
 
+    func testARevokedRouteStopsLaterMetadataAndWarmupRequests() async throws {
+        let endpoint = try OwnModelEndpoint("https://models.example.com")
+        actor Requests {
+            var count = 0
+            func record() { count += 1 }
+        }
+        let requests = Requests()
+        let revoked = Revocation()
+        let client = OwnModelClient { _, _, _ in
+            await requests.record()
+            revoked.close()
+            return (404, Data())
+        }.gated { revoked.isOpen }
+        do {
+            _ = try await client.metadata(.init(id: "fixture"), endpoint: endpoint, key: nil, allowWarmup: true)
+            XCTFail("The cancelled route should not send a second request")
+        } catch is CancellationError {
+            let count = await requests.count
+            XCTAssertEqual(count, 1)
+        }
+    }
+
+    private final class Revocation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var closed = false
+        var isOpen: Bool { lock.withLock { !closed } }
+        func close() { lock.withLock { closed = true } }
+    }
     private func expect(_ error: OwnModelError, _ operation: () async throws -> Void,
                         file: StaticString = #filePath, line: UInt = #line) async {
         do {

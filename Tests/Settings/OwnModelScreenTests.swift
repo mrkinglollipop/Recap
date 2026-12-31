@@ -35,7 +35,7 @@ final class OwnModelScreenTests: XCTestCase {
         let size = scene.coordinateSpace.bounds.size
         let content = NavigationStack { screen }
             .environment(\.colorScheme, scheme).preferredColorScheme(scheme)
-        try await LiveAccessibility.host(content, size: size) { view in
+        try await LiveAccessibility.host(content, size: size, sizeClass: scene.traitCollection.horizontalSizeClass) { view in
             let elements = LiveAccessibility.elements(in: view)
             XCTAssertTrue(elements.contains { $0.label.localizedCaseInsensitiveContains(action) }, name)
             let image = UIGraphicsImageRenderer(bounds: view.bounds).image { _ in

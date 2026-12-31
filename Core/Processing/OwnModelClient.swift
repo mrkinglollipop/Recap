@@ -13,6 +13,16 @@ struct OwnModelClient: Sendable {
 
     init(send: @escaping Send = OwnModelHTTP.send) { self.send = send }
 
+    /// Recheck the selected route and privacy at every request, including native metadata,
+    /// a synthetic warm-up, and each later turn.
+    func gated(by permitsRequest: @escaping @Sendable () throws -> Bool) -> OwnModelClient {
+        OwnModelClient { request, endpoint, purpose in
+            try Task.checkCancellation()
+            guard try permitsRequest() else { throw CancellationError() }
+            return try await send(request, endpoint, purpose)
+        }
+    }
+
     func check(_ endpoint: OwnModelEndpoint, key: String?) async throws -> [OwnModelDescription] {
         let request = Self.request(endpoint.url(for: .models), key: key, timeout: 12)
         let (status, data) = try await send(request, endpoint, .check)
