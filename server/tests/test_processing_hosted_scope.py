@@ -347,6 +347,9 @@ def test_marked_hosted_audio_round_trip_without_provider(tmp_path):
         world.client = client
         a = h.account()
         enrolled(h, a)
+        usage = client.get('/v1/hosted/usage', headers=mheaders(a)).json()
+        assert usage['features'] == ['audio']
+        assert usage['request_limits'] == {} and usage['stop_reason'] is None
         start = h.clock.now_ms() + 1
         end = start + FRAMES * 20
         seg, data = uid(), capture(start=start)
