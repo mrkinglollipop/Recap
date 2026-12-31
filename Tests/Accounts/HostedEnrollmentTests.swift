@@ -30,7 +30,8 @@ import XCTest
         XCTAssertEqual(try AccountSessionStore(items: f.items).read()?.accountID, "fixture-account")
         XCTAssertEqual(try KeyStore(secItems: f.items).read(for: .openrouter), "fixture-personal-key")
         XCTAssertTrue(settings.bool(forKey: "processing.onDeviceOnly"))
-        XCTAssertEqual(try f.db.queue.read { try Int.fetchAll($0, sql: "SELECT id FROM conversation") }, [41])
+        let untouched = try await f.db.queue.read { try Int.fetchAll($0, sql: "SELECT id FROM conversation") }
+        XCTAssertEqual(untouched, [41])
     }
 
     func testInvalidInvitationLeavesNoSessionOrMembership() async throws {
