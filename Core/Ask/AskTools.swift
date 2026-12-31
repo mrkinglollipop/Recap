@@ -252,7 +252,7 @@ struct AskTools {
             let rows = try Row.fetchAll(db, sql: """
                 SELECT id,start_time,end_time,day FROM conversation c
                 WHERE \(HostedConversationEligibility.eligibleConversationSQL) ORDER BY start_time DESC,id DESC
-                """, arguments: [eligibility.joinedAt])
+                """, arguments: ["joinedAt": eligibility.joinedAt])
             let result: [[String: Any]] = rows.compactMap { row in
                 let day: String = row["day"]
                 guard (from.isEmpty || from <= day), (to.isEmpty || to >= day) else { return nil }

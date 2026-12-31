@@ -346,6 +346,23 @@ final class HostedSummaryTests: XCTestCase {
         XCTAssertEqual(try topics.topic(topic)?.summary,
                        "Summary of the newer recording. Conversations from before you joined Recap Cloud aren’t included.")
     }
+    func testHostedTemplateDoesNotSendAnOutlineWithUnknownProvenance() async throws {
+        let fixture = try QueueFixture()
+        let conversation = try fixture.conversation([("New recording fixture", t0, t0 + 10_000)])
+        let h = try Harness(info: configInfo, now: { fixture.now })
+        let service = TemplateResultService(database: fixture.database, defaults: try AccountSettings(database: fixture.database),
+                                            client: h.router, now: { fixture.now })
+        let template = RecapTemplate(uid: "template-fixture", name: "Fixture template",
+                                     outline: "Unproven historical detail", role: nil)
+        do {
+            _ = try await service.generate(conversationID: conversation, template: template)
+            XCTFail("Expected the unproven outline to stay on this phone")
+        } catch let error as HostedSummaryError {
+            XCTAssertTrue(error.unsent)
+        }
+        XCTAssertTrue(h.server.putRequests.isEmpty)
+        XCTAssertTrue(h.personal.requests.isEmpty)
+    }
     func testTopicGrouperOrganizeRoutesToHostedSummary() async throws {
         let fixture = try QueueFixture()
         let store = PeopleTopicsStore(database: fixture.database, now: { fixture.now })

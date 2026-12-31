@@ -200,6 +200,26 @@ import Security
         XCTAssertEqual(try fixture.desired(after).first?.state, "queued")
     }
 
+    func testSavedHostedRequestBecomesIneligibleWhenOneInputIsForgotten() throws {
+        let fixture = try QueueFixture()
+        let conversation = try fixture.conversation([("Current fixture words", t0, t0 + 10_000)])
+        let job = try XCTUnwrap(fixture.desired(conversation).first)
+        let limit = HostedCloudUsage.RequestLimit(maxBodyBytes: 1_000_000, maxPartBytes: 524_288,
+                                                  maxInputTokens: 131_072, maxOutputTokens: 65_536, maxParts: 64)
+        let cutoff = t0 - 60_000
+        _ = try XCTUnwrap(fixture.queue.prepareHosted(job, limits: limit, hostedID: UUID(), joinedAfter: cutoff, gate: { _ in true }))
+        try fixture.database.queue.read { db in
+            XCTAssertTrue(try ProcessingQueue.storedHostedInputsAreAfter(db, generation: job.generation, cutoff: cutoff))
+        }
+        try fixture.write { db in
+            let segment = try XCTUnwrap(Int64.fetchOne(db, sql: "SELECT id FROM segment ORDER BY id LIMIT 1"))
+            try db.execute(sql: "INSERT INTO forgotten_range(segment_id,start_time,end_time) VALUES(?,?,?)",
+                           arguments: [segment, t0, t0 + 5_000])
+        }
+        try fixture.database.queue.read { db in
+            XCTAssertFalse(try ProcessingQueue.storedHostedInputsAreAfter(db, generation: job.generation, cutoff: cutoff))
+        }
+    }
     func testSummaryJobForNewConversationsUsesSummaryAllowanceAndApplies() async throws {
         let fixture = try QueueFixture()
         let server = FakeHostedServer()

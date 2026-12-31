@@ -360,8 +360,17 @@ actor TemplateResultService {
                 throw HostedSummaryError(message: HostedConversationEligibility.privateNotice, unsent: true)
             }
         }
+        let lines: [ProcessingStore.TranscriptLine]
+        if hosted != nil {
+            // Saved speaker names may have come from earlier conversations.
+            lines = transcript.lines.map { line in
+                var clean = line
+                clean.speaker = nil
+                return clean
+            }
+        } else { lines = transcript.lines }
         let built = try LocalExtractionInput.build(startTime: row["start_time"], endTime: row["end_time"], timeZone: timeZone,
-                                                   lines: transcript.lines, template: outline)
+                                                   lines: lines, template: outline)
         if hosted != nil {
             // The supplied outline is formatting; don't include cached recaps, extracted items, or saved names.
             return Input(text: built.text, fingerprint: RefreshInputs.hash(built.text),
@@ -440,6 +449,11 @@ actor TemplateResultService {
             guard let input = try Self.input(db, database: database, conversationID: conversationID, outline: template.outline, hosted: hosted) else { throw Failure.noTranscript }
             if !force, let saved = try TemplateResults.load(db, conversationID: conversationID, templateUID: template.uid),
                saved.fingerprint == input.fingerprint { return .saved(saved) }
+            // A saved custom outline can contain text from a pre-join template suggestion. Until
+            // its origin is recorded, do not forward it as context even for an eligible recording.
+            if hosted != nil, !RecapTemplate.Role.allCases.map(RecapTemplates.builtIn).contains(template.outline) {
+                throw HostedSummaryError.unverifiableSource
+            }
             if !route.usesHostedAllowance, try SpendLedger.over(db, now: stamp, timeZone: .current, threshold: SpendThreshold(defaults: defaults).microUSD,
                                              reserved: SpendHolds.inFlight(db)) { throw Failure.allowance }
             guard try RefreshInputs.purchase(db, item: item, fingerprint: input.purchaseFingerprint, now: stamp) else { throw Failure.repeated }

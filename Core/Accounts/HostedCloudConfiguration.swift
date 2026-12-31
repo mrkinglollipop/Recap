@@ -42,7 +42,9 @@ struct HostedConversationEligibility {
 
     // `c` is the conversation. Forgotten spans only cover their recording lane.
     static let eligibleConversationSQL = """
-        c.state!='merged' AND c.start_time>?
+        c.state!='merged' AND c.start_time>:joinedAt
+        AND (c.import_id IS NULL OR EXISTS(SELECT 1 FROM outside_import i
+             WHERE i.id=c.import_id AND i.time_known=1 AND i.recorded_at>:joinedAt))
         AND NOT EXISTS(SELECT 1 FROM rule_processing_interval r WHERE r.private_level IS NOT NULL
                        AND r.start_time<=c.end_time AND (r.end_time IS NULL OR r.end_time>c.start_time))
         AND NOT EXISTS(SELECT 1 FROM forgotten_range f JOIN segment s ON s.id=f.segment_id
@@ -50,8 +52,8 @@ struct HostedConversationEligibility {
         """
 
     func includes(_ db: Database, conversation id: Int64) throws -> Bool {
-        try Bool.fetchOne(db, sql: "SELECT \(Self.eligibleConversationSQL) FROM conversation c WHERE id=?",
-                          arguments: [joinedAt, id]) == true
+        try Bool.fetchOne(db, sql: "SELECT \(Self.eligibleConversationSQL) FROM conversation c WHERE id=:id",
+                          arguments: ["joinedAt": joinedAt, "id": id]) == true
     }
 
     func includes(_ db: Database, _ inputs: ProcessingQueue.Inputs) throws -> Bool {
@@ -66,11 +68,16 @@ struct HostedConversationEligibility {
     }
 
     func safeSpan(_ db: Database, start: Int64, end: Int64, segment: Int64?) throws -> Bool {
-        guard start > joinedAt, try !RuleProcessingIntervals.policy(db, start: start, end: end).isKeptPrivate else { return false }
+        guard start > joinedAt, end >= start, try !RuleProcessingIntervals.policy(db, start: start, end: end).isKeptPrivate else { return false }
         let lane: Int64?
         if let segment {
             guard let row = try Row.fetchOne(db, sql: "SELECT import_id FROM segment WHERE id=?", arguments: [segment]) else { return false }
             lane = row["import_id"]
+            if let lane {
+                guard try Bool.fetchOne(db, sql: """
+                    SELECT time_known=1 AND recorded_at>? FROM outside_import WHERE id=?
+                    """, arguments: [joinedAt, lane]) == true else { return false }
+            }
         } else { lane = nil }
         return try Bool.fetchOne(db, sql: """
             SELECT NOT EXISTS(SELECT 1 FROM forgotten_range f JOIN segment s ON s.id=f.segment_id

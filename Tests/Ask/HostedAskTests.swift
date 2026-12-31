@@ -290,6 +290,15 @@ final class HostedAskTests: XCTestCase {
 
     // MARK: - Pre-join and personal-key history
 
+    func testUnknownImportTimeDoesNotBecomeProofItWasRecordedAfterJoining() throws {
+        let fixture = try AskToolFixture()
+        let gate = HostedConversationEligibility(joinedAt: MadeFixture.t1 - 100_000)
+        try fixture.database.queue.read { db in
+            XCTAssertTrue(try gate.includes(db, conversation: 1), "A known, eligible recording still works")
+            XCTAssertFalse(try gate.includes(db, conversation: 3), "A time-unknown import stays on the phone")
+        }
+    }
+
     func testAskFromPreJoinConversationExplainsWithoutSending() async throws {
         let fixture = try AskToolFixture(), server = HostedAskFakeServer()
         let span = try await fixture.database.queue.read { db in

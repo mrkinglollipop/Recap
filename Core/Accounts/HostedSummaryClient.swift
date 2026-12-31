@@ -335,6 +335,8 @@ final class HostedSummaryExecutor: @unchecked Sendable {
                             discarded = true
                             return .discarded
                         }
+                        guard !onDeviceOnly(), (try? membershipStore.read()) == membership else { throw HostedSummaryError.routeChanged }
+                        try check(eligibility)
                         // Persist payload and outcome atomically under the job ID before the collector can acknowledge.
                         try await self.jobStore.recordSummaryResult(json, id: job.id, scope: job.scope)
                         return .applied

@@ -47,6 +47,7 @@ struct HostedJobClient: HostedJobRemote {
     let access: (HostedStoredJob) async throws -> HostedCloudMembership?
     let http: any AccountHTTPTransport
     var onResponse: ((HTTPURLResponse, Data) -> Void)? = nil
+    var authorizeSubmission: ((HostedStoredJob) throws -> Bool)? = nil
 
     init(configuration: HostedCloudConfiguration, http: any AccountHTTPTransport = AccountURLSession(timeout: 20),
          access: @escaping (HostedStoredJob) async throws -> HostedCloudMembership?) {
@@ -95,6 +96,7 @@ struct HostedJobClient: HostedJobRemote {
         request.httpBody = body
         if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         request.setValue("Bearer " + membership.session.token, forHTTPHeaderField: "Authorization")
+        if method == "PUT", let authorizeSubmission, try !authorizeSubmission(job) { throw Failure.noAccess }
         let (data, response) = try await http.data(for: request)
         guard let response = response as? HTTPURLResponse else { throw Failure.invalidResponse }
         onResponse?(response, data)

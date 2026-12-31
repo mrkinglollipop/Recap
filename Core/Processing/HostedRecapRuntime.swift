@@ -84,8 +84,9 @@ actor HostedRecapRuntime {
         guard !onDeviceOnly, job.desired, ["extract", "day", "week"].contains(job.kind), job.reason != "ask",
               try !queue.isKeptPrivate(db, job),
               try ProcessingQueue.storedHostedInputsAreAfter(db, generation: job.generation, cutoff: membership.joinedAt) else { return false }
+        let eligibility = HostedConversationEligibility(joinedAt: membership.joinedAt)
         if job.kind == "extract" {
-            guard let id = Int64(job.target),
+            guard let id = Int64(job.target), try eligibility.includes(db, conversation: id),
                   let conv = try Row.fetchOne(db, sql: "SELECT state,start_time,transcript_rev FROM conversation WHERE id=?", arguments: [id]),
                   (conv["state"] as String) == "closed",
                   (conv["start_time"] as Int64) > membership.joinedAt,
@@ -95,12 +96,12 @@ actor HostedRecapRuntime {
         // Summary inputs must not include any conversation that predates joining this phone.
         guard let material = try RollupInputBuilder.collect(db, key: job.target, timeZone: queue.store.timeZone),
               !material.isEmpty else { return false }
-        let starts = material.items.map(\.conversationStart) + material.conversations.map(\.startTime)
-        guard !starts.isEmpty, starts.allSatisfy({ $0 > membership.joinedAt }),
+        let ids = Set(material.items.map(\.conversationID) + material.conversations.map(\.id))
+        guard !ids.isEmpty, try ids.allSatisfy({ try eligibility.includes(db, conversation: $0) }),
               material.items.allSatisfy({ $0.sources.allSatisfy { $0[0] > membership.joinedAt } }) else { return false }
         // A newer recap or item may carry source text from an older conversation.
         for run in Set(material.items.map(\.runID) + material.conversations.map(\.runID)) {
-            if try !queue.runInputs(db, run: run).isAfter(membership.joinedAt) { return false }
+            if try !eligibility.includes(db, queue.runInputs(db, run: run)) { return false }
         }
         return true
     }
@@ -219,11 +220,18 @@ actor HostedRecapRuntime {
         let onDeviceOnly = self.onDeviceOnly
         let queue = self.queue
         let joinedAfter = currentMembership()?.joinedAt
-        let remote = HostedJobClient(configuration: configuration, http: http) { job in
+        var remote = HostedJobClient(configuration: configuration, http: http) { job in
             // Recheck the privacy switch before every hosted network call, including a lost-reply recovery PUT.
             guard !onDeviceOnly(), let membership = (try? membershipStore.read()) ?? nil else { return nil }
             guard try !queue.retireDisabledCalendarHosted(hostedID: job.id) else { return nil }
             return membership
+        }
+        remote.authorizeSubmission = { job in
+            guard !onDeviceOnly(), let joinedAfter, let current = try membershipStore.read(),
+                  current.active, current.joinedAt == joinedAfter, current.origin == job.scope.origin,
+                  current.session.accountID == job.scope.accountID else { return false }
+            guard try queue.hostedNeed(forHostedID: job.id, joinedAfter: joinedAfter)?.need == .needed else { return false }
+            return !onDeviceOnly() && (try? membershipStore.read()) == current
         }
         let collector = HostedJobCollector(store: jobStore, remote: remote)
         return try await collector.advance(id: stored.id, scope: scope, now: now(), allowSubmit: allowSubmit, need: { _ in
