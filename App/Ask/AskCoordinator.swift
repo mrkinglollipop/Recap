@@ -335,7 +335,7 @@ import UniformTypeIdentifiers
                 self.running = false
                 switch result {
                 case .failed(let error): self.message = error.errorDescription
-                case .ownModelFailed(let error): self.message = error.errorDescription
+                case .ownModelFailed: break // The failed personal exchange shows its saved explanation and next action.
                 case .hostedFailed(let failure): self.hostedNotice = failure.notice
                 default: break
                 }

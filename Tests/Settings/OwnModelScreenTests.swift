@@ -23,6 +23,12 @@ final class OwnModelScreenTests: XCTestCase {
                 let view = OwnModelSetupScreen(provider: provider, selection: selection, stage: state)
                 try await inspect(AnyView(view), name: name + "-" + mode, action: action, scheme: scheme)
             }
+            try await inspect(AnyView(OwnModelAskFailureView(reason: "tools", message: nil, action: {})),
+                              name: "ask-unsupported-" + mode, action: "Choose Another Model", scheme: scheme)
+            try await inspect(AnyView(OwnModelAskFailureView(reason: "offline", message: nil, action: {})),
+                              name: "ask-offline-" + mode, action: "Try Again", scheme: scheme)
+            try await inspect(AnyView(OwnModelRecapWaitNotice()), name: "recap-waiting-" + mode,
+                              action: "Waiting for your computer", scheme: scheme)
             _ = try selection.activate(endpoint: address, model: long, key: nil)
             let view = OwnModelSetupScreen(provider: provider, selection: selection)
             try await inspect(AnyView(view), name: "saved-" + mode, action: "Change Model", scheme: scheme)

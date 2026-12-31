@@ -113,6 +113,12 @@ final class AskStore {
                   let value = try? JSONSerialization.jsonObject(with: bytes) as? [String: String] else { return nil }
             return (value["type"] ?? "", value["message"] ?? "")
         }
+        var ownModelFailureReason: String? {
+            guard let errorDetail, let bytes = errorDetail.data(using: .utf8),
+                  let value = try? JSONDecoder().decode([String: String].self, from: bytes),
+                  value["type"] == "own_model" else { return nil }
+            return value["reason"] ?? "other"
+        }
         /// One plain line for a failed answer. The provider's own wording stays in the log only.
         var plainError: String? {
             guard let error = providerError else { return nil }

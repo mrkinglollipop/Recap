@@ -809,15 +809,7 @@ struct RecapView: View {
             Text(Self.title(conversation)).font(.title2.bold()).foregroundStyle(conversation.hasFinalRecap ? Color.primary : Color.recapQuiet)
                 .fixedSize(horizontal: false, vertical: true).accessibilityAddTraits(.isHeader)
             if detail.waitingOnOwnModel && !ProviderSettings.shared.onDeviceOnly {
-                Label {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Waiting for your computer").fontWeight(.semibold)
-                        Text("Recap will write this when your computer answers.")
-                        Text("Your model receives text, not recordings.")
-                    }
-                } icon: { Image(systemName: "clock").accessibilityHidden(true) }
-                .font(.footnote).foregroundStyle(.recapQuiet)
-                .accessibilityElement(children: .combine).accessibilityIdentifier("recap.ownModel.waiting")
+                OwnModelRecapWaitNotice()
             } else if let failure = recapFailure,
                (detail.ownModelFailed || detail.deviceUpdateFailed || wandFixture == "failure" || wandFixture == "server-failure" || !conversation.hasFinalRecap),
                !conversation.isUpdating {
@@ -1905,5 +1897,20 @@ private struct RecapReadyKey: Equatable {
     /// True only when the same conversation, already loaded, goes from no recap to a written one.
     static func justWritten(_ old: RecapReadyKey, _ new: RecapReadyKey) -> Bool {
         old.id == new.id && old.loaded && !old.written && new.written
+    }
+}
+
+
+struct OwnModelRecapWaitNotice: View {
+    var body: some View {
+        Label {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Waiting for your computer").fontWeight(.semibold)
+                Text("Recap will write this when your computer answers.")
+                Text("Your model receives text, not recordings. No paid key is used.")
+            }
+        } icon: { Image(systemName: "clock").accessibilityHidden(true) }
+        .font(.footnote).foregroundStyle(.recapQuiet)
+        .accessibilityElement(children: .combine).accessibilityIdentifier("recap.ownModel.waiting")
     }
 }

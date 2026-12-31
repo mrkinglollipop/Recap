@@ -22,7 +22,14 @@ struct OwnModelAskLoop {
     var progress: @Sendable (AskToolLoop.Progress) async -> Void = { _ in }
 
     static func errorDetail(_ error: OwnModelError) -> String? {
-        guard let data = try? JSONSerialization.data(withJSONObject: ["type": "own_model", "message": error.errorDescription ?? "Try again."])
+        let reason = switch error {
+        case .doesNotUseTools: "tools"
+        case .unreachable: "offline"
+        default: "other"
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: [
+            "type": "own_model", "reason": reason, "message": error.errorDescription ?? "Try again."
+        ])
         else { return nil }
         return String(decoding: data, as: UTF8.self)
     }
