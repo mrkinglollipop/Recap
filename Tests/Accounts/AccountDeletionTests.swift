@@ -353,11 +353,24 @@ final class AccountDeletionTests: XCTestCase {
         await f.model.refresh(); let count = f.apple.authorizations; await f.model.cancel(anchor: UIWindow())
         XCTAssertEqual(f.apple.authorizations, count); XCTAssertNotNil(f.model.pending)
     }
+    private func saveHostedCredentials(items: FakeArchiveSecItems, accountID: String) throws
+        -> (HostedCloudMembershipStore, HostedDeletionReceiptStore) {
+        let origin = URL(string: "https://cloud.example.org")!
+        let session = AccountSession(token: "fixture-hosted-session", accountID: accountID, appleUser: "fixture-sub",
+                                     created: false, issuingOrigin: origin)
+        let membership = HostedCloudMembershipStore(items: items)
+        let receipt = HostedDeletionReceiptStore(items: items)
+        try membership.save(HostedCloudMembership(origin: origin, session: session, joinedAt: 1, active: false))
+        try receipt.save(HostedDeletionReceipt(secret: "fixture-receipt", origin: origin, accountID: accountID, firstSubmittedAt: 2))
+        return (membership, receipt)
+    }
+
     @MainActor func testLocalEraseRemovesDatabaseAudioKeysSessionProviderNotionAndMirrorOptIn() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("a10-" + UUID().uuidString)
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent("a10-extra-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root); try? FileManager.default.removeItem(at: temp) }
         let storage = try RecapStorage(root: root), items = FakeArchiveSecItems()
+        let (membership, receipt) = try saveHostedCredentials(items: items, accountID: "account-a")
         let store = AccountKeyStore(items: items)
         let key = StoredAccountKey(accountID: "account-a", keyID: String(repeating: "a", count: 32), ordinal: 1, bytes: Data(repeating: 42, count: 32))
         try store.addDevice(key); try store.addSynced(key); try store.addCandidate(key)
@@ -380,6 +393,8 @@ final class AccountDeletionTests: XCTestCase {
         defaults.set(true, forKey: "mirror.optIn"); defaults.set("fixture", forKey: "account.preference")
         try AccountLocalEraser(storage: storage, items: items, extraDirectories: [temp], markerURL: root.deletingLastPathComponent().appendingPathComponent("a10-marker-" + UUID().uuidString), resetPreferences: { defaults.removePersistentDomain(forName: suite) }).erase(accountID: "account-a")
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.path)); XCTAssertFalse(FileManager.default.fileExists(atPath: temp.path))
+        XCTAssertNil(try membership.read())
+        XCTAssertNil(try receipt.read())
         XCTAssertNil(try AccountSessionStore(items: items).read()); XCTAssertNil(try store.readProfileID())
         XCTAssertTrue(try store.keys(accountID: "account-a").isEmpty); XCTAssertTrue(try store.candidates(accountID: "account-a").isEmpty)
         XCTAssertEqual(try store.readKey(accountID: otherKey.accountID, keyID: otherKey.keyID)?.bytes, otherKey.bytes)
@@ -426,11 +441,14 @@ final class AccountDeletionTests: XCTestCase {
             try Data("audio".utf8).write(to: root.appendingPathComponent("fixture.opuslog"))
             try contents.write(to: marker)
             let items = FakeArchiveSecItems()
+            let (membership, receipt) = try saveHostedCredentials(items: items, accountID: "account-a")
             try AccountSessionStore(items: items).save(AccountSession(token: "fixture-session", accountID: "account-a", appleUser: "fixture-sub", created: false))
             try AccountLocalEraser.resumePendingErase(markerURL: marker, directories: [root], items: items, resetPreferences: {})
             XCTAssertFalse(FileManager.default.fileExists(atPath: root.path)); XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
             // Even when the marker can't name the account, the session and other service-wide credentials go.
             XCTAssertNil(try AccountSessionStore(items: items).read())
+            XCTAssertNil(try membership.read())
+            XCTAssertNil(try receipt.read())
         }
     }
     /// The marker tracks data only. A failed credential delete still reports, but once the data is gone the marker
@@ -493,10 +511,13 @@ final class AccountDeletionTests: XCTestCase {
 
         // Storage reopens the same root: a new sign-in records there before the next launch, which still can't remove the item.
         try Data("new".utf8).write(to: root.appendingPathComponent("new.opuslog"))
+        let (membership, receipt) = try saveHostedCredentials(items: items, accountID: "account-b")
         try AccountSessionStore(items: items).save(AccountSession(token: "new-session", accountID: "account-b", appleUser: "fixture-sub", created: false))
         try AccountLocalEraser.resumePendingErase(markerURL: marker, directories: [root, other], items: items, resetPreferences: { XCTFail("already reset") })
         XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("new.opuslog").path))
         XCTAssertEqual(try AccountSessionStore(items: items).read()?.token, "new-session")
+        XCTAssertEqual(try membership.read()?.session.accountID, "account-b")
+        XCTAssertEqual(try receipt.read()?.accountID, "account-b")
         XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
 
         // Once the obstruction clears, the retry finishes and the new data is still there.
