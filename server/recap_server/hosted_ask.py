@@ -93,7 +93,7 @@ def release_unsent(conn, account):
     """Before enrollment erasure, drop holds for rounds accepted but not yet marked as dispatched."""
     rows = conn.execute(
         'SELECT r.exchange_id,r.round,r.send_id FROM hosted_ask_round r '
-        'JOIN hosted_job_charge c ON c.id=r.send_id WHERE r.account_id=? AND r.sent_at IS NULL',
+        'WHERE r.account_id=? AND r.sent_at IS NULL',
         (account,),
     ).fetchall()
     for exchange, number, send_id in rows:
