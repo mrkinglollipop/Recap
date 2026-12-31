@@ -142,7 +142,7 @@ targets:
           hosted = os.environ.get("RECAP_HOSTED_HOST", "").strip()
           if hosted:
               info["RecapHostedURL"] = "https://" + hosted
-              info["RecapHostedProcessingDisclosure"] = os.environ.get("RECAP_HOSTED_PROCESSING_DISCLOSURE", "").strip()
+              info["RecapHostedProcessingDisclosure"] = "Your recordings are sent to Recap's test server and transcribed on the developer's own computer or on that server. Only text, never audio, goes to an AI provider in the United States, which writes your recaps and answers your questions. Recordings stay on the test server until you delete them."
           policy = os.environ.get("RECAP_PRIVACY_POLICY_DESTINATION", "").strip()
           info["RecapPrivacyPolicyURL"] = "https://" + policy if policy else ""
           dsn = os.environ.get("RECAP_SENTRY_DSN", "")

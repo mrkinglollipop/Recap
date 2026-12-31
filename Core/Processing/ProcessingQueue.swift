@@ -371,7 +371,7 @@ final class ProcessingQueue {
     var batchRouteLive: (ProcessingProvider) -> Bool = { (_: ProcessingProvider) -> Bool in false }
     /// True when the active hosted membership owns this job, so live hosted routing and personal
     /// batch admission agree on the same boundary.
-    var isHostedOwned: ((Job) -> Bool)? = nil
+    var isHostedOwned: ((Database, Job) -> Bool)? = nil
     /// P9 (flow 10): true while month-to-date spend, plus the micro-USD reserved for batch lines
     /// still uncosted in submissions in flight (`SpendHolds.inFlight`, fix 2) and those already
     /// chosen in the same `prepareBatch`, is over the threshold; read inside `prepare`. A nil
@@ -1038,7 +1038,7 @@ final class ProcessingQueue {
     func releaseUnconfiguredHosted() throws {
         let stamp = now()
         try store.database.queue.write { db in
-            let generations = try String.fetchAll(db, sql: "SELECT value FROM setting WHERE key LIKE 'hosted.current.%'")
+            let generations = try String.fetchAll(db, sql: "SELECT value FROM setting WHERE key LIKE 'hosted.id.%'")
             for generation in generations {
                 for job in try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? AND part<=parts AND state IN ('sending','queued') ORDER BY part",
                                             arguments: [generation]).map(Job.init) {
@@ -3142,7 +3142,7 @@ extension ProcessingQueue {
         for generation in generations {
             var rows = try batchParts(db, generation)
             guard let first = rows.first else { continue }
-            if isHostedOwned?(first) == true { continue }
+            if isHostedOwned?(db, first) == true { continue }
             if try blockUnresolvedFirstRecapPurchase(db, job: first, at: stamp) { continue }
             if firstRecapsOnly, try !ServerFirstRecapReference.isEligible(db, job: first) { continue }
             if firstRecapsOnly, try ServerFirstRecapPolicy.chosePhone(db, generation: generation) { continue }

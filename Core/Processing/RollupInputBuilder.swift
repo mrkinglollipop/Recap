@@ -106,8 +106,9 @@ struct RollupInputBuilder {
             let text = render(shortened, timeZone: timeZone, template: template)
             if fits(text) { return (shortened, text) }
         }
-        var items = material.items
-        var notes = material.conversations
+        let compact = shortened(material, limit: 20)
+        var items = compact.items
+        var notes = compact.conversations
         while !items.isEmpty || !notes.isEmpty {
             if !items.isEmpty {
                 items.removeFirst(max(1, items.count / 4))

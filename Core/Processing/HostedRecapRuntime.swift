@@ -8,16 +8,14 @@ struct HostedOwnership {
     let membershipStore: HostedCloudMembershipStore
     let onDeviceOnly: @Sendable () -> Bool
 
-    func owns(_ job: ProcessingQueue.Job) -> Bool {
-        guard let membership = try? membershipStore.read(), membership.origin == configuration.origin,
-              membership.active, !onDeviceOnly(), job.desired, job.state == "queued",
+    func owns(_ db: Database, _ job: ProcessingQueue.Job) -> Bool {
+        guard !onDeviceOnly(), job.desired, job.state == "queued",
               ["extract", "day", "week"].contains(job.kind), job.reason != "ask" else { return false }
         do {
-            guard try !queue.isKeptPrivate(job) else { return false }
-            return try queue.store.database.queue.read { db in
-                try HostedRecapRuntime.eligible(db, job, membership: membership, queue: queue, onDeviceOnly: false)
-            }
-        } catch { return false }
+            guard let membership = try membershipStore.read(), membership.origin == configuration.origin,
+                  membership.active else { return false }
+            return try HostedRecapRuntime.eligible(db, job, membership: membership, queue: queue, onDeviceOnly: false)
+        } catch { return true }
     }
 }
 

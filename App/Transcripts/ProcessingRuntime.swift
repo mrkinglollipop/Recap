@@ -282,7 +282,7 @@ final class ProcessingRuntime {
             guard let root = database.storageRoot?.appendingPathComponent("hosted-jobs", isDirectory: true) else { return nil }
             let ownership = HostedOwnership(queue: queue, configuration: configuration, membershipStore: hostedMembership,
                                             onDeviceOnly: onDeviceOnly)
-            queue.isHostedOwned = { ownership.owns($0) }
+            queue.isHostedOwned = { ownership.owns($0, $1) }
             return HostedRecapRuntime(queue: queue, configuration: configuration, membershipStore: hostedMembership,
                                       jobStore: HostedJobStore(root: root), now: now, onDeviceOnly: onDeviceOnly)
         }
