@@ -90,6 +90,7 @@ struct OwnModelAskLoop {
                 try checkGate()
                 let response = try await client.chat(profile.endpoint, key: profile.key, body: payload)
                 try checkGate()
+                try OwnModelClient.requireUnclippedPrompt(response, context: model.context, outputCap: payload["max_tokens"] as? Int ?? 0)
                 let answer = response.message.content ?? ""
                 if response.finishReason == "stop" {
                     guard !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw OwnModelError.invalidReply }

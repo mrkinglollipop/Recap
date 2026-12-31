@@ -97,6 +97,7 @@ struct OwnModelClient: Sendable {
                                         inputTokens: Self.tokenEstimate(instructions) + Self.tokenEstimate(input))
         let body: [String: Any] = ["model": model, "messages": messages, "max_tokens": cap, "stream": false]
         let reply = try await chat(endpoint, key: key, body: body)
+        try Self.requireUnclippedPrompt(reply, context: context, outputCap: cap)
         if reply.finishReason == "length" { throw OwnModelError.outputLimit }
         guard reply.finishReason == "stop", let content = reply.message.content else { throw OwnModelError.invalidReply }
         return try Self.recapObject(content)
@@ -123,6 +124,13 @@ struct OwnModelClient: Sendable {
         return cap
     }
 
+    /// Some engines trim a prompt to the configured window and still say "stop".
+    /// Refuse a reply when their token count shows the input consumed the answer's space.
+    static func requireUnclippedPrompt(_ reply: ChatChoice, context: Int?, outputCap: Int) throws {
+        guard let context = validContext(context), let prompt = reply.promptTokens else { return }
+        if prompt > context - outputCap { throw OwnModelError.contextLimit }
+    }
+
     static func recapObject(_ content: String) throws -> Data {
         var text = content.trimmingCharacters(in: .whitespacesAndNewlines)
         if let newline = text.firstIndex(of: "\n"), text.hasSuffix("```"),
@@ -144,7 +152,8 @@ struct OwnModelClient: Sendable {
         let (status, data) = try await send(request, endpoint, .inference)
         guard status == 200 else { throw Self.rejection(status, data: data, tools: body["tools"] != nil) }
         guard let reply = try? JSONDecoder().decode(ChatCompletion.self, from: data),
-              let choice = reply.choices.first else { throw OwnModelError.invalidReply }
+              var choice = reply.choices.first else { throw OwnModelError.invalidReply }
+        choice.promptTokens = reply.usage?.promptTokens
         return choice
     }
 
@@ -214,10 +223,18 @@ struct OwnModelClient: Sendable {
             enum CodingKeys: String, CodingKey { case name, model; case contextLength = "context_length" }
         }
     }
-    private struct ChatCompletion: Decodable { let choices: [ChatChoice] }
+    private struct ChatCompletion: Decodable {
+        let choices: [ChatChoice]
+        let usage: Usage?
+        struct Usage: Decodable {
+            let promptTokens: Int?
+            enum CodingKeys: String, CodingKey { case promptTokens = "prompt_tokens" }
+        }
+    }
     struct ChatChoice: Decodable {
         let finishReason: String?
         let message: Message
+        var promptTokens: Int? = nil
         enum CodingKeys: String, CodingKey { case message; case finishReason = "finish_reason" }
         struct Message: Decodable {
             let content: String?

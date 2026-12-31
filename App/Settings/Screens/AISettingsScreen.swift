@@ -75,7 +75,8 @@ struct AISettingsScreen: View {
                 }
                 .accessibilityIdentifier("ai.ownModel")
             }
-            AIAccountsSection(claude: claude, openAI: openAI, google: google, onDeviceOnly: provider.onDeviceOnly)
+            AIAccountsSection(claude: claude, openAI: openAI, google: google, onDeviceOnly: provider.onDeviceOnly,
+                              hasOwnModel: activeOwnModelTitle != nil)
             Section {
                 NavigationLink { ImproveView(model: spending) } label: {
                     if spending.improveValue.isEmpty { Text("Improve Recaps") }
@@ -152,13 +153,14 @@ struct AIAccountsSection: View {
     @ObservedObject var openAI: ClaudeSettings
     @ObservedObject var google: ClaudeSettings
     var onDeviceOnly = false
+    var hasOwnModel = false
     @State private var adding: AIAccountVendor?
     var body: some View {
         let vendors = [claude.accountListVendor, openAI.accountListVendor, google.accountListVendor]
         let items = AIAccountList.items(vendors)
         let auto = AIAccountList.autoSwitch(vendors)
         Section {
-            if items.isEmpty && !onDeviceOnly {
+            if items.isEmpty && !onDeviceOnly && !hasOwnModel {
                 Text("Add an API key to write recaps.").foregroundStyle(.secondary)
             }
             ForEach(items) { item in
@@ -321,6 +323,8 @@ struct AIModelScreen: View {
     var provider: ProviderSettings?
     @State private var ownModelActive = false
     @State private var ownModelTitle: String?
+    @State private var pendingCloudModel: String?
+    @State private var changeFailed = false
     var body: some View {
         // GEM2: every vendor's models, questions included.
         AIModelList(claude: claude, vendors: AIModels.vendors, selected: isSelected,
@@ -343,13 +347,34 @@ struct AIModelScreen: View {
             if questions {
                 Section {
                     AIModelChoiceRow(title: "Same as Recaps", detail: ownModelTitle ?? AIModels.title(model: claude.defaultAskModel),
-                                     selected: ownModelActive || claude.askModelChoice == nil) { claude.askModelChoice = nil }
+                                     selected: ownModelActive || claude.askModelChoice == nil) {
+                        if !ownModelActive { claude.askModelChoice = nil }
+                    }
                 }
             }
         }
         .navigationTitle(firstRecap ? "First Recap" : questions ? "Model" : "Improve With").navigationBarTitleDisplayMode(.inline)
         .onAppear { claude.refresh(); refreshOwnModel() }
         .onReceive(NotificationCenter.default.publisher(for: OwnModelSelection.changed)) { _ in refreshOwnModel() }
+        .confirmationDialog("Stop using Your Own Model?", isPresented: Binding(
+            get: { pendingCloudModel != nil }, set: { if !$0 { pendingCloudModel = nil } }
+        ), titleVisibility: .visible) {
+            Button("Switch Model") {
+                guard let model = pendingCloudModel else { return }
+                pendingCloudModel = nil
+                do {
+                    applyChoice(model)
+                    let saved = firstRecap ? AIPreferences.firstRecapModel(claude.defaults, keys: claude.keys)
+                        : questions ? AIPreferences.askModelChoice(claude.defaults) : AIPreferences.model(claude.defaults, keys: claude.keys)
+                    guard saved == model else { throw OwnModelError.settingsUnavailable }
+                    try OwnModelSelection(defaults: claude.defaults).deactivate()
+                } catch { changeFailed = true }
+            }
+            Button("Cancel", role: .cancel) { pendingCloudModel = nil }
+        } message: {
+            Text("Recaps and Ask will return to your other AI settings. A cloud provider may charge for use.")
+        }
+        .alert("Couldn’t change your model settings.", isPresented: $changeFailed) {}
     }
     private func refreshOwnModel() {
         let choice = OwnModelSelection(defaults: claude.defaults)
@@ -362,6 +387,10 @@ struct AIModelScreen: View {
         return questions ? claude.askModelChoice == id : claude.model == id
     }
     private func choose(_ id: String) {
+        if ownModelActive { pendingCloudModel = id; return }
+        applyChoice(id)
+    }
+    private func applyChoice(_ id: String) {
         if firstRecap { claude.chooseFirstRecap(model: id) }
         else if questions { claude.askModelChoice = id }
         else { claude.chooseImprove(model: id) }

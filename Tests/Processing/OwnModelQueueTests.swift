@@ -12,7 +12,23 @@ final class OwnModelQueueTests: XCTestCase {
         fixture.settings = settings
         let conversation = try fixture.conversation([("Synthetic meeting", t0, t0 + 5_000)])
         let cloud = FakeProcessingHTTP { _, _ in XCTFail("Personal-model jobs must not use any cloud key"); return (Data(), 500, [:]) }
-        let client = OwnModelClient { _, _, _ in throw OwnModelError.unreachable }
+        let available = Flag()
+        let client = OwnModelClient { request, _, _ in
+            guard available.value else { throw OwnModelError.unreachable }
+            switch request.url?.path {
+            case "/api/v1/models":
+                return (200, Data(#"{"models":[{"key":"fixture-model","type":"llm","loaded_instances":[{"id":"fixture-model","config":{"context_length":32768}}]}]}"#.utf8))
+            case "/v1/chat/completions":
+                XCTAssertEqual(request.url?.host(), "computer.example.com")
+                let body = try XCTUnwrap(request.httpBody)
+                XCTAssertTrue(String(decoding: body, as: UTF8.self).contains("Synthetic meeting"))
+                let content = extraction(items: [XItem(text: "A recovered recap")])
+                return (200, try JSONSerialization.data(withJSONObject: [
+                    "choices": [["message": ["content": content], "finish_reason": "stop"]]
+                ]))
+            default: return (404, Data())
+            }
+        }
         let transport = ProcessingTransport(queue: fixture.queue, http: cloud, keys: FakeKeys(), pauses: fixture.pauses,
                                             isOnDeviceOnly: { false }, now: { fixture.now },
                                             defaults: defaults, ownModel: selection, ownModelClient: client)
@@ -22,6 +38,14 @@ final class OwnModelQueueTests: XCTestCase {
         XCTAssertEqual(queued.error?.split(separator: ";").first, "own_model_waiting")
         XCTAssertEqual(queued.attempts, 0)
         XCTAssertGreaterThan(queued.nextAttemptAt, fixture.now)
+        XCTAssertTrue(cloud.uploads.isEmpty)
+
+        available.value = true
+        await transport.ownModelForegrounded()
+        try await transport.launch()
+        XCTAssertEqual(try fixture.jobs(conversation).map(\.state), ["done"])
+        XCTAssertEqual(try fixture.items(conversation).map(\.text), ["A recovered recap"])
+        XCTAssertEqual(try fixture.count("SELECT count(*) FROM run WHERE provider='own_model'"), 1)
         XCTAssertTrue(cloud.uploads.isEmpty)
     }
 

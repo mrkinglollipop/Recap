@@ -106,6 +106,17 @@ final class OwnModelClientTests: XCTestCase {
         let paths = await calls.paths
         XCTAssertEqual(paths.filter { $0 == "/v1/chat/completions" }.count, 1)
     }
+    func testAtWindowLimitIsNotAcceptedAsACompletedRecap() async throws {
+        let endpoint = try OwnModelEndpoint("https://models.example.com")
+        let client = OwnModelClient { _, _, _ in
+            (200, Data(#"{"usage":{"prompt_tokens":4000},"choices":[{"message":{"content":"{\"title\":\"Fixture\"}"},"finish_reason":"stop"}]}"#.utf8))
+        }
+        await expect(.contextLimit) {
+            _ = try await client.recap(endpoint, key: nil, model: "fixture", context: 4096, system: "Summarize",
+                                       input: "A synthetic sample", schema: #"{"type":"object"}"#, outputCap: 512)
+        }
+    }
+
     private func expect(_ error: OwnModelError, _ operation: () async throws -> Void,
                         file: StaticString = #filePath, line: UInt = #line) async {
         do {
