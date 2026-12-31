@@ -151,6 +151,7 @@ class Config:
     hosted_ask_limit: int = 300
     hosted_summary_limit: int = 400
     hosted_budget_microusd: int = 0
+    hosted_concurrency: int = 3
     hosted_job_body_bytes: int = 1_000_000  # Default reverse-proxy limit for /v1/*.
     hosted_endpoint: str = ''
     hosted_model: str = ''
@@ -311,6 +312,11 @@ class Config:
             settings['hosted_' + feature + '_reasoning_effort'] = value
         if not 1 <= settings.get('hosted_job_body_bytes', 1_000_000) <= 16 * 1024**2:
             raise SystemExit('RECAP_HOSTED_JOB_BODY_BYTES must be between 1 and 16777216.')
+        if 'RECAP_HOSTED_CONCURRENCY' in env:
+            raw = env['RECAP_HOSTED_CONCURRENCY'].strip()
+            if not (raw.isascii() and raw.isdigit() and len(raw) <= 2 and 1 <= int(raw) <= 3):
+                raise SystemExit('RECAP_HOSTED_CONCURRENCY must be between 1 and 3.')
+            settings['hosted_concurrency'] = int(raw)
         if env.get('RECAP_PROCESSING_MASTER_KEY_FILE'):
             settings['processing_master_key_file'] = Path(env['RECAP_PROCESSING_MASTER_KEY_FILE'])
         if env.get('RECAP_FIRST_RECAP_PILOT_ACCOUNT'):

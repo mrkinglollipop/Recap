@@ -48,14 +48,18 @@ def relay(tmp_path, monkeypatch):
     worker = hosted_jobs.worker
     secret = tmp_path / 'upstream-key'
     secret.write_text('synthetic-secret-not-a-provider-key\n')
-    def open_server(enabled=True, *, automatic=False):
+    def open_server(enabled=True, *, automatic=False, **overrides):
         monkeypatch.setattr(hosted_jobs, 'worker', worker if automatic else idle)
-        return master_harness(
-            tmp_path, hosted_enabled=enabled, hosted_budget_microusd=1_000_000,
+        options = dict(
+            hosted_enabled=enabled, hosted_budget_microusd=1_000_000,
             hosted_recap_limit=1, hosted_summary_limit=1,
             hosted_endpoint='https://provider.example/v1/chat/completions', hosted_model='fixture-model',
             hosted_key_file=secret, hosted_input_per_million=1_000_000, hosted_output_per_million=2_000_000,
         )
+        options.update(overrides)
+        harness = master_harness(tmp_path, **options)
+        harness.real_hosted_worker = worker
+        return harness
     return open_server
 
 
@@ -69,6 +73,17 @@ def _enroll(h):
 def _tick(h, send):
     from recap_server import hosted_jobs
     return hosted_jobs.tick(h.app.state.context, send=send)
+
+
+def _wait_until(predicate, timeout=5):
+    import time
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(0.02)
+    assert predicate()
 
 
 def _reply(upstream, body):
@@ -693,3 +708,224 @@ def test_send_total_deadline_returns_unconfirmed_while_transport_read_stalls(rel
         assert started.is_set()
     finally:
         release.set()
+
+def test_hosted_concurrency_setting_defaults_to_three_and_validates_env():
+    from recap_server.config import Config
+
+    env = {'RECAP_DATA_DIR': '/synthetic/data'}
+    assert Config.from_env(env).hosted_concurrency == 3
+    for value in ('1', '2', '3'):
+        assert Config.from_env({**env, 'RECAP_HOSTED_CONCURRENCY': value}).hosted_concurrency == int(value)
+    for bad in ('0', '4', 'ten'):
+        with pytest.raises(SystemExit):
+            Config.from_env({**env, 'RECAP_HOSTED_CONCURRENCY': bad})
+
+
+def test_one_hanging_send_does_not_block_another_testers_recap(relay, monkeypatch):
+    import threading
+    from recap_server import hosted_provider
+    from recap_server.hosted_provider import Reply
+
+    h = relay(automatic=True)
+    owner_a, owner_b = _enroll(h), _enroll(h)
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def send(_upstream, body):
+        content = json.loads(body)['messages'][0]['content']
+        calls.append(content)
+        if content == 'hang':
+            started.set()
+            assert release.wait(10)
+        return Reply(content='answer for ' + content, cost=1)
+
+    monkeypatch.setattr(hosted_provider, 'send', send)
+    body_a = json.dumps({'kind': 'recap', 'requests': [
+        {'messages': [{'role': 'user', 'content': 'hang'}], 'max_tokens': 100}]}).encode()
+    body_b = json.dumps({'kind': 'recap', 'requests': [
+        {'messages': [{'role': 'user', 'content': 'fast'}], 'max_tokens': 100}]}).encode()
+    with h.client() as client:
+        try:
+            job_a, job_b = _job_id(), _job_id()
+            assert _put(client, owner_a, job_a, body_a).status_code == 202
+            assert started.wait(5), 'first send did not start'
+            assert _put(client, owner_b, job_b, body_b).status_code == 202
+            _wait_until(lambda: _get(client, owner_b, job_b).json()['job']['state'] == 'ready')
+            assert _get(client, owner_a, job_a).json()['job']['state'] == 'sending'
+            release.set()
+            _wait_until(lambda: _get(client, owner_a, job_a).json()['job']['state'] == 'ready')
+            assert sorted(calls) == ['fast', 'hang']
+        finally:
+            release.set()
+
+
+def test_three_concurrent_sends_respect_the_budget(relay, monkeypatch):
+    import threading
+    from dataclasses import replace
+    from recap_server import hosted_provider
+    from recap_server.hosted_provider import Reply
+
+    h = relay(automatic=True)
+    upstream = hosted_provider.configured(h.config)
+    limit = hosted_provider.limits_for(h.config)['recap']
+    _, cap, reserve = hosted_provider.prepare(REQUEST, limit)
+    hold = upstream.cost(reserve, cap)
+    h.app.state.context.config = replace(h.config, hosted_budget_microusd=3 * hold)
+    owners = [_enroll(h) for _ in range(4)]
+    started, release = threading.Event(), threading.Event()
+    lock = threading.Lock()
+    calls = []
+
+    def send(_upstream, _body):
+        with lock:
+            calls.append(1)
+            if len(calls) == 3:
+                started.set()
+        assert release.wait(10)
+        return Reply(content='three answer', cost=30)
+
+    monkeypatch.setattr(hosted_provider, 'send', send)
+    jobs = [_job_id() for _ in owners]
+    with h.client() as client:
+        try:
+            for owner, job in zip(owners[:3], jobs[:3]):
+                assert _put(client, owner, job, _body()).status_code == 202
+            refused = _put(client, owners[3], jobs[3], _body())
+            assert (refused.status_code, refused.json()) == (503, {'error': 'spending-paused'})
+            assert started.wait(5), 'three sends did not start together'
+            for owner, job in zip(owners[:3], jobs[:3]):
+                assert _get(client, owner, job).json()['job']['state'] == 'sending'
+            assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(0, 3 * hold)]
+            release.set()
+            for owner, job in zip(owners[:3], jobs[:3]):
+                _wait_until(lambda owner=owner, job=job: _get(client, owner, job).json()['job']['state'] == 'ready')
+            assert len(calls) == 3
+            assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(90, 0)]
+        finally:
+            release.set()
+
+
+def test_restart_midway_does_not_send_a_claimed_part_twice(relay, monkeypatch):
+    from recap_server import hosted_jobs, hosted_provider
+
+    h = relay()
+    owner = _enroll(h)
+    job = _job_id()
+    with h.client() as client:
+        assert _put(client, owner, job, _body()).status_code == 202
+        context = h.app.state.context
+        upstream = hosted_provider.configured(context.config)
+        dispatch = context.run(lambda conn: hosted_jobs._claim(conn, context, upstream))
+        assert dispatch is not None and dispatch.job == job
+        received = [1]  # the provider accepted the first request before the restart
+
+        def should_not_send(_upstream, _body):
+            received.append(1)
+            raise AssertionError('a claimed part was sent twice after restart')
+
+        monkeypatch.setattr(hosted_provider, 'send', should_not_send)
+
+        async def restarted():
+            task = asyncio.create_task(h.real_hosted_worker(context))
+            await asyncio.sleep(0.2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(restarted())
+        assert received == [1]
+        h.clock.advance(hosted_jobs.SEND_MS + 1)
+        state = _get(client, owner, job).json()['job']
+        assert (state['state'], state['error']) == ('failed', 'send-unconfirmed')
+        assert received == [1]
+
+
+def test_worker_shutdown_finishes_inflight_and_claims_nothing_more(relay, monkeypatch):
+    import threading
+    from recap_server import hosted_provider
+    from recap_server.hosted_provider import Reply
+
+    h = relay(hosted_concurrency=1)
+    owners = [_enroll(h), _enroll(h)]
+    jobs = [_job_id(), _job_id()]
+    with h.client() as client:
+        for owner, job in zip(owners, jobs):
+            assert _put(client, owner, job, _body()).status_code == 202
+    context = h.app.state.context
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def send(_upstream, _body):
+        calls.append(1)
+        started.set()
+        assert release.wait(10)
+        return Reply(content='shutdown answer', cost=1)
+
+    monkeypatch.setattr(hosted_provider, 'send', send)
+
+    async def shutdown():
+        task = asyncio.create_task(h.real_hosted_worker(context))
+        assert await asyncio.to_thread(started.wait, 5), 'send did not start'
+        task.cancel()
+        await asyncio.sleep(0.05)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not [t for t in asyncio.all_tasks() if t.get_name().startswith('hosted-relay-')]
+
+    try:
+        asyncio.run(shutdown())
+    finally:
+        release.set()
+    assert len(calls) == 1
+    states = sorted(row[0] for row in h.rows('SELECT state FROM hosted_job'))
+    assert states == ['queued', 'ready']
+
+def test_fair_claiming_holds_one_send_per_tester_while_another_is_waiting(relay, monkeypatch):
+    import contextlib
+    import threading
+    from recap_server import hosted_provider
+    from recap_server.hosted_provider import Reply
+
+    h = relay(hosted_recap_limit=2, hosted_budget_microusd=2_000_000)
+    owners = [_enroll(h), _enroll(h)]
+    started, release = threading.Event(), threading.Event()
+    lock = threading.Lock()
+    calls = []
+
+    def send(_upstream, _body):
+        with lock:
+            calls.append(1)
+            if len(calls) == 2:
+                started.set()
+        assert release.wait(10)
+        return Reply(content='fair answer', cost=1)
+
+    jobs = [[_job_id(), _job_id()] for _ in owners]
+    with h.client() as client:
+        for owner, pair in zip(owners, jobs):
+            for job in pair:
+                assert _put(client, owner, job, _body()).status_code == 202
+    monkeypatch.setattr(hosted_provider, 'send', send)
+    context = h.app.state.context
+
+    async def run():
+        task = asyncio.create_task(h.real_hosted_worker(context))
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            _wait_until(lambda: len(calls) == 2)
+            with lock:
+                assert len(calls) == 2
+            sending = h.rows("SELECT account_id, count(*) FROM hosted_job WHERE state='sending' GROUP BY account_id")
+            assert sorted(count for _, count in sending) == [1, 1]
+            release.set()
+            await asyncio.to_thread(_wait_until, lambda: h.rows(
+                "SELECT count(*) FROM hosted_job WHERE state='ready'") == [(4,)])
+            assert len(calls) == 4
+        finally:
+            release.set()
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    asyncio.run(run())
