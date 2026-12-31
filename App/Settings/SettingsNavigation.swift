@@ -4,7 +4,7 @@ import UIKit
 /// Every first-level Settings link selects the same detail root. Nested pages stay in that root's stack.
 enum SettingsPage: Hashable {
     case accountBackup, pendant, recordingRules, sources, ai, transcription, spending, recapInClaude, family, followUps, templates, imports, notifications, privacy, about
-    case improve, firmware, devices, passkeys, recoveryCode, deleteAccount
+    case improve, firmware, devices, passkeys, recoveryCode, deleteAccount, hostedUsage
 }
 
 /// A page requested from outside (Siri). The counter makes a repeat request of the same page count as new.

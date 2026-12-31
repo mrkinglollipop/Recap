@@ -377,7 +377,7 @@ struct SettingsSearchEntry: Identifiable {
         return title.localizedCaseInsensitiveContains(query) || keywords.contains { $0.localizedCaseInsensitiveContains(query) }
     }
 
-    static func all(family: Bool) -> [SettingsSearchEntry] {
+    static func all(family: Bool, hosted: Bool = false) -> [SettingsSearchEntry] {
         var entries: [SettingsSearchEntry] = [
             .init(page: .accountBackup, title: "Account & Backup", glyph: .symbol("person.crop.circle"), group: "Account",
                   keywords: ["backup", "back up", "recovery code", "passkeys", "signed-in iPhones", "sign out", "delete account", "cellular", "restore",
@@ -418,6 +418,10 @@ struct SettingsSearchEntry: Identifiable {
         if family, let index = entries.firstIndex(where: { $0.page == .recapInClaude }) {
             entries.insert(.init(page: .family, title: "Family", glyph: .symbol("person.2"), group: "Sharing",
                                  keywords: ["share", "invite", "join", "your name"]), at: index + 1)
+        }
+        if hosted {
+            entries.insert(.init(page: .hostedUsage, title: "Recap Cloud", glyph: .symbol("cloud"), group: "Account",
+                                 keywords: ["monthly usage", "free test", "allowance"]), at: 1)
         }
         return entries
     }

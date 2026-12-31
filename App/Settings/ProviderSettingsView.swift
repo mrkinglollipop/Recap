@@ -12,6 +12,7 @@ struct ProviderSettingsView: View {
     @ObservedObject private var importRouter = ImportURLRouter.shared
     private let account: AccountCoordinator?
     private let target: SettingsTarget?
+    @Environment(\.hostedCloudSettings) private var hostedCloudSettings
     @StateObject private var spending: SpendingModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -117,6 +118,7 @@ struct ProviderSettingsView: View {
                 Label("Sign In", systemImage: "person.crop.circle").foregroundStyle(.secondary)
             }
         }
+        if hostedCloudSettings != nil { Section { page(.hostedUsage, "Recap Cloud", .symbol("cloud"), value: "Free test") } }
         Section { SettingsPendantRow(selected: isSelected(.pendant)).settingsRowBackground(selected: isSelected(.pendant)) }
         Section {
             page(.recordingRules, "Routines", .symbol("square.2.layers.3d"), value: rulesValue)
@@ -152,7 +154,7 @@ struct ProviderSettingsView: View {
     }
     private var searching: Bool { !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private var searchMatches: [SettingsSearchEntry] {
-        SettingsSearchEntry.all(family: RecapSharingModel.shared != nil).filter { $0.matches(query) }
+        SettingsSearchEntry.all(family: RecapSharingModel.shared != nil, hosted: hostedCloudSettings != nil).filter { $0.matches(query) }
     }
     @ViewBuilder private var searchResults: some View {
         Section {
@@ -206,6 +208,8 @@ struct ProviderSettingsView: View {
         case .ai: AISettingsScreen(provider: settings, claude: claudeAccounts, openAI: openAIAccounts, google: googleAccounts, spending: spending)
         case .transcription: TranscriptionSettingsScreen()
         case .spending: SpendingView(model: spending)
+        case .hostedUsage:
+            if let hostedCloudSettings { HostedCloudUsageScreen(model: hostedCloudSettings.usage, changeSetup: hostedCloudSettings.changeSetup) }
         case .recapInClaude: RecapInClaudeScreen()
         case .family:
             if let sharing = RecapSharingModel.shared { FamilySettingsScreen(model: sharing) }
