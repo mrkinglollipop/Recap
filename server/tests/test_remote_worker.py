@@ -44,6 +44,7 @@ class FakeRecapServer:
         self.paused = False
         self.claim_delay = 0.0
         self.claim_then_delay = 0.0
+        self.input_error_code = None
         self.cancelled = set()
         self.recover_charged = 0
         self.lock = threading.Lock()
@@ -144,6 +145,8 @@ class FakeRecapServer:
             if action == 'input':
                 with self.lock:
                     state = job['state']
+                if self.input_error_code:
+                    return 422, {'error': self.input_error_code}
                 if state != 'running':
                     return 200, {'job': {key: job[key] for key in
                                          ('job_id', 'account_id', 'segment_uid', 'upload_id', 'generation', 'kind')},
@@ -680,5 +683,25 @@ def test_lost_claim_reply_is_recovered_before_polling_again(tmp_path):
             assert found is not None and found[0].name == 'first' and found[1].job_id == job['job_id']
             assert r.run_job(*found) == 'done'
             assert set(first.results) == {job['job_id']}
+        finally:
+            r.close()
+
+
+def test_unreadable_segment_input_is_charged_not_recovered_forever(tmp_path):
+    with FakeRecapServer(FIRST_KEY, 'first') as first:
+        first.input_error_code = 'segment-unreadable'
+        job = first.add_job(frames=150)
+        settings = settings_for(tmp_path, [('first', first.url, FIRST_KEY)])
+        calls = []
+        r = rw.RemoteRunner(settings, speech_loader=lambda: FakeSpeech(calls), voice_loader=lambda: FakeVoice(),
+                            clock=lambda: 1000.0)
+        try:
+            found = r.claim_next()
+            assert found is not None and found[1].job_id == job['job_id']
+            assert r.run_job(*found) == 'other'
+            fails = [json.loads(req['body']) for req in first.requests
+                     if req['path'].endswith('/fail')]
+            assert fails == [{'account_id': job['account_id'], 'kind': 'other'}]
+            assert first.jobs[job['job_id']]['state'] == 'queued'
         finally:
             r.close()

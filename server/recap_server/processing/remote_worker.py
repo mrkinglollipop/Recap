@@ -573,7 +573,7 @@ class RemoteRunner:
             return 'dropped'
         if error.kind == 'refused' and error.code == 'not-running':
             return 'dropped'
-        if error.kind == 'refused' and error.code == 'stale-generation':
+        if error.kind == 'refused' and error.code in ('stale-generation', 'segment-unreadable'):
             return self._fail(server, job, 'other')
         if error.kind == 'server' and error.code == 'key-unavailable':
             raise WorkerFailure('key unavailable')

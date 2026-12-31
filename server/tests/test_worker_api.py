@@ -192,3 +192,23 @@ def test_worker_key_file_is_read_from_the_server_environment():
     config = Config.from_env({'RECAP_DATA_DIR': 'd', 'RECAP_WORKER_KEY_FILE': 'worker.key'})
     assert config.worker_key_file == Path('worker.key')
     assert 'worker.key' not in repr(config)
+
+
+def test_worker_api_reports_corrupt_segment_metadata_as_an_input_failure(tmp_path):
+    from recap_server import db
+    h = api_harness(tmp_path)
+    with h.client() as client:
+        person = h.account()
+        segment = '10000000-0000-4000-8000-000000000003'
+        upload(client, person, segment, opuslog_bytes(150), end_ms=T_START + 150 * 20)
+        job_id = h.rows('SELECT job_id FROM processing_job')[0][0]
+        client.post('/v1/worker/claim', json={}, headers=bearer(WORKER_KEY))
+        with db.transaction(h.config.database_path) as conn:
+            conn.execute('UPDATE processing_segment SET private = ? WHERE segment_uid = ?', (b'corrupt', segment))
+        path = '/v1/worker/jobs/' + job_id
+        answer = client.post(path + '/input', json={'account_id': person.account_id}, headers=bearer(WORKER_KEY))
+        assert answer.status_code == 422 and answer.json() == {'error': 'segment-unreadable'}
+        failed = client.post(path + '/fail', json={'account_id': person.account_id, 'kind': 'other'},
+                             headers=bearer(WORKER_KEY))
+        assert failed.status_code == 200 and failed.json()['state'] == 'queued'
+        assert h.rows('SELECT attempts_other FROM processing_job WHERE job_id = ?', (job_id,))[0][0] == 1

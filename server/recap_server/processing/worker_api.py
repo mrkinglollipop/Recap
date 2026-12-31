@@ -28,6 +28,7 @@ import logging
 import re
 from pathlib import Path
 
+from cryptography.fernet import InvalidToken
 from fastapi import Request
 from fastapi.responses import Response
 from starlette.concurrency import run_in_threadpool
@@ -139,6 +140,20 @@ def _run_audio(ctx, account_id, key, segment):
     return bytes(audio)
 
 
+def _segment_input(backend, conn, account_id, job):
+    """The job's key and segment metadata, with deterministic unreadable-input errors as 422 (charged by the worker)."""
+    try:
+        key = backend.account_key(conn, account_id)
+        segment = backend.segment_input(conn, key, account_id, job['segment_uid'], job['generation'])
+    except keys.Unavailable:
+        raise Failure(503, 'key-unavailable') from None
+    except stores.StaleGeneration:
+        raise Failure(409, 'stale-generation') from None
+    except (InvalidToken, ValueError, TypeError, KeyError, UnicodeError):
+        raise Failure(422, 'segment-unreadable') from None
+    return key, segment
+
+
 def register(app, ctx):
     backend = worker.ModuleBackend(ctx.config)
 
@@ -211,13 +226,7 @@ def register(app, ctx):
                 raise not_found()
             if job['state'] != 'running':
                 return {'job': _job_view(job), 'state': job['state'], 'segment': None}
-            try:
-                key = backend.account_key(conn, account_id)
-                segment = backend.segment_input(conn, key, account_id, job['segment_uid'], job['generation'])
-            except keys.Unavailable:
-                raise Failure(503, 'key-unavailable') from None
-            except stores.StaleGeneration:
-                raise Failure(409, 'stale-generation') from None
+            _key, segment = _segment_input(backend, conn, account_id, job)
             return {'job': _job_view(job), 'state': job['state'], 'segment': _segment_view(segment)}
         return await run(work)
 
@@ -233,13 +242,7 @@ def register(app, ctx):
                 raise not_found()
             if job['state'] != 'running':
                 return None, None, None
-            try:
-                key = backend.account_key(conn, account_id)
-                segment = backend.segment_input(conn, key, account_id, job['segment_uid'], job['generation'])
-            except keys.Unavailable:
-                raise Failure(503, 'key-unavailable') from None
-            except stores.StaleGeneration:
-                raise Failure(409, 'stale-generation') from None
+            key, segment = _segment_input(backend, conn, account_id, job)
             return key, segment, job
         key, segment, job = await run(read)
         if job is None:
