@@ -9,6 +9,15 @@ struct CustodyRecordingIdentity {
     let uid: String
     let legacyUID: String
     let startMilliseconds: UInt64
+    private let device: String
+    private let ring: UInt64
+    private let sequences: Range<UInt64>
+
+    struct LegacyKey: Hashable {
+        let uid: String
+        let start: UInt64
+    }
+    var legacyKey: LegacyKey { LegacyKey(uid: legacyUID, start: startMilliseconds) }
 
     init?(path: String) {
         let prefix = "audio/ring/"
@@ -24,9 +33,12 @@ struct CustodyRecordingIdentity {
               let next = UInt64(fields[2]), first < next else { return nil }
         startMilliseconds = start
         legacyUID = String(stem.suffix(36)).lowercased()
+        self.device = device.uuidString.lowercased()
+        self.ring = ring
+        sequences = first..<next
         // The timestamp and directory aren't part of the receipt's identity. RFC 9562 UUIDv8
         // leaves 122 bits for an app-defined name hash (the version and variant are set below).
-        let name = "recap/ring-custody/v1/\(device.uuidString.lowercased())/\(ring)/\(first)/\(next)"
+        let name = "recap/ring-custody/v1/\(self.device)/\(ring)/\(first)/\(next)"
         var hash = Array(SHA256.hash(data: Data(name.utf8)).prefix(16))
         hash[6] = (hash[6] & 0x0f) | 0x80
         hash[8] = (hash[8] & 0x3f) | 0x80
@@ -46,16 +58,30 @@ struct CustodyRecordingIdentity {
             CREATE INDEX hosted_audio_forget_by_segment ON hosted_audio_forget(segment_uid);
             """)
         let rows = try Row.fetchAll(db, sql: """
-            SELECT s.id,s.uid,COALESCE(s.audio_path,o.audio_path) AS receipt
+            SELECT s.id,CASE WHEN typeof(s.uid)='text' THEN s.uid END AS uid,COALESCE(s.audio_path,o.audio_path) AS receipt
             FROM segment s LEFT JOIN audio_offload o ON o.segment_id=s.id
-            WHERE s.kind='audio' AND s.import_id IS NULL AND s.uid IS NOT NULL
+            WHERE s.kind='audio' AND s.import_id IS NULL
               AND (s.audio_path GLOB 'audio/ring/*-custody-*.opuslog'
                    OR (s.audio_path IS NULL AND o.audio_path GLOB 'audio/ring/*-custody-*.opuslog'))
             """)
-        for row in rows {
-            guard let identity = Self(path: row["receipt"]), let old: String = row["uid"],
-                  old == identity.legacyUID, UUID(uuidString: old) == nil else { continue }
-            try identity.repair(db, id: row["id"])
+        let receipts = rows.compactMap { row -> (identity: Self, old: String?, id: Int64)? in
+            guard let identity = Self(path: row["receipt"]) else { return nil }
+            return (identity, row["uid"], row["id"])
+        }
+        let counts = Dictionary(grouping: receipts, by: { $0.identity.uid }).mapValues(\.count)
+        // Compare case-insensitively without rescanning the whole segment table for each candidate.
+        let occupied = Set(try String.fetchAll(db, sql: "SELECT lower(uid) FROM segment WHERE typeof(uid)='text' AND length(uid)=36"))
+        for (identity, old, id) in receipts where counts[identity.uid] == 1 && !occupied.contains(identity.uid) {
+            guard let old, old == identity.legacyUID, UUID(uuidString: old) == nil else { continue }
+            do {
+                try db.inSavepoint {
+                    _ = try Self.repair(db, id: id, uid: identity.uid, legacyUID: old)
+                    return .commit
+                }
+            } catch let error as DatabaseError where error.resultCode == .SQLITE_CONSTRAINT {
+                // A bad legacy row or related ledger must not abort the upgrade or leave a partial repair.
+                continue
+            }
         }
     }
 
@@ -66,17 +92,62 @@ struct CustodyRecordingIdentity {
             (start * 1_000).rounded() == Double(startMilliseconds)
     }
 
-    /// Updates no paths, archive keys, local Forget ranges or integer foreign keys. An old UID
-    /// couldn't pass the upload or Forget endpoint, so no server recording/job had this UID.
-    func repair(_ db: Database, id: Int64) throws {
-        try Self.repair(db, id: id, uid: uid, legacyUID: legacyUID)
+    /// A missing receipt can come back with different batch boundaries or a different estimated
+    /// time. The truncated UID is not proof of identity, but an overlapping range is reason
+    /// enough to leave a possibly forgotten file out of playback, transcription and upload.
+    func couldOverlapLegacy(_ old: String) -> Bool {
+        if old == legacyUID { return true }
+        guard old.utf8.count == 36, old.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) || $0 == 45 }),
+              UUID(uuidString: old) == nil else { return false }
+        let fields = old.split(separator: "-", omittingEmptySubsequences: false)
+        guard fields.count >= 2, let end = UInt64(fields[fields.count - 1]),
+              let first = UInt64(fields[fields.count - 2]), first < end,
+              first < sequences.upperBound, end > sequences.lowerBound else { return false }
+        // If the suffix cut into the first sequence, even the ring is unknown. Don't assume it
+        // came from another ring. Otherwise the original range is fully present in the suffix.
+        if fields.count == 2 { return true }
+        return "\(device)-\(ring)-\(first)-\(end)".hasSuffix(old)
     }
 
-    private static func repair(_ db: Database, id: Int64, uid: String, legacyUID: String) throws {
+    static func pathlessForgottenUIDs(_ db: Database) throws -> [String] {
+        guard try db.tableExists("forgotten_range") else { return [] }
+        let hasAlias = try db.columns(in: "segment").contains { $0.name == "custody_legacy_uid" }
+        let uid = hasAlias ? "COALESCE(s.custody_legacy_uid,s.uid)" : "s.uid"
+        return try String.fetchAll(db, sql: """
+            SELECT DISTINCT \(uid) FROM forgotten_range f JOIN segment s ON s.id=f.segment_id
+            WHERE s.kind='audio' AND s.import_id IS NULL AND s.audio_path IS NULL AND length(\(uid))=36
+            """)
+    }
+
+    static func receipts(in directory: URL) throws -> [(name: String, identity: Self)] {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: directory.path) else { return [] }
+        let files = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        return try files.compactMap { url in
+            let name = url.lastPathComponent
+            guard let identity = Self(path: "audio/ring/" + name) else { return nil }
+            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            return values.isRegularFile == true && values.isSymbolicLink != true ? (name, identity) : nil
+        }
+    }
+
+    /// Updates no paths, archive keys, local Forget ranges or integer foreign keys. An old UID
+    /// couldn't pass the upload or Forget endpoint, so no server recording/job had this UID.
+    func repair(_ db: Database, id: Int64) throws -> Bool {
+        try Self.repairIfUnoccupied(db, id: id, uid: uid, legacyUID: legacyUID)
+    }
+
+    private static func repairIfUnoccupied(_ db: Database, id: Int64, uid: String, legacyUID: String) throws -> Bool {
+        guard try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM segment WHERE uid=? COLLATE NOCASE)",
+                                arguments: [uid]) == false else { return false }
+        return try repair(db, id: id, uid: uid, legacyUID: legacyUID)
+    }
+
+    private static func repair(_ db: Database, id: Int64, uid: String, legacyUID: String) throws -> Bool {
         try db.execute(sql: """
             UPDATE segment SET uid=?,custody_legacy_uid=? WHERE id=? AND uid=?
             """, arguments: [uid, legacyUID, id, legacyUID])
-        guard db.changesCount == 1 else { return }
+        guard db.changesCount == 1 else { return false }
         try db.execute(sql: """
             UPDATE server_processing SET state='waiting',upload_id=NULL,sha256=NULL,
                 upload_failures=0,last_error=NULL,updated_at=0
@@ -85,6 +156,7 @@ struct CustodyRecordingIdentity {
               WHERE segment_id=? AND state='keep_only' AND job_id IS NULL AND upload_failures>0;
             """, arguments: [id, id])
         try repairForgets(db, id: id, uid: uid, legacyUID: legacyUID)
+        return true
     }
 
     private static func repairForgets(_ db: Database, id: Int64, uid: String, legacyUID: String) throws {
@@ -135,8 +207,7 @@ struct CustodyRecordingIdentity {
             """, arguments: [legacyUID, start]) else { return nil }
         // The newer authenticated backup journal carries both identities and the capture
         // start. Bind them before replay so its tombstone also goes to the server UUID.
-        try repair(db, id: id, uid: uid, legacyUID: legacyUID)
-        return id
+        return try repairIfUnoccupied(db, id: id, uid: uid, legacyUID: legacyUID) ? id : nil
     }
 
     static func pendingForgets(_ db: Database, matching identity: Self? = nil) throws -> [String: [ForgottenRange]] {
@@ -147,19 +218,37 @@ struct CustodyRecordingIdentity {
             arguments = [identity.uid, identity.legacyUID]
         }
         let ranges = try String.fetchAll(db, sql: sql, arguments: arguments).flatMap(OwnerJournal.ranges)
-        return Dictionary(grouping: ranges, by: \.segmentUID).mapValues { entries in
-            entries.compactMap { range in
-                guard range.end > range.start, range.chosenEnd > range.chosenStart else { return nil }
-                return ForgottenRange(start: range.start, end: range.end,
-                                      chosenStart: range.chosenStart, chosenEnd: range.chosenEnd)
-            }
+        var grouped: [String: [ForgottenRange]] = [:]
+        for range in ranges where range.end > range.start && range.chosenEnd > range.chosenStart {
+            let forgotten = ForgottenRange(start: range.start, end: range.end,
+                                           chosenStart: range.chosenStart, chosenEnd: range.chosenEnd)
+            grouped[range.segmentUID, default: []].append(forgotten)
+            if let legacy = range.custodyLegacyUID { grouped[legacy, default: []].append(forgotten) }
         }
+        return grouped
     }
 
-    func protectNewSegment(_ db: Database, id: Int64) throws -> Bool {
-        let journal = try Self.pendingForgets(db, matching: self)
+    /// For a legacy-only journal, require at least one actual frame in its chosen bounds;
+    /// a different estimated timestamp after a resend cannot safely inherit that redaction.
+    static func hasForgottenFrame(in url: URL, ranges: [ForgottenRange]) throws -> Bool {
+        let reader = try CaptureFileReader(url: url, tolerateTruncatedFinalRecord: true)
+        var clock = CaptureWallClock()
+        while let frame = try reader.next() {
+            let wall = clock.map(frame)
+            if ranges.contains(where: { $0.selectsFrame(arrival: frame.arrivalUnixMilliseconds, wall: wall) }) { return true }
+        }
+        return false
+    }
+
+    func protectRegisteredSegment(_ db: Database, id: Int64, journal: [String: [ForgottenRange]]) throws -> Bool {
         var seen: [ForgottenRange] = []
         for range in (journal[uid] ?? []) + (journal[legacyUID] ?? []) where !seen.contains(range) {
+            if try Bool.fetchOne(db, sql: """
+                SELECT EXISTS(SELECT 1 FROM forgotten_range WHERE segment_id=? AND chosen_start=? AND chosen_end=?
+                  AND start_time<=? AND end_time>=?)
+                """, arguments: [id, range.chosenStart, range.chosenEnd, range.start, range.end]) == true { continue }
+            try db.execute(sql: "DELETE FROM transcript_chunk WHERE segment_id=? AND start_time<? AND end_time>?",
+                           arguments: [id, Double(range.end) / 1_000, Double(range.start) / 1_000])
             try db.execute(sql: """
                 INSERT INTO forgotten_range(segment_id,start_time,end_time,chosen_start,chosen_end)
                 VALUES(?,?,?,?,?)

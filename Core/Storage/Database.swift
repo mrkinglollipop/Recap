@@ -1339,7 +1339,10 @@ final class RecapDatabase {
         migrator.registerMigration("pendant-rest-tail") { db in
             try db.execute(sql: "ALTER TABLE pendant_backlog ADD COLUMN rest_until INTEGER")
         }
-        migrator.registerMigration(CustodyRecordingIdentity.migration) { try CustodyRecordingIdentity.migrate($0) }
+        // Keep foreign keys on for each repair, without rechecking unrelated historical damage at commit.
+        migrator.registerMigration(CustodyRecordingIdentity.migration, foreignKeyChecks: .immediate) {
+            try CustodyRecordingIdentity.migrate($0)
+        }
         if let migration { try migrator.migrate(opened, upTo: migration) } else { try migrator.migrate(opened) }
         // R38 (P10): before anything else touches the database. Never fails the open.
         openReport = Self.overwriteDeletedText(opened)

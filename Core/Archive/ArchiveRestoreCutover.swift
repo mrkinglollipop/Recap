@@ -243,6 +243,10 @@ enum ArchiveRestoreCutover {
         var starts: [String: Double] = [:]
         var journalRanges: [String: [ForgottenRange]] = [:]
         var ranges: [ForgottenRange] = []
+        var pathlessForgotten: Set<String> = []
+        var legacyReceipts: [CustodyRecordingIdentity.LegacyKey: Set<String>] = [:]
+        var canonicalReceipts: [String: Set<String>] = [:]
+        var custodyInventoryReady = false
         do {
             for row in try restored.queue.read({ db in try Row.fetchAll(db, sql: """
                 SELECT s.id,s.uid,s.audio_path,s.local_state,s.start_time,
@@ -252,13 +256,14 @@ enum ArchiveRestoreCutover {
                 FROM segment s WHERE s.uid IS NOT NULL
                 """) }) {
                 let uid: String = row["uid"]
-                if UUID(uuidString: uid) == nil { starts[uid] = row["start_time"] }
+                starts[uid] = row["start_time"]
                 if let path = row["audio_path"] as String? { known[uid] = path }
                 else if row["archived"] as Bool || (row["transcribed"] as Bool && !(row["sealed"] as Bool)) { knownWithoutPath.insert(uid) }
                 else { reattach[uid] = (row["id"], row["local_state"]) }
             }
             var all = try restored.queue.read { db in try ProcessingForget.forgottenCaptureRanges(db) }
             journalRanges = try restored.queue.read { try CustodyRecordingIdentity.pendingForgets($0) }
+            pathlessForgotten.formUnion(try restored.queue.read { try CustodyRecordingIdentity.pathlessForgottenUIDs($0) })
             if fm.fileExists(atPath: previous.path) {
                 var config = Configuration(); config.readonly = true
                 let queue = try DatabaseQueue(path: previous.path, configuration: config)
@@ -266,6 +271,7 @@ enum ArchiveRestoreCutover {
                 let before = try queue.read { db in try db.tableExists("forgotten_range") ? ProcessingForget.forgottenCaptureRanges(db) : [] }
                 all += before
                 try queue.read { db in
+                    pathlessForgotten.formUnion(try CustodyRecordingIdentity.pathlessForgottenUIDs(db))
                     if try db.tableExists("owner_action") {
                         journalRanges.merge(try CustodyRecordingIdentity.pendingForgets(db), uniquingKeysWith: +)
                     }
@@ -273,6 +279,16 @@ enum ArchiveRestoreCutover {
             }
             for range in all where !ranges.contains(range) { ranges.append(range) }
         } catch { return }  // Without the forgotten ranges nothing is safe to bring back.
+        do {
+            // Count live receipts too so a resumed cutover doesn't forget a candidate already moved.
+            for folder in [quarantined, audio] {
+                for (name, identity) in try CustodyRecordingIdentity.receipts(in: folder.appendingPathComponent("ring")) {
+                    legacyReceipts[identity.legacyKey, default: []].insert(name)
+                    canonicalReceipts[identity.uid, default: []].insert(name)
+                }
+            }
+            custodyInventoryReady = true
+        } catch { /* Only custody needs the receipt inventory. Leave those files aside. */ }
         guard let walker = fm.enumerator(atPath: quarantined.path) else { return }
         var files: [(relative: String, uid: String, custody: CustodyRecordingIdentity?)] = []
         while let relative = walker.nextObject() as? String {
@@ -280,10 +296,24 @@ enum ArchiveRestoreCutover {
             let custody = CustodyRecordingIdentity(path: "audio/" + relative)
             guard !relative.hasPrefix("external/"), let canonical = custody?.uid ?? segmentUID(relative) else { continue }
             var uid = canonical
-            if known[canonical] == nil, reattach[canonical] == nil, !knownWithoutPath.contains(canonical),
-               let custody, let start = starts[custody.legacyUID],
-               custody.matchesLegacyRow(uid: custody.legacyUID, start: start) {
-                uid = custody.legacyUID
+            if let custody {
+                guard custodyInventoryReady else { continue }
+                guard known[canonical] == "audio/" + relative || canonicalReceipts[canonical]?.count == 1 else { continue }
+                if known[canonical] == nil && reattach[canonical] == nil && !knownWithoutPath.contains(canonical) {
+                    if let start = starts[custody.legacyUID] {
+                        guard custody.matchesLegacyRow(uid: custody.legacyUID, start: start),
+                              legacyReceipts[custody.legacyKey]?.count == 1 else { continue }
+                        uid = custody.legacyUID
+                    } else {
+                        if pathlessForgotten.contains(where: custody.couldOverlapLegacy) { continue }
+                        if journalRanges[canonical] == nil {
+                            if journalRanges.keys.contains(where: { $0 != custody.legacyUID && custody.couldOverlapLegacy($0) }) { continue }
+                            if journalRanges[custody.legacyUID] != nil && legacyReceipts[custody.legacyKey]?.count != 1 { continue }
+                        }
+                    }
+                } else if let start = starts[canonical], (start * 1_000).rounded() != Double(custody.startMilliseconds) {
+                    continue
+                }
             }
             guard !knownWithoutPath.contains(uid),
                   // A row naming this very path is a carry a kill interrupted before its move.
@@ -304,8 +334,12 @@ enum ArchiveRestoreCutover {
                     for range in (journalRanges[custody.uid] ?? []) + (journalRanges[custody.legacyUID] ?? [])
                         where !fileRanges.contains(range) { fileRanges.append(range) }
                 }
-                try ProcessingForget.silence(from, ranges: fileRanges)
                 let (start, low, high) = try span(from)
+                if let custody, UInt64(start) != custody.startMilliseconds { continue }
+                if let custody, starts[uid] == nil, journalRanges[custody.uid] == nil, let old = journalRanges[custody.legacyUID],
+                   try !CustodyRecordingIdentity.hasForgottenFrame(in: from, ranges: old) { continue }
+                // Silencing preserves frame timestamps; verify the source before touching it.
+                try ProcessingForget.silence(from, ranges: fileRanges)
                 // The segment and its forgotten ranges commit before the move, so registration never
                 // finds the file without its ranges; a kill in between is finished by the next launch.
                 let existingRow = reattach[uid]?.id
@@ -318,15 +352,17 @@ enum ArchiveRestoreCutover {
                         // transcript the backup already holds is kept as it is; only a segment with none is drafted.
                         try db.execute(sql: "UPDATE segment SET audio_path=?,local_state='local' WHERE id=? AND audio_path IS NULL", arguments: [path, existingRow])
                         guard db.changesCount == 1 else { throw ArchiveRestoreError.pendingCutover }
-                        if let custody, uid == custody.legacyUID { try custody.repair(db, id: existingRow) }
+                        if let custody, uid == custody.legacyUID, try !custody.repair(db, id: existingRow) {
+                            throw ArchiveRestoreError.pendingCutover
+                        }
                         id = existingRow
                         if try !Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM transcript_chunk WHERE segment_id=?)", arguments: [id])! {
                             try db.execute(sql: "INSERT OR IGNORE INTO transcription_progress(segment_id) VALUES(?)", arguments: [id])
                         }
                     } else {
                         // The same row registration writes (TranscriptRepository.register).
-                        try db.execute(sql: "INSERT INTO segment(start_time,audio_path,uid,custody_legacy_uid) VALUES(?,?,?,?)",
-                                       arguments: [Double(start) / 1000, path, custody?.uid, custody?.legacyUID])
+                        try db.execute(sql: "INSERT INTO segment(start_time,audio_path,uid) VALUES(?,?,?)",
+                                       arguments: [Double(start) / 1000, path, custody?.uid])
                         id = db.lastInsertedRowID
                         try db.execute(sql: "INSERT OR IGNORE INTO transcription_progress(segment_id) VALUES(?)", arguments: [id])
                     }

@@ -146,14 +146,8 @@ final class TranscriptRepository {
                 if let uid {
                     try db.execute(sql: "INSERT OR IGNORE INTO segment(start_time,end_time,audio_path,import_id) SELECT ?,?,?,id FROM outside_import WHERE uid=? AND state IN ('converting','ready')", arguments: [Double(reader.startUnixMilliseconds)/1000,Double(end)/1000,path,uid])
                 } else if let custody {
-                    try db.execute(sql: "INSERT OR IGNORE INTO segment(start_time,audio_path,uid,custody_legacy_uid) VALUES(?,?,?,?)",
-                                   arguments: [Double(reader.startUnixMilliseconds)/1000,path,custody.uid,custody.legacyUID])
-                    if db.changesCount == 1 {
-                        let id = db.lastInsertedRowID
-                        if try custody.protectNewSegment(db, id: id), rewriteAfterCommit {
-                            db.afterNextTransaction(onCommit: { [rewriter] _ in rewriter.schedule(segmentID: id) })
-                        }
-                    }
+                    // A held or duplicate receipt should not be retried as an unreadable file.
+                    guard try registerCustody(db, identity: custody, path: path, url: url, start: reader.startUnixMilliseconds) else { return true }
                 } else {
                     try db.execute(sql: "INSERT OR IGNORE INTO segment(start_time,audio_path) VALUES(?,?)",
                                    arguments: [Double(reader.startUnixMilliseconds)/1000,path])
@@ -174,6 +168,70 @@ final class TranscriptRepository {
         registrationLock.lock()
         registeredPaths.insert(normalized)
         registrationLock.unlock()
+    }
+
+    /// Publish the path and the rearmed redactions in the same transaction. A file held for
+    /// ambiguous identity stays on disk as a receipt, but has no new row for a consumer to read.
+    private func registerCustody(_ db: Database, identity: CustodyRecordingIdentity, path: String, url: URL, start: UInt64) throws -> Bool {
+        guard start == identity.startMilliseconds else { return false }
+        let canonical = try Row.fetchOne(db, sql: "SELECT id,audio_path,import_id,kind,start_time FROM segment WHERE uid=?", arguments: [identity.uid])
+        let legacy = try Row.fetchOne(db, sql: """
+            SELECT id,start_time FROM segment
+            WHERE uid=? AND audio_path IS NULL AND import_id IS NULL AND kind='audio'
+            """, arguments: [identity.legacyUID])
+        let id: Int64
+        if let canonical {
+            if (canonical["audio_path"] as String?) == path { return true }
+            guard legacy == nil, (canonical["audio_path"] as String?) == nil,
+                  (canonical["import_id"] as Int64?) == nil, (canonical["kind"] as String) == "audio",
+                  ((canonical["start_time"] as Double) * 1_000).rounded() == Double(start) else { return false }
+            id = canonical["id"]
+        } else if let legacy {
+            guard identity.matchesLegacyRow(uid: identity.legacyUID, start: legacy["start_time"]) else { return false }
+            let candidates = try CustodyRecordingIdentity.receipts(in: url.deletingLastPathComponent()).map(\.identity)
+            guard candidates.filter({ $0.legacyKey == identity.legacyKey || $0.uid == identity.uid }).count == 1 else { return false }
+            id = legacy["id"]
+            guard try identity.repair(db, id: id) else { return false }
+        } else {
+            guard try !CustodyRecordingIdentity.pathlessForgottenUIDs(db).contains(where: identity.couldOverlapLegacy) else { return false }
+            let journal = try CustodyRecordingIdentity.pendingForgets(db)
+            if journal[identity.uid] == nil {
+                if journal.keys.contains(where: { $0 != identity.legacyUID && identity.couldOverlapLegacy($0) }) { return false }
+                if let ranges = journal[identity.legacyUID] {
+                    let candidates = try CustodyRecordingIdentity.receipts(in: url.deletingLastPathComponent())
+                    guard candidates.filter({ $0.identity.legacyKey == identity.legacyKey }).count == 1,
+                          try CustodyRecordingIdentity.hasForgottenFrame(in: url, ranges: ranges) else { return false }
+                }
+            }
+            try db.execute(sql: "INSERT OR IGNORE INTO segment(start_time,audio_path,uid) VALUES(?,?,?)",
+                           arguments: [Double(start) / 1_000, path, identity.uid])
+            guard db.changesCount == 1 else { return false }
+            let inserted = db.lastInsertedRowID
+            let needsRewrite = try identity.protectRegisteredSegment(db, id: inserted, journal: journal)
+            scheduleCustodyRewrite(db, id: inserted, needed: needsRewrite)
+            return true
+        }
+        // Archives discard incomplete cursors; don't draft a partial transcript twice.
+        guard try Bool.fetchOne(db, sql: """
+            SELECT EXISTS(SELECT 1 FROM transcript_chunk WHERE segment_id=?)
+               AND NOT EXISTS(SELECT 1 FROM transcription_progress WHERE segment_id=?)
+            """, arguments: [id, id]) == false else { return false }
+        try db.execute(sql: """
+            UPDATE forgotten_range SET local_audio='pending',rewrite_expected_size=NULL,rewrite_old_frames=NULL,rewrite_old_bytes=NULL
+            WHERE segment_id=?
+            """, arguments: [id])
+        let needsRewrite = db.changesCount > 0
+        try db.execute(sql: "UPDATE segment SET audio_path=?,local_state='local' WHERE id=? AND audio_path IS NULL", arguments: [path, id])
+        let journal = try CustodyRecordingIdentity.pendingForgets(db, matching: identity)
+        let addedRanges = try identity.protectRegisteredSegment(db, id: id, journal: journal)
+        scheduleCustodyRewrite(db, id: id, needed: addedRanges || needsRewrite)
+        return true
+    }
+
+    private func scheduleCustodyRewrite(_ db: Database, id: Int64, needed: Bool) {
+        if needed && rewriteAfterCommit {
+            db.afterNextTransaction(onCommit: { [rewriter] _ in rewriter.schedule(segmentID: id) })
+        }
     }
     func recordSkip(url: URL, reason: String) throws {
         let path = try relativePath(url)

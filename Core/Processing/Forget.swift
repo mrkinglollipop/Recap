@@ -1034,13 +1034,14 @@ final class ForgetSteps {
                                         "chosen_start": hull.chosenStart, "chosen_end": hull.chosenEnd]
             // The owner cuts inside a line this forget kept a side of (step 1).
             if let points = cuts[hull.id], !points.isEmpty { range["cuts"] = points }
-            // A snapshot that had already cleared audio_path before the UID repair only
-            // knows the old suffix. Give it a checked way to apply a newer Forget too.
+            // Keep the original journal anchor for an actually rekeyed row. A pre-repair
+            // snapshot still knows that anchor; a current reader prefers the canonical UID.
             if let row = try Row.fetchOne(db, sql: """
                 SELECT custody_legacy_uid,CAST(round(start_time*1000) AS INTEGER) AS start_ms
                 FROM segment WHERE id=? AND custody_legacy_uid IS NOT NULL
                 """, arguments: [hull.segmentID]) {
-                range["custody_legacy_uid"] = row["custody_legacy_uid"] as String
+                range["segment_uid"] = row["custody_legacy_uid"] as String
+                range["custody_uid"] = hull.segmentUID
                 range["custody_start_ms"] = row["start_ms"] as Int64
             }
             return range

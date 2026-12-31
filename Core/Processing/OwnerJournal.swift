@@ -101,8 +101,9 @@ final class OwnerJournal {
             let chosenStart = (range["chosen_start"] as? NSNumber)?.int64Value ?? start
             let chosenEnd = (range["chosen_end"] as? NSNumber)?.int64Value ?? end
             let cuts = (range["cuts"] as? [NSNumber])?.map(\.int64Value) ?? []
-            return JournalRange(segmentUID: uid, start: start, end: end, chosenStart: chosenStart, chosenEnd: chosenEnd, cuts: cuts,
-                                custodyLegacyUID: range["custody_legacy_uid"] as? String,
+            let custodyUID = range["custody_uid"] as? String
+            return JournalRange(segmentUID: custodyUID ?? uid, start: start, end: end, chosenStart: chosenStart, chosenEnd: chosenEnd, cuts: cuts,
+                                custodyLegacyUID: custodyUID == nil ? range["custody_legacy_uid"] as? String : uid,
                                 custodyStart: (range["custody_start_ms"] as? NSNumber)?.int64Value)
         }
     }
