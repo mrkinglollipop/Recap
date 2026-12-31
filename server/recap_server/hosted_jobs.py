@@ -215,8 +215,12 @@ def _ack(conn, account, job, raw, now):
     _finish(conn, account, job, row, 'acknowledged', outcome=outcome)
 
 
+def audio_available(config):
+    return config.hosted_enabled and keys.available(config)
+
+
 def available(config):
-    return config.hosted_enabled and hosted_provider.configured(config) is not None and keys.available(config)
+    return hosted_provider.configured(config) is not None and audio_available(config)
 
 
 def register(app, ctx, *, read_envelope):
