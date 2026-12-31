@@ -111,6 +111,11 @@ import GRDB
         try sandbox.join(joinedAt: t0 - 1_000)
         let job = try XCTUnwrap(try fixture.jobs(conversation).first)
         _ = await sandbox.runtime.submit(job, settings: { fixture.settings })
+        if server.putIDs.isEmpty {
+            let failure = await sandbox.runtime.lastFailure ?? "none"
+            let paths = server.requests.compactMap { $0.url?.path }
+            XCTFail("No hosted PUT. failure=\(failure) paths=\(paths) job=\(String(describing: try? fixture.jobs(conversation).map { $0.state }))")
+        }
         XCTAssertEqual(server.putIDs.count, 1)
         XCTAssertEqual(server.ackOutcomes, [])
         // A new process loads the same reservation from disk and looks up the original ID.

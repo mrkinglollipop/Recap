@@ -16,10 +16,10 @@ final class HostedCloudRenderTests: XCTestCase {
         for enabled in [false, true] {
             let screen = AccountSetupView(account: fixture.model, hostedInvitation: enabled ? invitation : nil)
             try await LiveAccessibility.host(screen, size: CGSize(width: 440, height: 900), sizeClass: .compact) { view in
-                let elements = LiveAccessibility.elements(in: view)
-                XCTAssertEqual(elements.contains { $0.identifier == "account.hostedInvitation" && $0.isButton }, enabled)
-                XCTAssertTrue(elements.contains { $0.identifier == "account.ownServer" && $0.isButton })
-                XCTAssertTrue(elements.contains { $0.label == "Use Without an Account" && $0.isButton })
+                let invitationLink = LiveAccessibility.revealed(in: view) { $0.identifier == "account.hostedInvitation" && $0.isButton }
+                XCTAssertEqual(invitationLink != nil, enabled)
+                XCTAssertNotNil(LiveAccessibility.revealed(in: view) { $0.identifier == "account.ownServer" && $0.isButton })
+                XCTAssertNotNil(LiveAccessibility.revealed(in: view) { $0.label == "Use Without an Account" && $0.isButton })
             }
         }
     }
@@ -59,16 +59,9 @@ final class HostedCloudRenderTests: XCTestCase {
                     let label = "recap-cloud-\(layout)-\(name)-\(appearance)-\(type)"
                     attach(window, name: label)
                     if first.contains(where: { $0.label == action && $0.isButton }) { continue }
-                    for scroll in scrollViews(host.view) {
-                        let bottom = scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom
-                        if bottom > scroll.contentOffset.y {
-                            scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: bottom), animated: false)
-                        }
-                    }
-                    try await Task.sleep(for: .milliseconds(250))
-                    let last = LiveAccessibility.elements(in: host.view)
-                    XCTAssertTrue(last.contains { $0.label == action && $0.isButton }, "\(label): primary action is not reachable")
+                    let reached = try await LiveAccessibility.reveal(action, in: host.view)
                     attach(window, name: label + "-bottom")
+                    XCTAssertNotNil(reached, "\(label): primary action is not reachable")
                 }
             }
         }

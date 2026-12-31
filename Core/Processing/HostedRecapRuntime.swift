@@ -13,6 +13,8 @@ actor HostedRecapRuntime {
     private let onDeviceOnly: @Sendable () -> Bool
     private let pollDelay: Int64 = 5_000
     private let retryDelay: Int64 = 60_000
+    /// The last local refusal while preparing a test or diagnosing a submit; never contains content or credentials.
+    private(set) var lastFailure: String?
 
     init(queue: ProcessingQueue, configuration: HostedCloudConfiguration,
          membershipStore: HostedCloudMembershipStore = HostedCloudMembershipStore(),
@@ -73,12 +75,17 @@ actor HostedRecapRuntime {
     func submit(_ picked: ProcessingQueue.Job, settings: (() -> ConversationBuilder.JobSettings)?) async -> Bool {
         guard let membership = currentMembership(), membership.active, !onDeviceOnly() else { return false }
         do {
-            guard try await queue.store.database.queue.read({ db in
+            let eligible = try queue.store.database.queue.read { db in
                 try Self.eligible(db, picked, membership: membership, queue: queue, onDeviceOnly: onDeviceOnly())
-            }) else { return false }
-        } catch { return false }
+            }
+            guard eligible else { lastFailure = "not eligible at submit"; return false }
+        } catch {
+            lastFailure = "eligibility: \(error)"
+            return false
+        }
         let feature: HostedCloudFeature = picked.kind == "extract" ? .recap : .summary
         guard let usage = await readUsage(membership) else {
+            lastFailure = "usage unavailable"
             try? queue.deferHosted(generation: picked.generation, until: now() + retryDelay)
             return true
         }
@@ -94,6 +101,7 @@ actor HostedRecapRuntime {
             return true
         }
         guard let limit = usage.requestLimit(for: feature) else {
+            lastFailure = "no usable limit for \(feature.rawValue)"
             try? queue.deferHosted(generation: picked.generation, until: now() + 5 * retryDelay)
             return true
         }
@@ -104,8 +112,11 @@ actor HostedRecapRuntime {
             prepared = try queue.prepareHosted(picked, limits: limit, hostedID: hostedID, gate: { db in
                 try Self.eligible(db, picked, membership: membership, queue: queue, onDeviceOnly: onDevice)
             })
-        } catch { return true }
-        guard let (job, parts) = prepared else { return true }
+        } catch {
+            lastFailure = "prepare: \(error)"
+            return true
+        }
+        guard let (job, parts) = prepared else { lastFailure = "prepare returned nil"; return true }
         let kind: HostedJobKind = picked.kind == "extract" ? .recap : .summary
         do {
             let envelope = try HostedChatWire.envelope(kind: kind, requestBodies: parts.map(\.body))
@@ -115,6 +126,7 @@ actor HostedRecapRuntime {
             let progress = try await advance(stored, scope: scope, allowSubmit: true)
             if progress == .pending { try? queue.scheduleHostedPoll(hostedID: hostedID, until: now() + pollDelay) }
         } catch {
+            lastFailure = "advance: \(error)"
             try? queue.scheduleHostedPoll(hostedID: hostedID, until: now() + pollDelay)
         }
         return true
