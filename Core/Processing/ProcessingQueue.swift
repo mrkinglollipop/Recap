@@ -1939,13 +1939,36 @@ final class ProcessingQueue {
             }
             context.ownerMarks = examples
         }
+        let schema = try JSONDecoder().decode(ProviderJSON.self, from: Data(ExtractionContract.schema.utf8))
+        var hostedResponseFormatBytes = 0
         var builder = ExtractionInputBuilder()
         if let estimateTokens { builder.estimateTokens = estimateTokens }
-        if let hosted { builder.tokenLimit = hosted.maxInputTokens }
+        if let hosted {
+            hostedResponseFormatBytes = try HostedChatWire.encodedByteCount(
+                HostedChatWire.responseFormat(schemaName: Self.schemaName, schema: schema))
+            builder.separatesRequestFraming = true
+            builder.framingTokens = HostedChatWire.framingTokens(system: ExtractionContract.prompt,
+                                                                   responseFormatBytes: hostedResponseFormatBytes)
+            builder.tokenLimit = hosted.maxInputTokens + 1
+        }
         let parts: [ExtractionInputBuilder.Part]
         do {
             parts = try builder.build(context, identity: .init(target: job.target, inputRevision: job.inputRev, provider: job.provider, model: job.model, effort: job.effort))
+        } catch let error as ExtractionInputBuilder.BuildError {
+            switch error {
+            case .contextTooLarge, .unsplittableLine:
+                return try failGeneration(hosted == nil ? "build_failed" : "hosted_too_large")
+            case .invalidSource:
+                return try failGeneration("build_failed")
+            }
         } catch { return try failGeneration("build_failed") }
+        if let hosted {
+            for part in parts {
+                let estimate = HostedChatWire.inputTokenEstimate(system: ExtractionContract.prompt, input: part.input,
+                                                                 responseFormatBytes: hostedResponseFormatBytes)
+                if estimate > hosted.maxInputTokens { return try failGeneration("hosted_too_large") }
+            }
+        }
         guard parts.first?.key == rows.first(where: { $0.part == 1 })?.key else { return try failGeneration("key_mismatch") }
         if let hosted, parts.count > hosted.maxParts { return try failGeneration("hosted_too_large") }
         // R28: a generation is frozen as a whole once any part is live. Keys hash no content, so
@@ -1973,7 +1996,6 @@ final class ProcessingQueue {
             inputs.people.formUnion(part.people.map(\.id))
             inputs.threads.formUnion(part.threads.map(\.id))
         }
-        let schema = try JSONDecoder().decode(ProviderJSON.self, from: Data(ExtractionContract.schema.utf8))
         // CTXI2: with "Let AI see photos" on, up to six of the conversation's photos, spread across its time,
         // each with the part whose lines are nearest. A build is always a new recap or a Redo, so turning the
         // switch on never rewrites a recap. Only identifiers go into the stored body; the JPEG is read at send.
@@ -2202,15 +2224,25 @@ final class ProcessingQueue {
         // TPL-A: a day's nightly outline, frozen at its first generation; counted at its largest size.
         let template = job.kind == "day" ? try RecapTemplates.dayOutline(db, key: job.target) : nil
         let input = builder.render(material, timeZone: store.timeZone, template: template)
-        let estimated = template == nil ? builder.estimateTokens(input)
-            : builder.estimateTokens(builder.render(material, timeZone: store.timeZone)) + builder.estimateTokens("\n" + RecapTemplates.allowanceLine)
-        guard estimated <= (hosted?.maxInputTokens ?? RollupInputBuilder.tokenLimit) else {
+        let schema = try JSONDecoder().decode(ProviderJSON.self, from: Data(RollupContract.schema(job.kind).utf8))
+        let prompt = RollupContract.prompt(job.kind)
+        let schemaName = RollupContract.schemaName(job.kind)
+        let fitsInput: Bool
+        if let hosted {
+            let format = try HostedChatWire.responseFormat(schemaName: schemaName, schema: schema)
+            fitsInput = HostedChatWire.inputTokenEstimate(system: prompt, input: input,
+                                                          responseFormatBytes: try HostedChatWire.encodedByteCount(format)) <= hosted.maxInputTokens
+        } else {
+            let estimated = template == nil ? builder.estimateTokens(input)
+                : builder.estimateTokens(builder.render(material, timeZone: store.timeZone)) + builder.estimateTokens("\n" + RecapTemplates.allowanceLine)
+            fitsInput = estimated <= RollupInputBuilder.tokenLimit
+        }
+        guard fitsInput else {
             _ = try fail(db, job, attempts: job.attempts, code: hosted == nil ? "input_too_large" : "hosted_too_large", at: stamp)
             return false
         }
-        let schema = try JSONDecoder().decode(ProviderJSON.self, from: Data(RollupContract.schema(job.kind).utf8))
-        var request = StructuredRequest(model: job.model, system: RollupContract.prompt(job.kind), input: input,
-                                        schemaName: RollupContract.schemaName(job.kind), schema: schema, kind: kind,
+        var request = StructuredRequest(model: job.model, system: prompt, input: input,
+                                        schemaName: schemaName, schema: schema, kind: kind,
                                         promptVersion: job.promptVersion, schemaVersion: job.schemaVersion, effort: effort)
         if provider == .openrouter, let model = snapshot(provider, job.model) {
             request.supportedParameters = model.supportedParameters

@@ -49,6 +49,52 @@ import GRDB
         XCTAssertEqual(jobID.uuidString.lowercased(), server.putIDs[0])
     }
 
+    func testRequestLimitsFromUsageBoundEachSplitPartBeforeUpload() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        let schema = try JSONDecoder().decode(ProviderJSON.self, from: Data(ExtractionContract.schema.utf8))
+        let framing = try HostedChatWire.framingTokens(system: ExtractionContract.prompt, schemaName: ProcessingQueue.schemaName,
+                                                       schema: schema)
+        let limit = framing + 300
+        var usage = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(FakeHostedServer.defaultUsageJSON.utf8)) as? [String: Any])
+        var limits = try XCTUnwrap(usage["request_limits"] as? [String: Any])
+        var recap = try XCTUnwrap(limits["recap"] as? [String: Any])
+        recap["max_input_tokens"] = limit
+        recap["max_parts"] = 20
+        limits["recap"] = recap
+        usage["request_limits"] = limits
+        server.usageJSON = String(decoding: try JSONSerialization.data(withJSONObject: usage, options: [.sortedKeys]), as: UTF8.self)
+        let text = String(repeating: "word ", count: 100)
+        let chunks = (0..<8).map { index -> (String, Int64, Int64) in
+            let start = t0 + Int64(index) * 1_000
+            return ("fixture line \(index) " + text, start, start + 900)
+        }
+        let conversation = try fixture.conversation(chunks)
+        try sandbox.join(joinedAt: t0 - 1_000)
+        let jobs = try fixture.jobs(conversation)
+        let initial = try XCTUnwrap(jobs.first { $0.state == "queued" && $0.part == 1 })
+        try await sandbox.runtime.submit(initial, settings: { fixture.settings })
+        XCTAssertEqual(server.putIDs.count, 1)
+        let body = try XCTUnwrap(server.putRequests.first?.httpBody)
+        let envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let requests = try XCTUnwrap(envelope["requests"] as? [[String: Any]])
+        XCTAssertGreaterThan(requests.count, 1, "The smaller usage limits must split the recap before upload.")
+        let rows = try fixture.jobs(conversation)
+        XCTAssertEqual(rows.count, requests.count)
+        XCTAssertTrue(rows.allSatisfy { $0.parts == requests.count })
+        for request in requests {
+            XCTAssertEqual(Set(request.keys), ["messages", "max_tokens", "response_format"])
+            let messages = try XCTUnwrap(request["messages"] as? [[String: Any]])
+            let contentBytes = messages.reduce(0) { $0 + ((($1["content"] as? String)?.utf8.count) ?? 0) }
+            let formatBytes = try HostedChatWire.encodedByteCount(XCTUnwrap(request["response_format"]))
+            let estimate = 256 + 16 * messages.count + (contentBytes + formatBytes + 2) / 3
+            XCTAssertLessThanOrEqual(estimate, limit)
+            XCTAssertLessThanOrEqual(try JSONSerialization.data(withJSONObject: request, options: [.sortedKeys]).count, 524_288)
+        }
+        XCTAssertLessThanOrEqual(body.count, 1_000_000)
+    }
+
     func testOlderConversationOnDeviceOnlyAndWrongHostStayWithTheEarlierPath() async throws {
         let fixture = try QueueFixture()
         let server = FakeHostedServer()
@@ -275,9 +321,8 @@ final class FakeHostedServer: AccountHTTPTransport, @unchecked Sendable {
     private var recapResult: String {
         extraction(items: [XItem(text: "Hosted fixture recap")])
     }
-    private var usageJSON: String {
-        #"{"features":["audio","recap","ask","summary"],"stop_reason":null,"request_limits":{"recap":{"max_body_bytes":16777216,"max_part_bytes":131072,"max_input_tokens":32768,"max_output_tokens":8192,"max_parts":64},"summary":{"max_body_bytes":1048576,"max_part_bytes":65536,"max_input_tokens":16384,"max_output_tokens":4096,"max_parts":1}},"audio":{"used":0,"reserved":0,"limit":216000000,"reset_at_ms":1800000000000},"recap":{"used":0,"reserved":0,"limit":300,"reset_at_ms":1800000000000},"ask":{"used":0,"reserved":0,"limit":300,"reset_at_ms":1800000000000},"summary":{"used":0,"reserved":0,"limit":400,"reset_at_ms":null}}"#
-    }
+    var usageJSON = FakeHostedServer.defaultUsageJSON
+    static let defaultUsageJSON = #"{"features":["audio","recap","ask","summary"],"stop_reason":null,"request_limits":{"recap":{"max_body_bytes":1000000,"max_part_bytes":524288,"max_input_tokens":131072,"max_output_tokens":32768,"max_parts":64},"summary":{"max_body_bytes":1000000,"max_part_bytes":65536,"max_input_tokens":16384,"max_output_tokens":16384,"max_parts":1}},"audio":{"used":0,"reserved":0,"limit":216000000,"reset_at_ms":1800000000000},"recap":{"used":0,"reserved":0,"limit":300,"reset_at_ms":1800000000000},"ask":{"used":0,"reserved":0,"limit":300,"reset_at_ms":1800000000000},"summary":{"used":0,"reserved":0,"limit":400,"reset_at_ms":null}}"#
     private func jobJSON(id: String, kind: String, state: String) -> String {
         "{\"job\":{\"job_id\":\"\(id)\",\"kind\":\"\(kind)\",\"state\":\"\(state)\",\"part_count\":1,\"error\":null,\"expires_at_ms\":1900000000000}}"
     }

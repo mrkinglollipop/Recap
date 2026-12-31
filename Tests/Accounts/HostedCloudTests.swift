@@ -10,6 +10,25 @@ final class HostedCloudTests: XCTestCase {
         "RecapSignInWithApple": true
     ]
 
+    func testHostedWireUsesPublishedInputSizingAndOmitsClientReasoningEffort() throws {
+        let schema = try JSONDecoder().decode(ProviderJSON.self, from: Data(RollupContract.weekSchema.utf8))
+        let request = StructuredRequest(model: "fixture-model", system: "Fixture system prompt.", input: "Fixture user transcript.",
+                                        schemaName: "fixture_schema", schema: schema, kind: .summary)
+        let body = try HostedChatWire.body(for: request, maxOutputTokens: 16_384)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(Set(object.keys), ["messages", "max_tokens", "response_format"])
+        XCTAssertNil(object["reasoning_effort"], "The relay adds reasoning_effort and rejects it from the client.")
+        let messages = try XCTUnwrap(object["messages"] as? [[String: Any]])
+        XCTAssertEqual(messages.compactMap { $0["role"] as? String }, ["system", "user"])
+        let contentBytes = messages.reduce(0) { $0 + ((($1["content"] as? String)?.utf8.count) ?? 0) }
+        let formatBytes = try HostedChatWire.encodedByteCount(XCTUnwrap(object["response_format"]))
+        let expected = 256 + 16 * messages.count + (contentBytes + formatBytes + 2) / 3
+        XCTAssertEqual(try HostedChatWire.inputTokenEstimate(system: request.system, input: request.input,
+                                                             schemaName: request.schemaName, schema: schema), expected)
+        XCTAssertEqual(try HostedChatWire.framingTokens(system: request.system, schemaName: request.schemaName, schema: schema),
+                       256 + 16 * messages.count + (request.system.utf8.count + formatBytes + 2) / 3)
+    }
+
     func testOrdinaryBuildHasNoHostedConfiguration() {
         XCTAssertNil(HostedCloudConfiguration(info: [:]))
         var bad = info
