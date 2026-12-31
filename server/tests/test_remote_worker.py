@@ -575,3 +575,80 @@ def test_worker_main_selects_remote_mode_only_when_configured(monkeypatch):
     monkeypatch.setattr(rw, 'main', lambda argv=None: called.setdefault('called', True) and 0)
     monkeypatch.setenv('RECAP_WORKER_SERVERS_FILE', '/some/servers.json')
     assert local.main([]) == 0 and called.get('called') is True
+
+
+def test_remote_runner_serve_reports_flat_messages_and_runs_one_job(tmp_path):
+    with FakeRecapServer(FIRST_KEY, 'first') as first, FakeRecapServer(SECOND_KEY, 'second') as second:
+        job = first.add_job(frames=150)
+        settings = settings_for(tmp_path, [('first', first.url, FIRST_KEY), ('second', second.url, SECOND_KEY)])
+        calls, messages = [], []
+        r = rw.RemoteRunner(settings, speech_loader=lambda: FakeSpeech(calls), voice_loader=lambda: FakeVoice(),
+                            clock=lambda: 1000.0, report=messages.append)
+        try:
+            assert r.serve(should_stop=lambda: len(messages) >= 2) == 0
+        finally:
+            r.close()
+        assert messages == [('job', 'first', job['account_id'], job['job_id']), ('end', 'first', job['job_id'], 'done')]
+
+
+def test_child_main_sends_each_message_to_the_pipe_as_one_tuple(tmp_path, monkeypatch):
+    class Channel:
+        def __init__(self):
+            self.sent = []
+
+        def send(self, message):
+            self.sent.append(message)
+
+    class FakeRunner:
+        def __init__(self, settings, *, report):
+            self.report = report
+
+        def serve(self):
+            self.report(('job', 'first', 'account', 'job'))
+            return 0
+
+    settings = rw.RemoteSettings(tmp_path / 'state', tmp_path / 'models', ())
+    monkeypatch.setattr(rw, 'RemoteRunner', FakeRunner)
+    monkeypatch.setattr(rw, 'setup_logging', lambda *args, **kwargs: None)
+    monkeypatch.setattr(rw, 'child_setup', lambda *args, **kwargs: None)
+    channel = Channel()
+    with pytest.raises(SystemExit) as stopped:
+        rw._child_main(settings, channel)
+    assert stopped.value.code == 0
+    assert channel.sent == [('job', 'first', 'account', 'job')]
+
+
+def test_backoff_never_overflows_after_many_failures(tmp_path):
+    settings = settings_for(tmp_path, [('first', 'http://127.0.0.1:1', FIRST_KEY)])
+    r = rw.RemoteRunner(settings, speech_loader=lambda: FakeSpeech([]), voice_loader=lambda: FakeVoice(),
+                        clock=lambda: 1000.0)
+    try:
+        server = r.servers[0]
+        for _ in range(5000):
+            r._down(server, rw.ServerError('unreachable'))
+        assert r._down_until['first'] == 1000.0 + rw.DOWN_MAX_S
+    finally:
+        r.close()
+
+
+def test_supervisor_heartbeats_other_servers_while_a_job_runs(tmp_path):
+    with FakeRecapServer(FIRST_KEY, 'first') as first, FakeRecapServer(SECOND_KEY, 'second') as second:
+        job = first.add_job(frames=150)
+        first.jobs[job['job_id']]['state'] = 'running'
+        settings = settings_for(tmp_path, [('first', first.url, FIRST_KEY), ('second', second.url, SECOND_KEY)])
+        clock = FakeClock()
+        child = ScriptedChild()
+        child.pending = [('job', 'first', job['account_id'], job['job_id'])]
+        supervisor = rw.RemoteSupervisor(settings, spawn=lambda: child, clock=clock)
+        try:
+            supervisor.tick()
+            clock.now += rw.HEARTBEAT_MS
+            supervisor.tick()
+            heartbeats = [r for r in second.requests
+                          if r['path'] == '/v1/worker/state' and b'"heartbeat"' in r['body']]
+            assert len(heartbeats) >= 2
+            assert all(r['path'] != '/v1/worker/state' for r in first.requests
+                       if b'"heartbeat"' in r['body'])  # the job's own server was renewed instead
+            assert any(r['path'].endswith('/renew') for r in first.requests)
+        finally:
+            supervisor.close()

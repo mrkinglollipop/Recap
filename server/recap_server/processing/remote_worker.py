@@ -501,6 +501,10 @@ class RemoteRunner:
         self._failures = {}
         self._condition = {}
 
+    def close(self):
+        for server in self.servers:
+            server.close()
+
     def _default_speech_loader(self):
         def load_local():
             return asr.load(self.settings.models_dir, self.settings.speech)
@@ -515,7 +519,7 @@ class RemoteRunner:
             LOG.warning('server %s unavailable (%s); asking the next server', name, condition)
             self._condition[name] = condition
         self._failures[name] = self._failures.get(name, 0) + 1
-        delay = min(DOWN_FIRST_S * (2 ** (self._failures[name] - 1)), DOWN_MAX_S)
+        delay = min(DOWN_FIRST_S * (2 ** min(self._failures[name] - 1, 10)), DOWN_MAX_S)
         self._down_until[name] = self.clock() + delay
 
     def _up(self, server):
@@ -760,7 +764,7 @@ class ProcessChild:
 def _child_main(settings, channel):
     child_setup()
     setup_logging(settings)
-    runner = RemoteRunner(settings, report=lambda *message: channel.send(message))
+    runner = RemoteRunner(settings, report=channel.send)
     sys.exit(runner.serve())
 
 
@@ -783,6 +787,7 @@ class RemoteSupervisor:
         self.deaths = {}
         self.failure = None
         self.paused_servers = set()
+        self._heartbeat_conditions = {}
 
     def close(self):
         for client in self.clients.values():
@@ -870,6 +875,50 @@ class RemoteSupervisor:
                     except ServerError as error:
                         LOG.warning('server %s: worker failure not recorded (%s)', name, error.kind)
 
+    def _heartbeat(self):
+        now = self.clock.now_ms()
+        self.last_heartbeat = now
+        active = self.job
+        skip = None
+        if active is not None:
+            server, account_id, job_id = active
+            skip = server
+            client = self.clients[server]
+            with client.log_context():
+                try:
+                    state = client.renew(RemoteJob(job_id=job_id, account_id=account_id))
+                except ServerError as error:
+                    LOG.warning('server %s did not renew job %s (%s); runner stopped', server, job_id, error.kind)
+                    client.mark_recover()
+                    if self.child is not None:
+                        self.child.kill()
+                        self.child = None
+                    self.job = self.job_started = None
+                    active = None
+                else:
+                    if state in STOP_STATES:
+                        LOG.info('job %s is %s; runner stopped', job_id, state or 'gone')
+                        if self.child is not None:
+                            self.child.kill()
+                            self.child = None
+                        self.job = self.job_started = None
+                        active = None
+                        self.deaths.pop((server, job_id), None)
+                        self._recover(server, 'stop')
+        for name in self.order:
+            if name == skip:
+                continue
+            client = self.clients[name]
+            with client.log_context():
+                try:
+                    client.state('heartbeat')
+                except ServerError as error:
+                    if self._heartbeat_conditions.get(name) != error.kind:
+                        LOG.warning('server %s: heartbeat not recorded (%s)', name, error.kind)
+                        self._heartbeat_conditions[name] = error.kind
+                else:
+                    self._heartbeat_conditions.pop(name, None)
+
     def tick(self):
         if self.child is None:
             self.child = self.spawn()
@@ -887,32 +936,8 @@ class RemoteSupervisor:
                 LOG.warning('job %s passed the wall limit; runner killed', job_id)
                 self._fail_job(server, account_id, job_id, 'other')
                 self.deaths.pop((server, job_id), None)
-            elif self.job is not None and (self.last_heartbeat is None
-                                           or self.clock.now_ms() - self.last_heartbeat >= self.heartbeat_ms):
-                server, account_id, job_id = self.job
-                client = self.clients[server]
-                with client.log_context():
-                    try:
-                        state = client.renew(RemoteJob(job_id=job_id, account_id=account_id))
-                    except ServerError as error:
-                        LOG.warning('server %s did not renew job %s (%s); runner stopped', server, job_id, error.kind)
-                        client.mark_recover()
-                        if self.child is not None:
-                            self.child.kill()
-                            self.child = None
-                        self.job = self.job_started = None
-                        self.last_heartbeat = None
-                        return
-                    self.last_heartbeat = self.clock.now_ms()
-                    if state in STOP_STATES:
-                        LOG.info('job %s is %s; runner stopped', job_id, state or 'gone')
-                        if self.child is not None:
-                            self.child.kill()
-                            self.child = None
-                        self.job = self.job_started = None
-                        self.last_heartbeat = None
-                        self.deaths.pop((server, job_id), None)
-                        self._recover(server, 'stop')
+            elif self.last_heartbeat is None or self.clock.now_ms() - self.last_heartbeat >= self.heartbeat_ms:
+                self._heartbeat()
 
     def shutdown(self):
         if self.child is not None:
