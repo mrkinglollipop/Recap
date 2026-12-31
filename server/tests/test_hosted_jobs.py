@@ -1193,3 +1193,23 @@ def test_tool_calls_reject_whitespace_rescue(relay):
         receipt = _get(client, owner, job).json()['job']
         assert (receipt['state'], receipt['error']) == ('failed', 'provider-invalid-reply')
         assert _usage(client, owner)['recap']['used'] == 0
+
+
+def test_claim_selects_before_loading_only_the_chosen_request(relay):
+    from recap_server import hosted_jobs, hosted_provider
+
+    h = relay(hosted_recap_limit=2)
+    owner = _enroll(h)
+    with h.client() as client:
+        for job in (_job_id(), _job_id()):
+            assert _put(client, owner, job, _body()).status_code == 202
+    context = h.app.state.context
+    upstream = hosted_provider.configured(context.config)
+    statements = []
+    with db.transaction(h.config.database_path) as conn:
+        conn.set_trace_callback(statements.append)
+        dispatch = hosted_jobs._claim(conn, context, upstream)
+        conn.set_trace_callback(None)
+    assert dispatch is not None
+    assert not [statement for statement in statements if 'p.part,p.request' in statement]
+    assert len([statement for statement in statements if 'SELECT request FROM hosted_job_part' in statement]) == 1
