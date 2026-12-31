@@ -167,6 +167,20 @@ final class HostedSummaryTests: XCTestCase {
         XCTAssertTrue(h.personal.requests.isEmpty, "It never switches to the own paid key")
     }
 
+    func testQuotaRaceUsesResetFromSummaryAdmissionRefusal() async throws {
+        let h = try Harness(info: configInfo)
+        let reset: Int64 = 1_800_043_200_000
+        h.server.putRefusal = (429, "quota-exceeded")
+        h.server.putRefusalResetAt = reset
+        do {
+            _ = try await h.router.summarize(request())
+            XCTFail("Expected a quota refusal")
+        } catch let error as HostedSummaryError {
+            let notice = HostedCloudUsageNotice.paused(.summary, resetAt: reset)
+            XCTAssertEqual(error.message, "\(notice.title). \(notice.detail)")
+        }
+        XCTAssertTrue(h.personal.requests.isEmpty)
+    }
     func testServerPauseAlsoSendsNothingAndRollsBack() async throws {
         let h = try Harness(info: configInfo)
         h.server.usageJSON = try changedUsage(stop: "spending-paused")

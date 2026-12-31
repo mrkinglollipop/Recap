@@ -119,7 +119,7 @@ actor TopicSummaryService {
         }
     }
 
-    private static func hostedInput(_ db: Database, topic: Int64, eligibility: HostedConversationEligibility) throws -> (Data, Bool) {
+    private static func hostedInput(_ db: Database, topic: Int64, eligibility: HostedConversationEligibility) throws -> (Data, Bool, Bool) {
         var summaries: [[String: String]] = []
         var older = false
         for row in try Row.fetchAll(db, sql: """
@@ -137,7 +137,7 @@ actor TopicSummaryService {
             summaries.append(["id": String(row["id"] as Int64), "title": value["title"]?.string ?? "", "summary": value["gist"]?.string ?? ""])
         }
         let data = try JSONSerialization.data(withJSONObject: ["topic": "Topic", "conversations": summaries], options: [.sortedKeys])
-        return (data, older)
+        return (data, older, !summaries.isEmpty)
     }
 
     @discardableResult func regenerate(topic: Int64, automatic: Bool = false) async throws -> Bool {
@@ -160,7 +160,16 @@ actor TopicSummaryService {
             let data: Data
             let omittedOlder: Bool
             if let hostedMembership {
-                (data, omittedOlder) = try Self.hostedInput(db, topic: topic, eligibility: .init(joinedAt: hostedMembership.joinedAt))
+                let built = try Self.hostedInput(db, topic: topic, eligibility: .init(joinedAt: hostedMembership.joinedAt))
+                if built.1 && !built.2 {
+                    let notice = HostedConversationEligibility.beforeJoinNotice
+                    try db.execute(sql: """
+                        UPDATE thread SET topic_summary=?,summary_dirty=0,summary_fingerprint=NULL
+                        WHERE id=? AND (summary_dirty=1 OR topic_summary IS NOT ?)
+                        """, arguments: [notice, topic, notice])
+                    return nil
+                }
+                (data, omittedOlder) = (built.0, built.1)
             } else {
                 let summaries = try Row.fetchAll(db, sql: """
                 SELECT c.id,CASE WHEN json_valid(s.body) THEN json_extract(s.body,'$.title') END AS title,CASE WHEN json_valid(s.body) THEN json_extract(s.body,'$.gist') END AS gist

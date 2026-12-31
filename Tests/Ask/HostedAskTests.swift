@@ -352,7 +352,7 @@ final class HostedAskTests: XCTestCase {
 
     func testLeavingReturnsNewQuestionsToTheExistingPersonalPath() async throws {
         let fixture = try AskToolFixture(), server = HostedAskFakeServer()
-        let store = try joined(active: false)
+        let store = try joined(false)
         let personal = AskFakeHTTP([AskToolFixture.response(text: "Personal path answer")])
         let service = AskService(database: fixture.database, asks: fixture.asks, http: personal, keys: AskToolFixture.Keys(),
                                  provider: .openrouter, hosted: try route(store))

@@ -778,6 +778,7 @@ final class FakeHostedServer: AccountHTTPTransport, @unchecked Sendable {
     var terminalFailure: String?
     var terminalExpired: String?
     var putRefusal: (status: Int, code: String)?
+    var putRefusalResetAt: Int64?
     var invalidResult = false
     var loseAcknowledgementOnce = false
     var retryAfterOnAdmission: String?
@@ -815,7 +816,8 @@ final class FakeHostedServer: AccountHTTPTransport, @unchecked Sendable {
                 let kind = object?["kind"] as? String ?? ""
                 putKinds.append(kind)
                 if let refusal = putRefusal {
-                    return capped(request, status: refusal.status, body: "{\"error\":\"\(refusal.code)\"}")
+                    let reset = putRefusalResetAt.map(String.init) ?? "null"
+                    return capped(request, status: refusal.status, body: "{\"error\":\"\(refusal.code)\",\"reset_at_ms\":\(reset)}")
                 }
                 switch putBehavior {
                 case .loseWithoutAdmission:

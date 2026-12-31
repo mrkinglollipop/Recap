@@ -90,7 +90,7 @@ final class AskStore {
         let state: String
         let engine: String
         /// Written through Recap Cloud (engine is still 'cloud'; old libraries default to 0).
-        let hosted: Bool
+        var hosted: Bool = false
         let sentLines: Int
         let askedAt: Int64
         let answeredAt: Int64?

@@ -189,6 +189,11 @@ final class HostedSummaryExecutor: @unchecked Sendable {
                          responseID: id.uuidString, outcome: .completed, stopReason: "stop")
     }
 
+    private struct QuotaRefusal: Decodable {
+        let resetAt: Int64?
+        private enum CodingKeys: String, CodingKey { case resetAt = "reset_at_ms" }
+    }
+
     private static let stillWorking = HostedSummaryError(
         message: "Recap Cloud is still writing this summary. Check back later.", unsent: false, pending: true)
 
@@ -273,7 +278,11 @@ final class HostedSummaryExecutor: @unchecked Sendable {
             return current
         }
         var retryHeader: String?
-        remote.onResponse = { retryHeader = $0.value(forHTTPHeaderField: "Retry-After") }
+        var quotaReset: Int64?
+        remote.onResponse = { response, data in
+            retryHeader = response.value(forHTTPHeaderField: "Retry-After")
+            if response.statusCode == 429 { quotaReset = (try? JSONDecoder().decode(QuotaRefusal.self, from: data))?.resetAt }
+        }
         let collector = HostedJobCollector(store: jobStore, remote: remote)
         let clock = ContinuousClock()
         let deadline = clock.now + timeout
@@ -302,7 +311,7 @@ final class HostedSummaryExecutor: @unchecked Sendable {
                 throw HostedSummaryError(message: "Recap Cloud is paused. Try again later.", unsent: true)
             case (429, "quota-exceeded"), (503, "spending-paused"), (503, "hosted-disabled"):
                 try? await jobStore.close(currentID, scope: scope)
-                let notice = status == 429 ? HostedCloudUsageNotice.paused(.summary, resetAt: nil) : HostedCloudUsageNotice.servicePaused()
+                let notice = status == 429 ? HostedCloudUsageNotice.paused(.summary, resetAt: quotaReset) : HostedCloudUsageNotice.servicePaused()
                 throw HostedSummaryError(message: Self.noticeMessage(notice), unsent: true)
             default:
                 return true
@@ -315,6 +324,7 @@ final class HostedSummaryExecutor: @unchecked Sendable {
             do { membershipNow = try membershipStore.read() } catch { membershipNow = nil }
             guard !onDeviceOnly(), membershipNow == membership else { throw HostedSummaryError.routeChanged }
             retryHeader = nil
+            quotaReset = nil
             let progress: HostedJobCollector.Progress
             do {
                 progress = try await collector.advance(id: currentID, scope: scope, now: now(),
@@ -329,20 +339,26 @@ final class HostedSummaryExecutor: @unchecked Sendable {
                         try await self.jobStore.recordSummaryResult(json, id: job.id, scope: job.scope)
                         return .applied
                     })
-            } catch let failure as HostedSummaryError {
-                throw failure
-            } catch HostedJobClient.Failure.noAccess {
-                throw HostedSummaryError(message: "Recap Cloud is paused.", unsent: stored.firstAttemptAt == nil)
-            } catch let failure as HostedJobClient.Failure {
-                if case HostedJobClient.Failure.refused(let status, let code) = failure {
-                    _ = try await settleRefusal(status, code)
-                    try await pauseBeforePoll()
-                    continue loop
-                }
-                throw HostedSummaryError(message: "Recap Cloud sent an unreadable reply. Try again.", unsent: false)
-            } catch is CancellationError {
-                throw CancellationError()
             } catch {
+                // ACK is the only remaining remote step after this save. Hand the checked reply to its
+                // writer now; the outbox retains the acknowledgement even if the writer commits and returns.
+                if let saved = try? await jobStore.read(currentID, scope: scope)?.summaryResult {
+                    return Self.result(saved, id: currentID)
+                }
+                if let failure = error as? HostedSummaryError { throw failure }
+                if error is CancellationError { throw CancellationError() }
+                if let failure = error as? HostedJobClient.Failure {
+                    switch failure {
+                    case .noAccess:
+                        throw HostedSummaryError(message: "Recap Cloud is paused.", unsent: stored.firstAttemptAt == nil)
+                    case .refused(let status, let code):
+                        _ = try await settleRefusal(status, code)
+                        try await pauseBeforePoll()
+                        continue loop
+                    default:
+                        throw HostedSummaryError(message: "Recap Cloud sent an unreadable reply. Try again.", unsent: false)
+                    }
+                }
                 throw HostedSummaryError(message: "The connection to Recap Cloud dropped. Try again.", unsent: false)
             }
             switch progress {

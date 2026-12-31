@@ -63,7 +63,7 @@ struct HostedAskHTTPTransport: AccountHTTPTransport {
 }
 
 enum HostedAskWire {
-    static let note = "\nWeb search isn’t available in Recap Cloud. Answer from the phone’s records and tools."
+    static let note = "\nWeb search isn’t available in Recap Cloud. Use the available phone tools to find eligible conversations. If a kind of record isn’t available, say so without guessing."
 
     static func route(configuration: HostedCloudConfiguration, membershipStore: HostedCloudMembershipStore,
                       http: any AskHTTP, exchangeID: UUID, onDeviceOnly: @escaping @Sendable () -> Bool,

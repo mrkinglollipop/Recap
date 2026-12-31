@@ -46,7 +46,7 @@ struct HostedJobClient: HostedJobRemote {
     /// Recheck the job's conversation privacy and current processing mode before every call.
     let access: (HostedStoredJob) async throws -> HostedCloudMembership?
     let http: any AccountHTTPTransport
-    var onResponse: ((HTTPURLResponse) -> Void)? = nil
+    var onResponse: ((HTTPURLResponse, Data) -> Void)? = nil
 
     init(configuration: HostedCloudConfiguration, http: any AccountHTTPTransport = AccountURLSession(timeout: 20),
          access: @escaping (HostedStoredJob) async throws -> HostedCloudMembership?) {
@@ -97,7 +97,7 @@ struct HostedJobClient: HostedJobRemote {
         request.setValue("Bearer " + membership.session.token, forHTTPHeaderField: "Authorization")
         let (data, response) = try await http.data(for: request)
         guard let response = response as? HTTPURLResponse else { throw Failure.invalidResponse }
-        onResponse?(response)
+        onResponse?(response, data)
         if success.contains(response.statusCode) { return data }
         let code = response.mimeType == "application/json" ? (try? JSONDecoder().decode(APIError.self, from: data))?.error : nil
         if lookup && response.statusCode == 404 && code == "hosted-job-not-found" { throw Failure.unknownHostedJob }
