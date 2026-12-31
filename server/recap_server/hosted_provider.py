@@ -27,6 +27,8 @@ ASK_LIMITS = {
 MAX_BODY = max(limit['max_body_bytes'] for limit in LIMITS.values())
 MAX_REPLY = 1024**2
 MAX_STREAM_BYTES = 8 * MAX_REPLY
+MAX_QUEUED_STREAM_BYTES = 64 * 1024**2
+WHITESPACE_RUN_LIMIT = 4096
 SEND_SECONDS = 40 * 60
 
 
@@ -291,23 +293,60 @@ def http_timeout():
 
 def _send_once(upstream, data, headers, *, transport):
     deadline = time.monotonic() + SEND_SECONDS
+    client = response = stream = None
     try:
-        with httpx.Client(transport=transport, trust_env=False, follow_redirects=False,
-                          timeout=http_timeout()) as client:
-            with client.stream('POST', upstream.endpoint, headers=headers, content=data) as response:
-                if response.headers.get('Content-Encoding', 'identity').lower() != 'identity':
-                    return Reply(error='send-unconfirmed')
-                raw = bytearray()
-                for chunk in response.iter_bytes():
-                    if time.monotonic() > deadline or len(raw) + len(chunk) > MAX_REPLY:
-                        return Reply(error='send-unconfirmed')
+        client = httpx.Client(transport=transport, trust_env=False, follow_redirects=False,
+                              timeout=http_timeout())
+        request = client.build_request('POST', upstream.endpoint, headers=headers, content=data)
+        response = client.send(request, stream=True)
+        if response.headers.get('Content-Encoding', 'identity').lower() != 'identity':
+            return Reply(error='send-unconfirmed')
+        status = response.status_code
+        if not 200 <= status < 300:
+            raw = bytearray()
+            chunks = _read_chunks(response, deadline)
+            try:
+                for chunk in chunks:
+                    if len(raw) + len(chunk) > MAX_REPLY:
+                        break
                     raw.extend(chunk)
-                return _reply(upstream, response.status_code, raw)
+            finally:
+                chunks.close()
+            return _reply(upstream, status, bytes(raw))
+        if response.headers.get('Content-Type', '').lower().startswith('text/event-stream'):
+            stream = ProviderStream(upstream, client, response, deadline, max_bytes=MAX_QUEUED_STREAM_BYTES)
+            return _queued_stream_reply(stream)
+        raw = bytearray()
+        chunks = _read_chunks(response, deadline)
+        try:
+            for chunk in chunks:
+                if len(raw) + len(chunk) > MAX_REPLY:
+                    return Reply(error='send-unconfirmed')
+                raw.extend(chunk)
+        finally:
+            chunks.close()
+        return _reply(upstream, status, bytes(raw))
+    except StreamError as problem:
+        return Reply(error=problem.code, cost=problem.cost)
     except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
         # No application request left this process. Still don't retry the same part.
         return Reply(error='provider-refused', cost=0)
     except httpx.HTTPError:
         return Reply(error='send-unconfirmed')
+    finally:
+        if stream is not None:
+            stream.close()
+        else:
+            if response is not None:
+                try:
+                    response.close()
+                except Exception:
+                    pass
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
 
 
 class StreamError(Exception):
@@ -380,13 +419,15 @@ def _read_chunks(response, deadline, *, max_bytes=None):
 class ProviderStream:
     """One bounded upstream SSE response, normalized to assistant frames and usage cost."""
 
-    def __init__(self, upstream, client, response, deadline):
+    def __init__(self, upstream, client, response, deadline, *, max_bytes=None):
         self.upstream = upstream
         self.client = client
         self.response = response
         self.deadline = deadline
+        self.max_bytes = MAX_STREAM_BYTES if max_bytes is None else max_bytes
         self.cost = None
         self.finish_reason = None
+        self.refusal = False
         self._leak_tail = ''
 
     def _visible(self, text):
@@ -407,13 +448,13 @@ class ProviderStream:
         """Bounded byte chunks split into lines, so an unterminated line cannot grow past the stream bound."""
         pending = bytearray()
         seen = 0
-        chunks = _read_chunks(self.response, self.deadline, max_bytes=MAX_STREAM_BYTES)
+        chunks = _read_chunks(self.response, self.deadline, max_bytes=self.max_bytes)
         try:
             for chunk in chunks:
                 if time.monotonic() > self.deadline:
                     raise StreamError('send-unconfirmed', cost=self.cost)
                 seen += len(chunk)
-                if seen > MAX_STREAM_BYTES:
+                if seen > self.max_bytes:
                     raise StreamError('provider-invalid-reply', cost=self.cost)
                 pending.extend(chunk)
                 while True:
@@ -441,7 +482,7 @@ class ProviderStream:
         finally:
             chunks.close()
 
-    def events(self):
+    def events(self, *, defer_refusal=False):
         saw_done = False
         lines = self._lines()
         try:
@@ -464,6 +505,9 @@ class ProviderStream:
                     raise StreamError('provider-invalid-reply', cost=self.cost)
                 self._record_usage(body)
                 if 'error' in body:
+                    if defer_refusal:
+                        self.refusal = True
+                        continue
                     raise StreamError('provider-refused', cost=self.cost)
                 choices = body.get('choices')
                 if not isinstance(choices, list):
@@ -476,19 +520,26 @@ class ProviderStream:
                 fr = choice.get('finish_reason')
                 if fr is not None:
                     if fr == 'content_filter':
-                        raise StreamError('provider-refused', cost=self.cost)
-                    if fr not in ('stop', 'tool_calls', 'length'):
-                        raise StreamError('provider-invalid-reply', cost=self.cost)
-                    if self.finish_reason is not None and self.finish_reason != fr:
-                        raise StreamError('provider-invalid-reply', cost=self.cost)
-                    self.finish_reason = fr
+                        if defer_refusal:
+                            self.refusal = True
+                        else:
+                            raise StreamError('provider-refused', cost=self.cost)
+                    else:
+                        if fr not in ('stop', 'tool_calls', 'length'):
+                            raise StreamError('provider-invalid-reply', cost=self.cost)
+                        if self.finish_reason is not None and self.finish_reason != fr:
+                            raise StreamError('provider-invalid-reply', cost=self.cost)
+                        self.finish_reason = fr
                 delta = choice.get('delta')
                 out = {}
                 if delta is not None:
                     if not isinstance(delta, dict):
                         raise StreamError('provider-invalid-reply', cost=self.cost)
                     if delta.get('refusal'):
-                        raise StreamError('provider-refused', cost=self.cost)
+                        if defer_refusal:
+                            self.refusal = True
+                        else:
+                            raise StreamError('provider-refused', cost=self.cost)
                     for key in ('content', 'reasoning_content'):
                         value = delta.get(key)
                         if value is not None:
@@ -531,6 +582,8 @@ class ProviderStream:
                             out['tool_calls'] = forwarded
                 if out or fr is not None:
                     yield {'delta': out, 'finish_reason': fr}
+            if defer_refusal and self.refusal:
+                raise StreamError('provider-refused', cost=self.cost)
             if not saw_done or self.finish_reason is None:
                 raise StreamError('send-unconfirmed', cost=self.cost)
         except StreamError as error:
@@ -551,6 +604,67 @@ class ProviderStream:
             self.client.close()
         except Exception:
             pass
+
+
+def _queued_stream_reply(stream):
+    """Read a queued job's streamed answer, stopping a runaway whitespace tail early."""
+    pieces = []
+    whitespace = 0
+    saw_tools = False
+    stopped = False
+    oversize = False
+    content_bytes = 0
+    frames = stream.events(defer_refusal=True)
+    try:
+        for frame in frames:
+            delta = frame.get('delta') or {}
+            if delta.get('tool_calls'):
+                saw_tools = True
+            piece = delta.get('content')
+            if piece and not oversize:
+                content_bytes += len(piece.encode('utf-8', 'ignore'))
+                if content_bytes > MAX_REPLY:
+                    oversize = True
+                    pieces.clear()
+                else:
+                    pieces.append(piece)
+                    for char in piece:
+                        if char.isspace():
+                            whitespace += 1
+                        else:
+                            whitespace = 0
+                    if whitespace >= WHITESPACE_RUN_LIMIT:
+                        stopped = True
+            if stopped and not stream.refusal and stream.finish_reason != 'length' and not oversize:
+                break
+    finally:
+        frames.close()
+    text = ''.join(pieces)
+    if stream.upstream.key in text:
+        return Reply(error='provider-invalid-reply', cost=stream.cost)
+    if oversize:
+        return Reply(error='provider-invalid-reply', cost=stream.cost)
+    if saw_tools:
+        return Reply(error='provider-invalid-reply', cost=stream.cost)
+    if stopped and stream.finish_reason == 'length':
+        return Reply(error='output-truncated', cost=stream.cost)
+    if stopped:
+        trimmed = text.rstrip()
+        try:
+            trimmed.encode('utf-8')
+            apple.strict_json(trimmed)
+        except (UnicodeError, ValueError, RecursionError):
+            return Reply(error='output-runaway', cost=stream.cost)
+        return Reply(content=trimmed, cost=stream.cost)
+    if stream.finish_reason == 'length':
+        return Reply(error='output-truncated', cost=stream.cost)
+    if stream.finish_reason != 'stop' or not text.strip():
+        return Reply(error='provider-invalid-reply', cost=stream.cost)
+    try:
+        text.encode('utf-8')
+    except UnicodeError:
+        return Reply(error='provider-invalid-reply', cost=stream.cost)
+    return Reply(content=text, cost=stream.cost)
 
 
 def open_stream(upstream, body, *, transport=None):
@@ -604,9 +718,10 @@ def open_stream(upstream, body, *, transport=None):
 
 def send(upstream, body, *, kind='recap', transport=None):
     """One bounded POST; an overall deadline is enforced even while a blocking read is stalled."""
-    data = encode({'model': upstream.model, 'reasoning_effort': upstream.effort(kind), **json.loads(body)})
+    data = encode({'model': upstream.model, 'reasoning_effort': upstream.effort(kind), 'stream': True,
+                   'stream_options': {'include_usage': True}, **json.loads(body)})
     headers = {'Authorization': f'Bearer {upstream.key}', 'Content-Type': 'application/json',
-               'Accept': 'application/json', 'Accept-Encoding': 'identity'}
+               'Accept': 'text/event-stream', 'Accept-Encoding': 'identity'}
     result = Queue(maxsize=1)
 
     def run():
