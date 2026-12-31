@@ -792,8 +792,9 @@ struct RecapsList: View {
     private var hiddenConversations: [RecapConversation] { everyConversation.filter(\.isAmbient) }
     /// Hidden's count in the ⋯ menu: the stored count, or the loaded hidden cards when that is larger.
     private var hiddenTotal: Int { max(hiddenCount, hiddenConversations.count) }
-    /// Empty Home's direct import entry and recap guidance belong only to Home with no conversations at all.
-    private var emptyHomeStart: Bool { library == nil && showsToday && everyConversation.isEmpty }
+    /// Empty Home's direct import entry and recap guidance belong only to Home with no conversations at all, after a
+    /// successful load (updatedAt is set by the first successful load, even an empty one).
+    private var emptyHomeStart: Bool { library == nil && showsToday && (sample || updatedAt != nil) && everyConversation.isEmpty }
     /// Pairing, processing and account notices share one row; the pendant's own state is on its button (HDR1),
     /// and transcription is shown in the rows themselves.
     private var homeNotice: HomeStatusNotice? {
