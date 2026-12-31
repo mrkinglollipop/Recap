@@ -11,12 +11,15 @@ import XCTest
     var claims: [String] = []
     var proofs: [AppleProofBody] = []
     var bodies: [AppleSignInBody] = []
+    var ended: [String] = []
+    var beforeSignInReply: (() async throws -> Void)?
     func nonce() async throws -> AppleNonce { AppleNonce(nonce: "fixture-raw-nonce", expiresAt: 9_999_999_999_999) }
     func signIn(_ body: AppleSignInBody) async throws -> AppleSignInReply {
         bodies.append(body)
+        try await beforeSignInReply?()
         return AppleSignInReply(token: "fixture-session", accountId: "fixture-account", created: created)
     }
-    func endSession(token: String) async throws {}
+    func endSession(token: String) async throws { ended.append(token) }
     func overview(token: String) async throws -> AccountOverview {
         overviews.append(token)
         return AccountOverview(accountId: "fixture-account", writer: writer,

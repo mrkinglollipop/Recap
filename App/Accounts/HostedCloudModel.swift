@@ -107,7 +107,8 @@ import Combine
     /// Rejoining an enrolled account keeps the server enrollment and spends no invitation.
     func turnOnInvitation() -> HostedInvitationView? {
         guard membership != nil, !isActive, deletion.phase == .idle else { return nil }
-        return HostedInvitationView(configuration: configuration, purpose: .turnOn, eligible: true,
+        let eligible = account.canRejoinHosted(configuration: configuration)
+        return HostedInvitationView(configuration: configuration, purpose: .turnOn, eligible: eligible,
             redeem: { [weak self, weak account] _, window in
                 guard let self, let account else { throw HostedInvitationView.Failure.unavailable }
                 do {
@@ -115,6 +116,8 @@ import Combine
                     self.reload()
                 } catch HostedCloudRejoinFailure.notEnrolled {
                     throw HostedInvitationView.Failure.notEnrolled
+                } catch HostedCloudRejoinFailure.serverConnected {
+                    throw HostedInvitationView.Failure.serverConnected
                 } catch HostedCloudRejoinFailure.cancelled {
                     throw HostedInvitationView.Failure.cancelled
                 } catch HostedCloudRejoinFailure.differentAccount {

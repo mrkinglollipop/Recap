@@ -45,6 +45,7 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
     private let hostedMembership: HostedCloudMembershipStore
     private let hostedUsage: HostedCloudUsageClient
     private let apple: any AppleAccountAuthorizing
+    private let serverChoice: () -> RecapServerChoice.State
     private let now: () -> Date
     private let defaults: UserDefaults
     private var lastCredentialCheck: Date?
@@ -108,12 +109,15 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
          recoveryServer: any RecoveryServer = RecapRecoveryServer(), restoreBackend: LinodeArchiveBackend? = nil,
          hostedMembership: HostedCloudMembershipStore? = nil,
          hostedTransport: ((URL) -> any AccountTransport)? = nil,
-         hostedUsage: HostedCloudUsageClient = HostedCloudUsageClient(), now: @escaping () -> Date = Date.init) {
+         hostedUsage: HostedCloudUsageClient = HostedCloudUsageClient(),
+         serverChoice: @escaping () -> RecapServerChoice.State = { RecapServerChoice.state },
+         now: @escaping () -> Date = Date.init) {
         self.hostedMembership = hostedMembership
             ?? (sessions as? AccountSessionStore).map { HostedCloudMembershipStore(items: $0.items) }
             ?? HostedCloudMembershipStore()
         self.hostedTransport = hostedTransport
         self.hostedUsage = hostedUsage
+        self.serverChoice = serverChoice
         self.archiveRoot = archiveRoot
         self.restoreKeys = restoreKeys; self.restoreKeyTransport = restoreKeyTransport
         self.recoveryServer = recoveryServer; self.restoreBackend = restoreBackend
@@ -319,6 +323,31 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
         return HostedCloudEligibility.mayJoin(server: RecapServerChoice.state, hasSession: session != nil, hasProfile: profile)
     }
 
+    /// Turning hosted processing back on keeps this iPhone's current setup. A session on another server or for
+    /// another account, or a server chosen on the sign-in page, leaves it in the existing "Keep using your server" state.
+    func canRejoinHosted(configuration: HostedCloudConfiguration) -> Bool {
+        guard let membership = try? hostedMembership.read() else { return false }
+        return canRejoinHosted(membership, configuration: configuration)
+    }
+
+    private func canRejoinHosted(_ membership: HostedCloudMembership, configuration: HostedCloudConfiguration) -> Bool {
+        guard membership.origin == configuration.origin else { return false }
+        guard serverChoice() == .build else { return false }
+        // Also read the stored choice, since it can be changed while an Apple sheet is open on another screen.
+        if (try? RecapServerChoiceStore().read()) != nil { return false }
+        let stored: AccountSession?
+        do { stored = try sessions.read() } catch { return false }
+        if let stored, !hostedSession(stored, matches: membership) { return false }
+        if let session, !hostedSession(session, matches: membership) { return false }
+        return true
+    }
+
+    private func hostedSession(_ current: AccountSession, matches membership: HostedCloudMembership) -> Bool {
+        guard current.accountID == membership.session.accountID else { return false }
+        return current.issuingOrigin == membership.origin
+            || (current.issuingOrigin == nil && current.token == membership.session.token)
+    }
+
     /// Redeem the invitation only after Apple verification and nonce acceptance have signed this iPhone in.
     /// The separate hosted record is saved before this returns; a failure there signs out so a retry stays clean.
     func joinHosted(code: String, anchor: UIWindow, configuration: HostedCloudConfiguration) async throws -> HostedCloudMembership {
@@ -405,6 +434,7 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
         generation += 1
         let attempt = generation
         defer { busy = false }
+        guard canRejoinHosted(saved, configuration: configuration) else { throw HostedCloudRejoinFailure.serverConnected }
         let origin = configuration.origin
         let hosted = hostedTransport?(origin) ?? RecapAccountTransport(baseURL: origin)
         do {
@@ -413,22 +443,25 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
                 current = session
             } else {
                 current = try await signInHostedAgain(expectedAccountID: saved.session.accountID, origin: origin,
-                                                      transport: hosted, anchor: anchor, attempt: attempt)
+                                                      configuration: configuration, transport: hosted, anchor: anchor, attempt: attempt)
             }
+            try ensureRejoinStillAllowed(saved, configuration: configuration)
             let firstCheck = try await enrollmentCheck(origin: origin, token: current.token, attempt: attempt)
             if firstCheck == .signedOut {
                 // The saved sign-in ended on the server; use Apple again on the hosted server.
                 current = try await signInHostedAgain(expectedAccountID: saved.session.accountID, origin: origin,
-                                                      transport: hosted, anchor: anchor, attempt: attempt)
+                                                      configuration: configuration, transport: hosted, anchor: anchor, attempt: attempt)
                 let secondCheck = try await enrollmentCheck(origin: origin, token: current.token, attempt: attempt)
                 guard secondCheck == .enrolled else { throw HostedCloudRejoinFailure.unavailable }
             }
             guard attempt == generation else { throw HostedCloudRejoinFailure.cancelled }
+            try ensureRejoinStillAllowed(saved, configuration: configuration)
             do { try await ensureHostedWriter(transport: hosted, token: current.token, anchor: anchor) }
             catch AccountError.cancelled { throw HostedCloudRejoinFailure.cancelled }
             catch AccountError.differentAccount { throw HostedCloudRejoinFailure.differentAccount }
             catch { throw HostedCloudRejoinFailure.unavailable }
             guard attempt == generation else { throw HostedCloudRejoinFailure.cancelled }
+            try ensureRejoinStillAllowed(saved, configuration: configuration)
             let membership = HostedCloudMembership(origin: origin, session: current,
                                                    joinedAt: Int64(now().timeIntervalSince1970 * 1000), active: true)
             try hostedMembership.save(membership)
@@ -444,6 +477,13 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
         }
     }
 
+    private func ensureRejoinStillAllowed(_ membership: HostedCloudMembership,
+                                          configuration: HostedCloudConfiguration) throws {
+        guard canRejoinHosted(membership, configuration: configuration) else {
+            throw HostedCloudRejoinFailure.serverConnected
+        }
+    }
+
     private enum HostedEnrollmentCheck { case enrolled, signedOut }
 
     private func enrollmentCheck(origin: URL, token: String, attempt: Int) async throws -> HostedEnrollmentCheck {
@@ -454,8 +494,18 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
         catch { throw HostedCloudRejoinFailure.unavailable }
     }
 
-    private func signInHostedAgain(expectedAccountID: String, origin: URL, transport: any AccountTransport,
-                                    anchor: UIWindow, attempt: Int) async throws -> AccountSession {
+    private func signInHostedAgain(expectedAccountID: String, origin: URL, configuration: HostedCloudConfiguration,
+                                    transport: any AccountTransport, anchor: UIWindow,
+                                    attempt: Int) async throws -> AccountSession {
+        let membership: HostedCloudMembership
+        do {
+            guard let saved = try hostedMembership.read(), saved.origin == configuration.origin else {
+                throw HostedCloudRejoinFailure.serverConnected
+            }
+            membership = saved
+        } catch let failure as HostedCloudRejoinFailure { throw failure }
+        catch { throw HostedCloudRejoinFailure.serverConnected }
+        try ensureRejoinStillAllowed(membership, configuration: configuration)
         let nonce: AppleNonce
         do { nonce = try await transport.nonce() }
         catch { throw HostedCloudRejoinFailure.unavailable }
@@ -467,6 +517,7 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
         catch { throw HostedCloudRejoinFailure.unavailable }
         guard attempt == generation else { throw HostedCloudRejoinFailure.cancelled }
         guard nonce.expiresAt > Int64(now().timeIntervalSince1970 * 1000) else { throw AccountError.expiredNonce }
+        try ensureRejoinStillAllowed(membership, configuration: configuration)
         let reply: AppleSignInReply
         do {
             reply = try await transport.signIn(AppleSignInBody(identityToken: credential.identityToken, nonce: nonce.nonce,
@@ -481,6 +532,11 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
         guard reply.accountId == expectedAccountID else {
             try? await transport.endSession(token: reply.token)
             throw HostedCloudRejoinFailure.differentAccount
+        }
+        do { try ensureRejoinStillAllowed(membership, configuration: configuration) }
+        catch {
+            try? await transport.endSession(token: reply.token)
+            throw error
         }
         do { try await accept(reply, appleUser: credential.user, transport: transport, issuingOrigin: origin) }
         catch AccountError.cancelled { throw HostedCloudRejoinFailure.cancelled }

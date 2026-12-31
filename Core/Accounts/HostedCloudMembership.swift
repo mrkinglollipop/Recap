@@ -24,7 +24,7 @@ enum HostedCloudJoinFailure: Error, Equatable {
 }
 
 enum HostedCloudRejoinFailure: Error, Equatable {
-    case notEnrolled, cancelled, differentAccount, unavailable
+    case notEnrolled, serverConnected, cancelled, differentAccount, unavailable
 }
 
 /// One device-only item, separate from the normal account and provider keys. Keep the hosted credential

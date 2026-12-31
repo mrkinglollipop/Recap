@@ -151,6 +151,93 @@ import XCTest
         XCTAssertTrue(result.active)
     }
 
+    func testOwnServerSessionStaysByteForByteUnchangedOnARejoinAttempt() async throws {
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
+        let own = AccountSession(token: "own-token", accountID: "own-account", appleUser: "fixture-sub", created: false)
+        let original = membership(configuration, token: "fixture-session")
+        let f = try Fixture(configuration: configuration, session: own, membership: original)
+        f.clock.serverChoice = .chosen("own.example.org")
+        try f.db.queue.write { try $0.execute(sql: "INSERT OR REPLACE INTO setting(key,value) VALUES('processing.onDeviceOnly','fixture-setting')") }
+        let settingsBefore = try f.settingsSnapshot()
+        let sessionBefore = try f.sessionStore.read()
+        let membershipBefore = try f.memberships.read()
+
+        XCTAssertFalse(f.model.canRejoinHosted(configuration: configuration))
+        do {
+            _ = try await f.model.turnOnHosted(anchor: UIWindow(), configuration: configuration)
+            XCTFail("An own-server session must keep its own setup.")
+        } catch let failure as HostedCloudRejoinFailure {
+            XCTAssertEqual(failure, .serverConnected)
+        }
+
+        XCTAssertEqual(f.clock.serverChoice, .chosen("own.example.org"))
+        XCTAssertEqual(try f.sessionStore.read(), sessionBefore)
+        XCTAssertEqual(try f.sessionStore.read(), own)
+        XCTAssertEqual(try f.memberships.read(), membershipBefore)
+        XCTAssertEqual(try f.settingsSnapshot(), settingsBefore)
+        XCTAssertEqual(f.apple.authorizations, 0)
+        XCTAssertTrue(f.http.requests.isEmpty)
+        XCTAssertTrue(f.hosted.bodies.isEmpty)
+        XCTAssertTrue(f.hosted.overviews.isEmpty)
+        XCTAssertTrue(f.ordinary.bodies.isEmpty)
+        XCTAssertTrue(f.ordinary.ended.isEmpty)
+    }
+
+    func testServerConnectedWhileTheAppleSheetIsOpenLeavesItUnchanged() async throws {
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
+        let original = membership(configuration, token: "old-token")
+        let own = AccountSession(token: "own-token", accountID: "own-account", appleUser: "fixture-sub", created: false)
+        let f = try Fixture(configuration: configuration, membership: original)
+        f.apple.duringAuthorize = { [f] in
+            f.clock.serverChoice = .chosen("own.example.org")
+            try f.sessionStore.save(own)
+        }
+        try f.db.queue.write { try $0.execute(sql: "INSERT OR REPLACE INTO setting(key,value) VALUES('processing.onDeviceOnly','fixture-setting')") }
+        let settingsBefore = try f.settingsSnapshot()
+
+        XCTAssertTrue(f.model.canRejoinHosted(configuration: configuration))
+        do {
+            _ = try await f.model.turnOnHosted(anchor: UIWindow(), configuration: configuration)
+            XCTFail("A server connected while the Apple sheet is open must keep its own setup.")
+        } catch let failure as HostedCloudRejoinFailure {
+            XCTAssertEqual(failure, .serverConnected)
+        }
+
+        XCTAssertEqual(f.apple.authorizations, 1)
+        XCTAssertTrue(f.hosted.bodies.isEmpty, "No hosted sign-in is sent after another server took over.")
+        XCTAssertEqual(f.clock.serverChoice, .chosen("own.example.org"))
+        XCTAssertEqual(try f.sessionStore.read(), own)
+        XCTAssertEqual(try f.memberships.read(), original)
+        XCTAssertEqual(try f.settingsSnapshot(), settingsBefore)
+        XCTAssertTrue(f.http.requests.isEmpty)
+        XCTAssertTrue(f.hosted.overviews.isEmpty)
+    }
+
+    func testServerConnectedAfterTheHostedSignInReplyIsNotAccepted() async throws {
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
+        let original = membership(configuration, token: "old-token")
+        let own = AccountSession(token: "own-token", accountID: "own-account", appleUser: "fixture-sub", created: false)
+        let f = try Fixture(configuration: configuration, membership: original)
+        f.hosted.beforeSignInReply = { [f] in
+            f.clock.serverChoice = .chosen("own.example.org")
+            try f.sessionStore.save(own)
+        }
+        do {
+            _ = try await f.model.turnOnHosted(anchor: UIWindow(), configuration: configuration)
+            XCTFail("A server connected before accept must keep its own setup.")
+        } catch let failure as HostedCloudRejoinFailure {
+            XCTAssertEqual(failure, .serverConnected)
+        }
+
+        XCTAssertEqual(f.hosted.bodies.count, 1)
+        XCTAssertEqual(f.hosted.ended, ["fixture-session"], "The unused hosted session is ended.")
+        XCTAssertEqual(f.clock.serverChoice, .chosen("own.example.org"))
+        XCTAssertEqual(try f.sessionStore.read(), own)
+        XCTAssertEqual(try f.memberships.read(), original)
+        XCTAssertTrue(f.http.requests.isEmpty)
+        XCTAssertTrue(f.hosted.overviews.isEmpty)
+    }
+
     func testTurnOnInvitationAppearsOnlyForAnInactiveEnrollment() async throws {
         let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
         let fixture = try AccountTests.Fixture()
@@ -177,24 +264,27 @@ import XCTest
     }
 
     @MainActor private final class Fixture {
+        let db: RecapDatabase
         let sessionStore: AccountSessionStore
         let memberships: HostedCloudMembershipStore
         let ordinary: FakeAccountTransport
         let hosted: FakeHostedWriterTransport
-        let apple: FakeAccountApple
+        let apple: RejoinApple
         let http: RejoinHTTP
         let clock: RejoinClock
         let model: AccountCoordinator
 
         init(configuration: HostedCloudConfiguration, session: AccountSession? = nil,
              membership: HostedCloudMembership? = nil) throws {
+            let db = try RecapDatabase(path: ":memory:")
             let items = FakeArchiveSecItems()
             let sessionStore = AccountSessionStore(items: items)
             let memberships = HostedCloudMembershipStore(items: items)
-            let ordinary = FakeAccountTransport(), hosted = FakeHostedWriterTransport(), apple = FakeAccountApple()
+            let ordinary = FakeAccountTransport(), hosted = FakeHostedWriterTransport(), apple = RejoinApple()
             let http = RejoinHTTP(), clock = RejoinClock()
             if let session { try sessionStore.save(session) }
             if let membership { try memberships.save(membership) }
+            self.db = db
             self.sessionStore = sessionStore
             self.memberships = memberships
             self.ordinary = ordinary
@@ -202,17 +292,36 @@ import XCTest
             self.apple = apple
             self.http = http
             self.clock = clock
-            self.model = AccountCoordinator(database: try RecapDatabase(path: ":memory:"), sessions: sessionStore,
+            self.model = AccountCoordinator(database: db, sessions: sessionStore,
                                            profileKeys: KeychainStore(secItems: items), transport: ordinary, apple: apple,
                                            defaults: UserDefaults(suiteName: "rejoin-" + UUID().uuidString)!,
                                            hostedMembership: memberships, hostedTransport: { _ in hosted },
-                                           hostedUsage: HostedCloudUsageClient(http: http), now: { clock.date })
+                                           hostedUsage: HostedCloudUsageClient(http: http),
+                                           serverChoice: { clock.serverChoice }, now: { clock.date })
+        }
+
+        func settingsSnapshot() throws -> [String] {
+            try db.queue.read { try String.fetchAll($0, sql: "SELECT key || '=' || value FROM setting ORDER BY key") }
         }
     }
 }
 
+@MainActor final class RejoinApple: AppleAccountAuthorizing {
+    var error: Error?
+    var authorizations = 0
+    var duringAuthorize: (() async throws -> Void)?
+    func authorize(nonce: String, anchor: UIWindow) async throws -> AppleAccountCredential {
+        authorizations += 1
+        if let error { throw error }
+        try await duringAuthorize?()
+        return AppleAccountCredential(user: "fixture-sub", identityToken: "fixture-identity", authorizationCode: "fixture-code")
+    }
+    func credentialState(user: String) async throws -> AppleAccountState { .authorized }
+}
+
 final class RejoinClock {
     var date = Date(timeIntervalSince1970: 10)
+    var serverChoice: RecapServerChoice.State = .build
 }
 
 final class RejoinHTTP: AccountHTTPTransport {

@@ -92,6 +92,12 @@ Disallow: /
 			}
 		}
 	}
+	handle /cloud/invite {
+		request_body {
+			max_size 1KB
+		}
+		reverse_proxy {$RECAP_UPSTREAM:127.0.0.1:8850}
+	}
 	@oauth path /oauth/* /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/mcp /.well-known/oauth-authorization-server
 	handle @oauth {
 		request_body {
