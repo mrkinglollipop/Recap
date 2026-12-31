@@ -19,7 +19,7 @@ final class HostedCloudRenderTests: XCTestCase {
                 let elements = LiveAccessibility.elements(in: view)
                 XCTAssertEqual(elements.contains { $0.identifier == "account.hostedInvitation" && $0.isButton }, enabled)
                 XCTAssertTrue(elements.contains { $0.identifier == "account.ownServer" && $0.isButton })
-                XCTAssertTrue(elements.contains { $0.label == "Set Up Later" && $0.isButton })
+                XCTAssertTrue(elements.contains { $0.label == "Use Without an Account" && $0.isButton })
             }
         }
     }
