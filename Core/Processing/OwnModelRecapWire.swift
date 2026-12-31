@@ -29,6 +29,9 @@ struct OwnModelRecapWire: Codable, Equatable {
 
 enum OwnModelRecapRetry {
     static let waiting = "own_model_waiting"
+    static func isWaiting(_ error: String?) -> Bool {
+        error == waiting || error?.hasPrefix(waiting + ";") == true
+    }
     static let context = "own_model_context"
     static let connection = "own_model_connection"
     static let settings = "own_model_settings"

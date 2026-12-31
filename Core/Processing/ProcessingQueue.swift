@@ -1479,7 +1479,7 @@ final class ProcessingQueue {
             }
             switch result {
             case .failure(.unreachable):
-                let waited = job.error?.split(separator: ";").first == OwnModelRecapRetry.waiting
+                let waited = OwnModelRecapRetry.isWaiting(job.error)
                 let next = stamp + OwnModelRecapRetry.waitMilliseconds(previousWait: waited)
                 // A sleeping computer is shared by every queued recap on this route; do not
                 // open one failed TCP connection per conversation in a large queue.
@@ -1521,7 +1521,7 @@ final class ProcessingQueue {
             guard let current = try Self.job(db, id: job.id), current.provider == ProcessingProvider.ownModel.rawValue,
                   current.state == "queued", current.desired else { return }
             if try keepPrivate(db, current) { return }
-            let waited = current.error?.split(separator: ";").first == OwnModelRecapRetry.waiting
+            let waited = OwnModelRecapRetry.isWaiting(current.error)
             let next = stamp + OwnModelRecapRetry.waitMilliseconds(previousWait: waited)
             try delayOwnModelJobs(db, model: job.model, until: next)
         }
