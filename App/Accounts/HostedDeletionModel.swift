@@ -26,13 +26,13 @@ import AuthenticationServices
 
     init(membershipStore: HostedCloudMembershipStore = HostedCloudMembershipStore(),
          receipts: HostedDeletionReceiptStore = HostedDeletionReceiptStore(),
-         apple: any AppleAccountAuthorizing = AppleAccountAuthorization(),
+         apple: (any AppleAccountAuthorizing)? = nil,
          http: any AccountHTTPTransport = AccountURLSession(timeout: 20),
          now: @escaping () -> Date = Date.init,
          newReceipt: @escaping () throws -> String = { try HostedDeletionClient.newReceipt() },
-         membershipChanged: @escaping () -> Void = {}) {
-        self.membershipStore = membershipStore; self.receipts = receipts; self.apple = apple; self.http = http
-        self.now = now; self.newReceipt = newReceipt; self.membershipChanged = membershipChanged
+         membershipChanged: @escaping @MainActor () -> Void = {}) {
+        self.membershipStore = membershipStore; self.receipts = receipts; self.apple = apple ?? AppleAccountAuthorization()
+        self.http = http; self.now = now; self.newReceipt = newReceipt; self.membershipChanged = membershipChanged
     }
 
     private var nowMs: Int64 { Int64(now().timeIntervalSince1970 * 1000) }

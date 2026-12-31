@@ -897,7 +897,11 @@ final class ProcessingQueue {
             let jobs = try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? AND part<=parts ORDER BY part", arguments: [generation]).map(Job.init)
             guard !jobs.isEmpty, jobs.count == parts.count,
                   jobs.allSatisfy({ $0.route == "hosted:" + hostedID.uuidString.lowercased() }) else { return .invalid }
-            if jobs.contains(where: { !$0.desired || $0.state == "superseded" }) || jobs.contains(where: { try isObsolete(db, $0) }) {
+            if jobs.contains(where: { !$0.desired || $0.state == "superseded" }) {
+                try retire(db, generation: generation, at: stamp)
+                return .obsolete
+            }
+            for job in jobs where try isObsolete(db, job) {
                 try retire(db, generation: generation, at: stamp)
                 return .obsolete
             }
