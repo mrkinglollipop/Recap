@@ -3,11 +3,11 @@ import XCTest
 @testable import Recap
 
 final class CustodyRecordingIdentityTests: XCTestCase {
-    private let name = "1700000000000-custody-11111111-2222-4333-8444-555555555555-123456789-17-21.opuslog"
+    private let fixtureName = "1700000000000-custody-11111111-2222-4333-8444-555555555555-123456789-17-21.opuslog"
     private let uid = "22d8d03a-6a49-89d2-bf68-a579820729fd"
     private let legacy = "33-8444-555555555555-123456789-17-21"
     private let start: Int64 = 1_700_000_000_000
-    private var relative: String { "audio/ring/" + name }
+    private var relative: String { "audio/ring/" + fixtureName }
 
     private func testRoot() throws -> URL {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -24,7 +24,7 @@ final class CustodyRecordingIdentityTests: XCTestCase {
         }
         try capture.close()
         let file = try XCTUnwrap(capture.segmentURLs().first)
-        let target = directory.appendingPathComponent(receiptName ?? name)
+        let target = directory.appendingPathComponent(receiptName ?? fixtureName)
         try FileManager.default.moveItem(at: file, to: target)
         return target
     }
@@ -231,7 +231,7 @@ final class CustodyRecordingIdentityTests: XCTestCase {
         try pathlessForgotten(db)
         let repository = try TranscriptRepository(database: db, root: root, rewriteAfterCommit: false)
         let stamp = start + 100_000
-        let changed = name.replacingOccurrences(of: String(start), with: String(stamp))
+        let changed = fixtureName.replacingOccurrences(of: String(start), with: String(stamp))
             .replacingOccurrences(of: "-17-21.", with: "-18-22.")
         let file = try receipt(in: root.appendingPathComponent("audio/ring"), named: changed, stamp: stamp)
         let bytes = try Data(contentsOf: file)
@@ -275,7 +275,7 @@ final class CustodyRecordingIdentityTests: XCTestCase {
         let root = try testRoot(), aside = root.appendingPathComponent("aside")
         let ring = aside.appendingPathComponent("ring")
         let first = try receipt(in: ring)
-        let second = try receipt(in: ring, named: name.replacingOccurrences(of: "11111111-", with: "11111112-"))
+        let second = try receipt(in: ring, named: fixtureName.replacingOccurrences(of: "11111111-", with: "11111112-"))
         let db = try RecapDatabase(path: ":memory:")
         defer { try? db.queue.close() }
         try pathlessForgotten(db)
