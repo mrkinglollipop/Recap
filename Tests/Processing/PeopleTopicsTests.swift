@@ -288,7 +288,7 @@ final class PeopleTopicsTests: XCTestCase {
             }
             let model = PeopleTopicsModel(database: f.database)
             model.reload()
-            let before = try f.database.queue.read { try PeopleVoiceActionState.capture($0) }
+            let before = try await f.database.queue.read { try PeopleVoiceActionState.capture($0) }
             for id in [ky, kai] {
                 let row = try XCTUnwrap(model.people.first { $0.id == id })
                 let suggestion = try XCTUnwrap(model.duplicateSuggestion(id))
@@ -310,7 +310,8 @@ final class PeopleTopicsTests: XCTestCase {
             }
             XCTAssertEqual(model.people.filter { !$0.isSelf }.map(\.name), ["Kai DeMarco"])
             try people.undo(undo)
-            XCTAssertEqual(try f.database.queue.read { try PeopleVoiceActionState.capture($0) }, before)
+            let after = try await f.database.queue.read { try PeopleVoiceActionState.capture($0) }
+            XCTAssertEqual(after, before)
         }
     }
 
