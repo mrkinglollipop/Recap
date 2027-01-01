@@ -9,7 +9,7 @@ struct SearchMeaning: Sendable {
     static func live(search: KeywordSearch) -> SearchMeaning {
         SearchMeaning { query, excluding in
             let client = AskSemanticSearch {
-                guard let session = AccountCoordinator.shared?.session,
+                guard let session = AccountCoordinator.shared?.ordinarySession,
                       let generation = MirrorUploader.shared?.askSearchConsent(for: session) else { return nil }
                 return .init(session: session, consentGeneration: generation)
             }

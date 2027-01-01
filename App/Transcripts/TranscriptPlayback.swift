@@ -115,7 +115,7 @@ final class TranscriptPlayback: GatedPlayback {
     /// False when this build or account has no server to ask; throws what the server's answer means for the person.
     nonisolated static func bringBack(segment id: Int64, repository: TranscriptRepository) async throws -> Bool {
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil, AccountConfiguration.enabled,
-              let session = try? AccountSessionStore().read() else { return false }
+              let session = try? AccountConfiguration.ordinarySession() else { return false }
         let now = Int64((Date().timeIntervalSince1970 * 1000).rounded())
         do {
             return try await AudioKeeping.restore(segment: id, repository: repository, api: ServerProcessingClient(token: session.token), now: now)

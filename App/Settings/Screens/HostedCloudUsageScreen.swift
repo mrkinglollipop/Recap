@@ -99,7 +99,7 @@ struct HostedCloudUsageScreen: View {
             Button("Leave", role: .destructive) { hostedContext?.model.leave() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Hosted processing stops. Your recordings, recaps, existing setup and saved keys stay. You can use your own server again afterward.")
+            Text("Hosted processing stops. Your recordings, recaps, existing setup and saved keys stay.")
         }
         .confirmationDialog("Delete hosted account and data?", isPresented: $confirmDeletion, titleVisibility: .visible) {
             Button("Delete Hosted Data", role: .destructive) {
@@ -228,6 +228,10 @@ private struct HostedCloudManagementSection: View {
                             Text("Recap Cloud is off. Hosted processing stops; your setup is unchanged.")
                                 .font(.subheadline).foregroundStyle(.recapQuiet)
                         }
+                        if hasUnverifiedRestore {
+                            Text("Couldn’t verify an older restore’s recording deletions. Delete Hosted Data removes any recordings this account still has on the test server. Your iPhone library stays.")
+                                .font(.subheadline).foregroundStyle(.recapQuiet)
+                        }
                         status
                         if case .deleted = deletion.phase, cloud.hasDeletedEnrollment {
                             Button("Have an invitation?", action: enterInvitation)
@@ -254,6 +258,13 @@ private struct HostedCloudManagementSection: View {
                 }
             }
         }.task { await deletion.refresh() }
+    }
+
+    private var hasUnverifiedRestore: Bool {
+        if case .deleted = deletion.phase { return false }
+        guard let storage = try? RecapStorage.shared.get(),
+              let folders = try? FileManager.default.contentsOfDirectory(atPath: ArchiveRestoreCutover.hostedRecoveryFolder(storage.root).path) else { return false }
+        return !folders.isEmpty
     }
 
     private var isFailure: Bool {

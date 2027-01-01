@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 struct ProviderSettingsView: View {
@@ -11,6 +12,10 @@ struct ProviderSettingsView: View {
     @ObservedObject private var importModel: ImportsModel
     @ObservedObject private var importRouter = ImportURLRouter.shared
     private let account: AccountCoordinator?
+    @State private var hostedOnly: Bool
+    private var accountSessions: AnyPublisher<AccountSession?, Never> {
+        account?.$session.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()
+    }
     private let target: SettingsTarget?
     @Environment(\.hostedCloudSettings) private var hostedCloudSettings
     @StateObject private var spending: SpendingModel
@@ -36,6 +41,7 @@ struct ProviderSettingsView: View {
         self.target = target
         let provider = settings ?? .shared
         self.account = account
+        _hostedOnly = State(initialValue: account?.isHostedAccount == true)
         self.settings = provider
         preferences = provider.defaults
         _spending = StateObject(wrappedValue: spendingModel ?? SpendingModel(settings: provider))
@@ -80,6 +86,12 @@ struct ProviderSettingsView: View {
                     .toolbar { if sizeClass == .regular { ToolbarItem(placement: .cancellationAction) { closeButton } } }
             }.id(selection)
         }
+            .onReceive(accountSessions.receive(on: DispatchQueue.main)) { _ in
+                hostedOnly = account?.isHostedAccount == true
+                if hostedOnly, let selection, [.recapInClaude, .family, .devices, .passkeys, .recoveryCode, .deleteAccount].contains(selection) {
+                    self.selection = .accountBackup
+                }
+            }
             .onChange(of: selection) { _, _ in spending.refresh(); templates.load(); server.refresh() }
             .modifier(RoutineEditingSheet(host: routineEditing))
             .modifier(SettingsSheetPresentation(host: sheetHost))
@@ -136,12 +148,14 @@ struct ProviderSettingsView: View {
                  detail: spend?.fraction.map { "\(Int(($0 * 100).rounded())) percent of the monthly limit" })
         }
         Section {
-            if let uploader = MirrorUploader.shared {
-                SettingsRecapInClaudeRow(uploader: uploader, selected: isSelected(.recapInClaude))
-                    .settingsRowBackground(selected: isSelected(.recapInClaude))
-            } else { page(.recapInClaude, "Recap in Claude", .symbol("link"), value: "Off") }
-            if let sharing = RecapSharingModel.shared {
-                SettingsFamilyRow(model: sharing, selected: isSelected(.family)).settingsRowBackground(selected: isSelected(.family))
+            if !hostedOnly {
+                if let uploader = MirrorUploader.shared {
+                    SettingsRecapInClaudeRow(uploader: uploader, selected: isSelected(.recapInClaude))
+                        .settingsRowBackground(selected: isSelected(.recapInClaude))
+                } else { page(.recapInClaude, "Recap in Claude", .symbol("link"), value: "Off") }
+                if let sharing = RecapSharingModel.shared {
+                    SettingsFamilyRow(model: sharing, selected: isSelected(.family)).settingsRowBackground(selected: isSelected(.family))
+                }
             }
             page(.followUps, "Reminders", .symbol("checklist"), value: followUpsValue)
             SettingsNotificationsRow(eveningRecap: eveningRecap, selected: isSelected(.notifications))
@@ -154,7 +168,8 @@ struct ProviderSettingsView: View {
     }
     private var searching: Bool { !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private var searchMatches: [SettingsSearchEntry] {
-        SettingsSearchEntry.all(family: RecapSharingModel.shared != nil, hosted: hostedCloudSettings?.model.hasSettingsPage == true).filter { $0.matches(query) }
+        SettingsSearchEntry.all(family: RecapSharingModel.shared != nil, hosted: hostedCloudSettings?.model.hasSettingsPage == true,
+                                hostedOnly: hostedOnly).filter { $0.matches(query) }
     }
     @ViewBuilder private var searchResults: some View {
         Section {
@@ -212,9 +227,10 @@ struct ProviderSettingsView: View {
             if let hostedCloudSettings {
                 HostedCloudUsageScreen(model: hostedCloudSettings.model.usage, changeSetup: hostedCloudSettings.model.changeSetup)
             }
-        case .recapInClaude: RecapInClaudeScreen()
+        case .recapInClaude:
+            if hostedOnly { AccountRouteUnavailable() } else { RecapInClaudeScreen() }
         case .family:
-            if let sharing = RecapSharingModel.shared { FamilySettingsScreen(model: sharing) }
+            if !hostedOnly, let sharing = RecapSharingModel.shared { FamilySettingsScreen(model: sharing) }
             else { AccountRouteUnavailable() }
         case .followUps: FollowUpsSettingsScreen()
         case .templates: TemplatesSettingsScreen(model: templates, ideas: templateIdeas, onDeviceOnly: settings.onDeviceOnly)
@@ -231,10 +247,10 @@ struct ProviderSettingsView: View {
             if let devices = account?.devices { SignedInIPhonesView(model: devices) }
             else { AccountRouteUnavailable() }
         case .deleteAccount:
-            if let deletion = account?.deletion { AccountDeletionView(model: deletion) }
+            if !hostedOnly, let deletion = account?.deletion { AccountDeletionView(model: deletion) }
             else { ContentUnavailableView("Sign in to manage your account", systemImage: "person.crop.circle").background(Color.recapBackground) }
         case .recoveryCode:
-            if let account, account.session != nil { RecoveryCodeSettingsScreen(account: account) }
+            if let account, account.ordinarySession != nil { RecoveryCodeSettingsScreen(account: account) }
             else { AccountRouteUnavailable() }
         case nil: ContentUnavailableView("Settings", systemImage: "gearshape").background(Color.recapBackground)
         }

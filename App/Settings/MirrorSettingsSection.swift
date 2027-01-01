@@ -57,7 +57,7 @@ struct MirrorSettingsSection: View {
 struct MirrorAccountSettingsSection: View {
     @ObservedObject var account: AccountCoordinator
     var body: some View {
-        if account.session != nil, let uploader = MirrorUploader.shared { MirrorSettingsSection(uploader: uploader, claimWriter: {
+        if account.ordinarySession != nil, let uploader = MirrorUploader.shared { MirrorSettingsSection(uploader: uploader, claimWriter: {
             let anchor = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
                 .flatMap(\.windows).first(where: \.isKeyWindow)
             return await account.claimMirrorWriter(anchor: anchor)
@@ -71,7 +71,7 @@ struct MirrorLifecycle: ViewModifier {
     @Environment(\.scenePhase) private var scenePhase
     func body(content: Content) -> some View {
         content.task(id: account.session) {
-            await MirrorUploader.shared?.bind(account.session)
+            await MirrorUploader.shared?.bind(account.ordinarySession)
             _ = await ClaudeFeedRuntime.wake()
         }
             .modifier(OptionalClaudeFeedLifecycle())

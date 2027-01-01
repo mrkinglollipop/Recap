@@ -213,6 +213,14 @@ import XCTest
 
     // MARK: Search
 
+    func testHostedSearchKeepsAccountAndUsageWithoutOrdinaryAccountFeatures() {
+        let entries = SettingsSearchEntry.all(family: true, hosted: true, hostedOnly: true)
+        XCTAssertEqual(entries.first { $0.page == .accountBackup }?.title, "Account")
+        XCTAssertTrue(entries.contains { $0.page == .hostedUsage })
+        XCTAssertFalse(entries.contains { $0.page == .family || $0.page == .recapInClaude })
+        XCTAssertFalse(entries.contains { $0.matches("backup") || $0.matches("recovery code") })
+    }
+
     func testSearchFindsRowsByTitleAndByWhatTheyHold() {
         let entries = SettingsSearchEntry.all(family: true)
         XCTAssertEqual(Set(entries.map(\.page)).count, entries.count, "One result per page")

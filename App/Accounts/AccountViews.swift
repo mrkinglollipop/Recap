@@ -85,7 +85,7 @@ struct AccountSetupView: View {
                             }.buttonStyle(.bordered).frame(minHeight: 44)
                         }
                     }
-                    serverRow
+                    if !account.isHostedAccount { serverRow }
                     if let hostedInvitation {
                         HostedInvitationEntryButton { present(hostedInvitation) }
                     } else if let cloud = hostedContext?.model {
@@ -395,8 +395,10 @@ struct AccountSettingsSection: View {
                 // Only while something is actually left, and say what it is.
                 if let remaining = Self.remaining(account.step) { Button(remaining) { setup = true } }
                 if let archive = account.archive { ArchiveStatusRow(archive: archive, account: account) }
-                RecoveryCodeSettingsRow(account: account)
-                if let deletion = account.deletion { AccountDeletionSettingsRow(model: deletion) }
+                if !account.isHostedAccount {
+                    RecoveryCodeSettingsRow(account: account)
+                    if let deletion = account.deletion { AccountDeletionSettingsRow(model: deletion) }
+                }
                 Button("Sign out", role: .destructive) { confirmSignOut = true }.disabled(account.busy)
             } else { Button("Sign in to Recap") { setup = true } }
         }.onAppear { account.reloadStep() }.sheet(isPresented: $setup, onDismiss: { account.reloadStep() }) {
@@ -415,7 +417,10 @@ struct AccountSettingsSection: View {
             }
         }.confirmationDialog("Sign out of Recap?", isPresented: $confirmSignOut, titleVisibility: .visible) {
             Button("Sign out", role: .destructive) { Task { await account.signOut() } }
-        } message: { Text("Your recordings, recaps and encryption keys stay on this iPhone. Backups pause until you sign in again.") }
+        } message: {
+            Text(account.isHostedAccount ? "Your library stays on this iPhone. Sign in again to use Recap Cloud."
+                 : "Your recordings, recaps and encryption keys stay on this iPhone. Backups pause until you sign in again.")
+        }
     }
 }
 
