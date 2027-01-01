@@ -19,7 +19,8 @@ protocol TopicSummaryClient {
     func summarize(_ request: StructuredRequest) async throws -> StructuredResult
     func claimSummaryRoute(schemaName: String) -> SummaryRoute
     func summarize(_ request: StructuredRequest, route: SummaryRoute) async throws -> StructuredResult
-    func summarize(_ request: StructuredRequest, authorizing: () throws -> Void) async throws -> StructuredResult
+    func summarize(_ request: StructuredRequest, route: SummaryRoute, authorizing authorize: @escaping () throws -> Void) async throws -> StructuredResult
+    func summarize(_ request: StructuredRequest, authorizing authorize: @escaping () throws -> Void) async throws -> StructuredResult
 }
 
 extension TopicSummaryClient {
@@ -32,8 +33,13 @@ extension TopicSummaryClient {
         return try await summarize(request)
     }
 
-    func summarize(_ request: StructuredRequest, authorizing: () throws -> Void) async throws -> StructuredResult {
-        try authorizing()
+    func summarize(_ request: StructuredRequest, route: SummaryRoute, authorizing authorize: @escaping () throws -> Void) async throws -> StructuredResult {
+        try authorize()
+        return try await summarize(request, route: route)
+    }
+
+    func summarize(_ request: StructuredRequest, authorizing authorize: @escaping () throws -> Void) async throws -> StructuredResult {
+        try authorize()
         return try await summarize(request)
     }
 }
@@ -54,7 +60,12 @@ struct CloudTopicSummaryClient: TopicSummaryClient {
         try await summarize(request, authorizing: {})
     }
 
-    func summarize(_ request: StructuredRequest, authorizing: () throws -> Void) async throws -> StructuredResult {
+    func summarize(_ request: StructuredRequest, route: SummaryRoute, authorizing authorize: @escaping () throws -> Void) async throws -> StructuredResult {
+        guard route == .personal else { throw HostedSummaryError.routeChanged }
+        return try await summarize(request, authorizing: authorize)
+    }
+
+    func summarize(_ request: StructuredRequest, authorizing authorize: @escaping () throws -> Void) async throws -> StructuredResult {
         func send(_ wire: URLRequest) async throws -> (Data, HTTPURLResponse) {
             try Task.checkCancellation()
             guard !defaults.bool(forKey: "processing.onDeviceOnly") else { throw HostedSummaryError.routeChanged }

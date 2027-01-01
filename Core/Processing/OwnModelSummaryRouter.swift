@@ -36,26 +36,34 @@ struct OwnModelSummaryRouter: TopicSummaryClient {
         try await summarize(request, route: claimSummaryRoute(schemaName: request.schemaName))
     }
 
-    func summarize(_ request: StructuredRequest, authorizing authorize: () throws -> Void) async throws -> StructuredResult {
-        try authorize()
-        return try await summarize(request)
+    func summarize(_ request: StructuredRequest, authorizing authorize: @escaping () throws -> Void) async throws -> StructuredResult {
+        try await summarize(request, route: claimSummaryRoute(schemaName: request.schemaName), authorizing: authorize)
     }
 
     func summarize(_ request: StructuredRequest, route: SummaryRoute) async throws -> StructuredResult {
+        try await summarize(request, route: route, authorizing: {})
+    }
+
+    func summarize(_ request: StructuredRequest, route: SummaryRoute, authorizing additional: @escaping () throws -> Void) async throws -> StructuredResult {
         try Task.checkCancellation()
+        let supported = Self.kinds.contains(request.schemaName)
+        // `.personal` covers both an own-model selection and a provider-key send. Capture the
+        // UUID (or its absence) so activating, removing or replacing the selection still stops retries.
+        let selected = selection.id
         func authorize() throws {
             guard route != .blocked, route == claimSummaryRoute(schemaName: request.schemaName) else {
                 throw HostedSummaryError.routeChanged
             }
+            if supported, selection.id != selected { throw HostedSummaryError.routeChanged }
+            try additional()
         }
         try authorize()
         if request.provider == .ownModel {
             return try await summarizeOwnModel(request)
         }
-        let supported = Self.kinds.contains(request.schemaName)
         // Stale prepared work must not go to a paid or hosted provider after the user switches.
         if supported, selection.id != nil { throw OwnModelError.selectionChanged }
-        return try await next.summarize(request, route: route)
+        return try await next.summarize(request, route: route, authorizing: authorize)
     }
 
     private func summarizeOwnModel(_ request: StructuredRequest) async throws -> StructuredResult {

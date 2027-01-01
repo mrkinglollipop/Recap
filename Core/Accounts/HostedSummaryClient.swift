@@ -211,9 +211,10 @@ final class HostedSummaryExecutor: @unchecked Sendable {
         return .seconds(max(0, date.timeIntervalSince1970 - Double(now) / 1000))
     }
 
-    func summarize(_ request: StructuredRequest, membership: HostedCloudMembership) async throws -> StructuredResult {
+    func summarize(_ request: StructuredRequest, membership: HostedCloudMembership, authorizing authorize: @escaping () throws -> Void = {}) async throws -> StructuredResult {
         try Task.checkCancellation()
         guard !onDeviceOnly(), (try? membershipStore.read()) == membership else { throw HostedSummaryError.routeChanged }
+        try authorize()
         let jobStore = self.jobStore
         guard let outboxGeneration = try? jobStore.outboxGeneration() else { throw HostedSummaryError.sourcesChanged }
         func authorizeOutbox() throws {
@@ -238,6 +239,7 @@ final class HostedSummaryExecutor: @unchecked Sendable {
             stored = existing
         } else {
             guard !onDeviceOnly(), (try? membershipStore.read()) == membership else { throw HostedSummaryError.routeChanged }
+            try authorize()
             let usage: HostedCloudUsage
             do {
                 usage = try await HostedCloudUsageClient(http: http).read(configuration: configuration, membership: membership, onDeviceOnly: onDeviceOnly())
@@ -289,6 +291,7 @@ final class HostedSummaryExecutor: @unchecked Sendable {
                   current.session.accountID == job.scope.accountID else { return nil }
             try check(eligibility)
             try authorizeOutbox()
+            try authorize()
             guard !onDeviceOnly(), (try? membershipStore.read()) == current else { return nil }
             return current
         }
@@ -446,21 +449,30 @@ final class HostedSummaryRouter: TopicSummaryClient, @unchecked Sendable {
         try await summarize(request, route: claimSummaryRoute(schemaName: request.schemaName))
     }
 
+    func summarize(_ request: StructuredRequest, authorizing authorize: @escaping () throws -> Void) async throws -> StructuredResult {
+        try await summarize(request, route: claimSummaryRoute(schemaName: request.schemaName), authorizing: authorize)
+    }
+
     func summarize(_ request: StructuredRequest, route: SummaryRoute) async throws -> StructuredResult {
+        try await summarize(request, route: route, authorizing: {})
+    }
+
+    func summarize(_ request: StructuredRequest, route: SummaryRoute, authorizing additional: @escaping () throws -> Void) async throws -> StructuredResult {
         try Task.checkCancellation()
         func authorize() throws {
             guard route != .blocked, route == claimSummaryRoute(schemaName: request.schemaName) else {
                 throw HostedSummaryError.routeChanged
             }
+            try additional()
         }
         try authorize()
         switch route {
         case .blocked:
             throw HostedSummaryError.routeChanged
         case .personal:
-            return try await personal.summarize(request, authorizing: authorize)
+            return try await personal.summarize(request, route: .personal, authorizing: authorize)
         case .hosted(let membership):
-            return try await hosted.summarize(request, membership: membership)
+            return try await hosted.summarize(request, membership: membership, authorizing: authorize)
         }
     }
 

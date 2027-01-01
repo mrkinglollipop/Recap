@@ -3,6 +3,20 @@ import XCTest
 @testable import Recap
 
 final class OwnModelSummaryTests: XCTestCase {
+    private static let schema: ProviderJSON = .object([
+        "type": .string("object"), "additionalProperties": .bool(false),
+        "required": .array([.string("summary")]),
+        "properties": .object(["summary": .object(["type": .string("string")])])
+    ])
+
+    private func paidRequest() -> StructuredRequest {
+        var request = StructuredRequest(model: ClaudeAPI.models[1], system: "Summarize from the input.",
+                                       input: "A fixture summary input.", schemaName: "topic_summary", schema: Self.schema)
+        request.provider = .anthropic
+        request.effort = .low
+        return request
+    }
+
     private struct OtherRoute: TopicSummaryClient {
         let called: Box<Int>
         func summarize(_ request: StructuredRequest) async throws -> StructuredResult {
@@ -55,6 +69,63 @@ final class OwnModelSummaryTests: XCTestCase {
         XCTAssertEqual(nextCalls.value, 1)
     }
 
+    func testActivatingOwnModelDuringFirstPaidResponseStopsPaidRetryAndFallback() async throws {
+        for fallback in [false, true] {
+            let fixture = try QueueFixture()
+            let defaults = try AccountSettings(database: fixture.database)
+            let selection = OwnModelSelection(defaults: defaults, items: FakeArchiveSecItems())
+            let keys = ClaudeFixtureKeys()
+            defaults.set(fallback, forKey: ClaudeAccounts.fallbackKey)
+            if fallback { keys.values["2"] = nil }
+            let success = ClaudeProviderTests.response(content: [["type": "text", "text": #"{"summary":"Paid fixture"}"#]],
+                                                       model: ClaudeAPI.models[1])
+            let http = SummaryFixtureHTTP(during: { count in
+                if count == 1 {
+                    _ = try selection.activate(endpoint: OwnModelEndpoint("https://desk.example.com"),
+                                               model: .init(id: "fixture"), key: nil)
+                }
+            }, respond: { count, request in
+                if count == 1 {
+                    return (Data(#"{"error":{"type":"authentication_error"}}"#.utf8),
+                            HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!)
+                }
+                return (success, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            })
+            let personal = CloudTopicSummaryClient(keys: keys, http: http, defaults: defaults)
+            let router = OwnModelSummaryRouter(next: personal, selection: selection, onDeviceOnly: { false })
+            do {
+                _ = try await router.summarize(paidRequest())
+                XCTFail("Selecting a personal model during the response must stop the paid retry (fallback \(fallback))")
+            } catch let error as HostedSummaryError {
+                XCTAssertEqual(error, .routeChanged)
+            }
+            XCTAssertEqual(http.requests.count, 1, "No second account or fallback call may be sent (fallback \(fallback))")
+        }
+    }
+
+    func testPaidAccountRetryStillRunsWhenSelectionDoesNotChange() async throws {
+        let fixture = try QueueFixture()
+        let defaults = try AccountSettings(database: fixture.database)
+        let selection = OwnModelSelection(defaults: defaults, items: FakeArchiveSecItems())
+        let keys = ClaudeFixtureKeys()
+        defaults.set(false, forKey: ClaudeAccounts.fallbackKey)
+        let success = ClaudeProviderTests.response(content: [["type": "text", "text": #"{"summary":"Paid fixture"}"#]],
+                                                   model: ClaudeAPI.models[1])
+        let http = SummaryFixtureHTTP(respond: { count, request in
+            if count == 1 {
+                return (Data(#"{"error":{"type":"authentication_error"}}"#.utf8),
+                        HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!)
+            }
+            return (success, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        })
+        let personal = CloudTopicSummaryClient(keys: keys, http: http, defaults: defaults)
+        let router = OwnModelSummaryRouter(next: personal, selection: selection, onDeviceOnly: { false })
+        let result = try await router.summarize(paidRequest())
+        XCTAssertEqual(result.json?["summary"]?.string, "Paid fixture")
+        XCTAssertEqual(http.requests.count, 2)
+        XCTAssertEqual(http.requests.map { $0.value(forHTTPHeaderField: "x-api-key") }, ["fixture-one", "fixture-two"])
+    }
+
     func testRollupAndTopicSettingsUsePersonalSelectionWithoutChangingIndependentLanes() throws {
         let defaults = try AccountSettings(database: RecapDatabase(path: ":memory:"))
         let selection = OwnModelSelection(defaults: defaults, items: FakeArchiveSecItems())
@@ -70,5 +141,32 @@ final class OwnModelSummaryTests: XCTestCase {
         }
         XCTAssertEqual(ConversationBuilder.JobSettings.forUse(.topics, defaults: defaults).model, OwnModelSelection.modelID(id))
         XCTAssertEqual(ConversationBuilder.JobSettings.forUse(.links, defaults: defaults), links)
+    }
+}
+
+private final class SummaryFixtureHTTP: AskHTTP, @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [URLRequest] = []
+    private let during: (Int) throws -> Void
+    private let respond: (Int, URLRequest) -> (Data, HTTPURLResponse)
+
+    init(during: @escaping (Int) throws -> Void = { _ in },
+         respond: @escaping (Int, URLRequest) -> (Data, HTTPURLResponse)) {
+        self.during = during
+        self.respond = respond
+    }
+
+    var requests: [URLRequest] {
+        lock.lock(); defer { lock.unlock() }
+        return stored
+    }
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        lock.lock()
+        stored.append(request)
+        let count = stored.count
+        lock.unlock()
+        try during(count)
+        return respond(count, request)
     }
 }
