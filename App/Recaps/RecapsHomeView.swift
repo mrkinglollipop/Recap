@@ -895,7 +895,9 @@ struct RecapsList: View {
         let isPart = row.part != nil
         // The open recap is marked only beside the list (a hidden row keeps its mark while selecting, as before).
         let highlighted = !isPart && sizeClass == .regular && selection == conversation.id && (conversation.isAmbient || !selecting)
-        return VStack(alignment: .leading, spacing: 0) { rowContent(row, mainPlace: mainPlace, collectionID: collectionID) }
+        return VStack(alignment: .leading, spacing: 0) {
+            HomeListRowContent { rowContent(row, mainPlace: mainPlace, collectionID: collectionID) }
+        }
             .homeSelectedRow(highlighted)
             .tag(row.tag)
             .selectionDisabled(isPart || conversation.isAmbient || conversation.conversationID == nil)
@@ -1768,6 +1770,13 @@ struct RecapsList: View {
         } else if sample { PendantChip(presentation: .sample, action: { pendant = true }) }
         else { LivePendantChip(action: { pendant = true }, openPicker: { pendantPicker = true; pendant = true }) }
     }
+}
+
+/// A grouped List can ask for the first row of off-screen sections to discover their structure.
+/// Keep constructing the card (including its progress, accessibility and menu) in the row's body.
+private struct HomeListRowContent<Content: View>: View {
+    let makeContent: () -> Content
+    var body: some View { makeContent() }
 }
 
 struct PendantChip: View {
