@@ -47,7 +47,12 @@ enum HostedSummaryOutbox {
     }
 
     static func markRecapErased(_ db: Database, generation: String) throws {
-        try db.execute(sql: "INSERT OR IGNORE INTO setting(key,value) VALUES(?,'1')", arguments: [recapErasedPrefix + generation])
+        try db.execute(sql: """
+            INSERT OR IGNORE INTO setting(key,value)
+            SELECT ?,'1'
+            WHERE EXISTS(SELECT 1 FROM setting WHERE key=?)
+               OR EXISTS(SELECT 1 FROM setting WHERE key>='hosted.id.' AND key<'hosted.id/' AND value=?)
+            """, arguments: [recapErasedPrefix + generation, "hosted.current." + generation, generation])
     }
 
     static func recapWasErased(_ db: Database, generation: String) throws -> Bool {
@@ -143,7 +148,10 @@ enum HostedSummaryOutbox {
         lock.withLock {
             fenced.insert(outbox)
             generations[outbox, default: 0] &+= 1
-            if case .safe = ProcessingForget.pathSafety(base: root, components: [], checkLast: true),
+            let summaryExists = ProcessingForget.pathSafety(base: root, components: [folder], checkLast: true) != .missing
+            let recapsExist = ProcessingForget.pathSafety(base: root, components: [recapFolder], checkLast: true) != .missing
+            if summaryExists || recapsExist,
+               case .safe = ProcessingForget.pathSafety(base: root, components: [], checkLast: true),
                case .missing = ProcessingForget.pathSafety(base: root, components: [marker], checkLast: true) {
                 // ArchiveFiles.write would exclude the marker's parent from backup. The library
                 // root must stay included; only the summary outbox itself is excluded.

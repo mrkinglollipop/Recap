@@ -404,43 +404,6 @@ final class HostedSummaryTests: XCTestCase {
         XCTAssertTrue(own.text.contains("Avery: Synthetic cinnamon note."), own.text)
     }
 
-    func testHostedTemplateReusesSavedLegacyResultWithoutBuyingAgain() async throws {
-        let fixture = try QueueFixture()
-        let conversation = try fixture.conversation([("Synthetic cinnamon note.", t0, t0 + 5_000)])
-        try fixture.write { db in
-            try db.execute(sql: "INSERT INTO person(name,owner_named) VALUES('Avery',1)")
-            let id = db.lastInsertedRowID
-            try db.execute(sql: "INSERT INTO speaker_turn(segment_id,start_time,end_time,batch_start,batch_label,person_id,assignment,confidence) VALUES(1,?,?,?,'S1',?,'owner',1)",
-                           arguments: [t0, t0 + 5_000, t0, id])
-        }
-        let template = RecapTemplate(uid: "template-legacy", name: "Fixture template", outline: "Synthetic heading", role: nil)
-        let legacyFingerprint: String = try await fixture.database.queue.read { db in
-            let row = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT start_time,end_time FROM conversation WHERE id=?", arguments: [conversation]))
-            let transcript = try XCTUnwrap(ConversationTranscript.read(db, conversationID: conversation, store: ProcessingStore(database: fixture.database)))
-            var stripped = transcript.lines
-            for index in stripped.indices { stripped[index].speaker = nil }
-            let built = try LocalExtractionInput.build(startTime: row["start_time"], endTime: row["end_time"], timeZone: .current,
-                                                       lines: stripped, template: template.outline)
-            return RefreshInputs.hash(built.text)
-        }
-        let saved = TemplateResultRecord(conversationID: conversation, templateUID: template.uid, templateName: template.name,
-                                         outline: template.outline, fingerprint: legacyFingerprint,
-                                         body: .init(intro: "Cached fixture result.", sections: []), model: "old-model",
-                                         costMicroUSD: 1, createdAt: t0)
-        try fixture.write { try TemplateResults.save($0, saved) }
-        let h = try Harness(info: configInfo, now: { fixture.now })
-        let service = TemplateResultService(database: fixture.database, defaults: try AccountSettings(database: fixture.database),
-                                            client: h.router, now: { fixture.now })
-        guard case .saved(let opened, templateEdited: false) = try await service.open(conversationID: conversation, template: template) else {
-            return XCTFail("The saved hosted result with the earlier digest should be reused")
-        }
-        XCTAssertEqual(opened, saved)
-        let generated = try await service.generate(conversationID: conversation, template: template)
-        XCTAssertEqual(generated, saved)
-        XCTAssertTrue(h.server.putRequests.isEmpty)
-        XCTAssertTrue(h.personal.requests.isEmpty)
-    }
-
     func testHostedTemplateRechecksPrivacyBeforeBuildingInput() throws {
         let fixture = try QueueFixture()
         let conversation = try fixture.conversation([("Synthetic private line.", t0, t0 + 5_000)])

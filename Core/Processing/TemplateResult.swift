@@ -328,14 +328,11 @@ actor TemplateResultService {
         let fingerprint: String
         let purchaseFingerprint: String
         let lines: [String: ExtractionSource]
-        /// The hosted digest used before current speaker names were included in the hosted input.
-        var legacyFingerprint: String? = nil
-        init(text: String, fingerprint: String, purchaseFingerprint: String, lines: [String: ExtractionSource], legacyFingerprint: String? = nil) {
+        init(text: String, fingerprint: String, purchaseFingerprint: String, lines: [String: ExtractionSource]) {
             self.text = text
             self.fingerprint = fingerprint
             self.purchaseFingerprint = purchaseFingerprint
             self.lines = lines
-            self.legacyFingerprint = legacyFingerprint
         }
     }
 
@@ -374,19 +371,9 @@ actor TemplateResultService {
         if hosted != nil {
             // The supplied outline is formatting, and current speaker names on the eligible lines are allowed.
             // Don't include cached recaps, extracted items, or saved person data.
-            var input = Input(text: built.text, fingerprint: RefreshInputs.hash(built.text),
+            let input = Input(text: built.text, fingerprint: RefreshInputs.hash(built.text),
                               purchaseFingerprint: RefreshInputs.hash(built.text + "\ntemplate-prompt-v\(TemplateResults.promptVersion)"),
                               lines: built.sourceMap)
-            let stripped = transcript.lines.map { line -> ProcessingStore.TranscriptLine in
-                var clean = line
-                clean.speaker = nil
-                return clean
-            }
-            if let legacy = try? LocalExtractionInput.build(startTime: row["start_time"], endTime: row["end_time"], timeZone: timeZone,
-                                                            lines: stripped, template: outline) {
-                let digest = RefreshInputs.hash(legacy.text)
-                if digest != input.fingerprint { input.legacyFingerprint = digest }
-            }
             return input
         }
         func field(_ value: String) -> String {
@@ -416,25 +403,6 @@ actor TemplateResultService {
                      lines: built.sourceMap)
     }
 
-    /// A saved result written from the same transcript before hosted input carried current speaker names
-    /// is still a safe cached result and is reused rather than bought again.
-    nonisolated static func savedMatchesLegacy(_ saved: TemplateResultRecord, _ input: Input, db: Database, database: RecapDatabase,
-                                               conversationID: Int64, outline: String, timeZone: TimeZone = .current) -> Bool {
-        if saved.fingerprint == input.fingerprint { return true }
-        if let legacy = input.legacyFingerprint, saved.fingerprint == legacy { return true }
-        guard let row = try? Row.fetchOne(db, sql: "SELECT start_time,end_time FROM conversation WHERE id=?", arguments: [conversationID]),
-              let transcript = try? ConversationTranscript.read(db, conversationID: conversationID, store: ProcessingStore(database: database)),
-              !transcript.lines.isEmpty else { return false }
-        let stripped = transcript.lines.map { line -> ProcessingStore.TranscriptLine in
-            var clean = line
-            clean.speaker = nil
-            return clean
-        }
-        guard let built = try? LocalExtractionInput.build(startTime: row["start_time"], endTime: row["end_time"], timeZone: timeZone,
-                                                          lines: stripped, template: outline) else { return false }
-        return saved.fingerprint == RefreshInputs.hash(built.text)
-    }
-
     /// What opening the sheet shows. Never calls Claude.
     func open(conversationID: Int64, template: RecapTemplate) throws -> Opened {
         guard !onDeviceOnly else { throw Failure.onDeviceOnly }
@@ -446,8 +414,7 @@ actor TemplateResultService {
                 if let saved { return .saved(saved, templateEdited: false) }
                 throw Failure.noTranscript
             }
-            if let saved, saved.fingerprint == input.fingerprint || Self.savedMatchesLegacy(saved, input, db: db, database: database,
-                    conversationID: conversationID, outline: template.outline) { return .saved(saved, templateEdited: false) }
+            if let saved, saved.fingerprint == input.fingerprint { return .saved(saved, templateEdited: false) }
             // A template write uses the First Recap model, like the recap it reshapes.
             let model = ConversationBuilder.JobSettings.current(defaults: defaults).firstRecapSettings.model
             return .needsWriting(model: model, estimateMicroUSD: TemplateResults.estimate(model: model, inputBytes: input.text.utf8.count))
@@ -480,8 +447,7 @@ actor TemplateResultService {
             guard try !RuleProcessingIntervals.conversation(db, id: conversationID).isKeptPrivate else { throw Failure.keptPrivate }
             guard let input = try Self.input(db, database: database, conversationID: conversationID, outline: template.outline, hosted: hosted) else { throw Failure.noTranscript }
             if !force, let saved = try TemplateResults.load(db, conversationID: conversationID, templateUID: template.uid),
-               saved.fingerprint == input.fingerprint || Self.savedMatchesLegacy(saved, input, db: db, database: database,
-                    conversationID: conversationID, outline: template.outline) { return .saved(saved) }
+               saved.fingerprint == input.fingerprint { return .saved(saved) }
             // An owner's own outline is formatting text and may be sent for an eligible conversation.
             // The hosted source check and Privacy rechecks still validate the conversation before sending.
             if !route.usesHostedAllowance, try SpendLedger.over(db, now: stamp, timeZone: .current, threshold: SpendThreshold(defaults: defaults).microUSD,

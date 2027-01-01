@@ -86,6 +86,15 @@ final class HostedSummaryErasureTests: ForgetTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
     }
 
+    func testOrdinaryForgetDoesNotMarkItsGenerationHostedErased() async throws {
+        let fixture = try ForgetFixture()
+        let conversation = try fixture.conversation([("Ordinary synthetic words.", t0, t0 + 5_000)])
+        let generation = try XCTUnwrap(fixture.desired(conversation).first).generation
+        XCTAssertEqual(try fixture.count("SELECT COUNT(*) FROM setting WHERE key=?", ["hosted.current." + generation]), 0)
+        try await fixture.forget(t0, t0 + 5_000)
+        XCTAssertEqual(try fixture.count("SELECT COUNT(*) FROM setting WHERE key=?", ["hosted.erased." + generation]), 0)
+    }
+
     func testForgetErasesRequestsAndKeptResultsAndDoesNotKeepLateReply() async throws {
         let fixture = try ForgetFixture()
         _ = try fixture.conversation([("Synthetic material to forget.", t0, t0 + 10_000)])
