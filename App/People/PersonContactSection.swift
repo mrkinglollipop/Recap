@@ -14,6 +14,9 @@ import GRDB
     /// PRF2: the linked card's phone numbers and email addresses, shown under the link and kept current.
     @Published private(set) var card: ContactCard?
     @Published private(set) var pet = false
+    @Published private(set) var saveFailed = false
+    private var loadRevision = 0
+    private var pendingSaves = 0
     let personID: Int64
     let database: RecapDatabase?
     let contacts: ContactsSource
@@ -31,52 +34,72 @@ import GRDB
     var linked: Bool { link.contactID != nil }
 
     func load() async {
-        guard let database else { return }
+        guard let database, pendingSaves == 0 else { return }
+        loadRevision += 1
+        let revision = loadRevision
         let id = personID
         let read = try? await database.queue.read { db -> (ContactLink, Bool) in
             let stored = try PersonContactLinks.link(db, person: id)
             let isPet = try PersonContactLinks.isPet(db, person: id)
             return (stored, isPet)
         }
-        guard let read else { return }
+        guard let read, revision == loadRevision else { return }
         let stored = read.0
-        link = stored; pet = read.1
-        guard let contactID = stored.contactID else { name = nil; card = nil; return }
-        if contacts.card(for: contactID) == nil { await contacts.sync(database: database) }
-        card = contacts.card(for: contactID)
-        name = card.map(Self.displayName)
+        if let contactID = stored.contactID, contacts.card(for: contactID) == nil {
+            await contacts.sync(database: database)
+        }
+        guard !Task.isCancelled, revision == loadRevision else { return }
+        pet = read.1
+        updateLink(stored)
     }
 
     func pick() {
         picker.onPick = { [weak self] contact in
-            guard let self else { return }
-            self.save(contactID: contact.identifier)
-            self.name = Self.displayName(ContactCard(id: contact.identifier, givenName: contact.givenName,
-                                                     familyName: contact.familyName, nickname: contact.nickname))
+            let picked = ContactCard(id: contact.identifier, givenName: contact.givenName,
+                                     familyName: contact.familyName, nickname: contact.nickname)
+            self?.save(contactID: picked.id, pickedName: Self.displayName(picked))
         }
         let controller = CNContactPickerViewController()
         controller.delegate = picker
         Self.topController()?.present(controller, animated: true)
     }
 
-    func unlink() {
-        save(contactID: nil)
-        name = nil; card = nil
+    func unlink() { save(contactID: nil) }
+
+    func save(contactID: String?, pickedName: String? = nil) {
+        guard let database else { return }
+        loadRevision += 1
+        pendingSaves += 1
+        saveFailed = false
+        let id = personID
+        // Submit directly to the serial writer so quick choices (even from separate pages)
+        // commit in tap order, without a Task racing to reach the queue first.
+        database.queue.asyncWrite({ db in
+            guard try !PersonContactLinks.isPet(db, person: id) else { throw SaveError.personUnavailable }
+            try PersonContactLinks.setOwnerLink(db, person: id, contactID: contactID)
+            guard db.changesCount == 1 else { throw SaveError.personUnavailable }
+        }, completion: { _, result in
+            DispatchQueue.main.async {
+                self.pendingSaves -= 1
+                switch result {
+                case .success:
+                    self.updateLink(ContactLink(contactID: contactID, linkedBy: .owner), pickedName: pickedName)
+                    // Republishes the owner's relationships and refreshes the profile and photo.
+                    self.contacts.refresh(database: database)
+                    NotificationCenter.default.post(name: ContactDirectory.didChange, object: nil)
+                case .failure:
+                    if self.pendingSaves == 0 { self.saveFailed = true }
+                }
+            }
+        })
     }
 
-    private func save(contactID: String?) {
-        guard let database else { return }
-        let id = personID
-        do {
-            try database.queue.write { db in try PersonContactLinks.setOwnerLink(db, person: id, contactID: contactID) }
-            link = ContactLink(contactID: contactID, linkedBy: .owner)
-        } catch { return }
-        // Republishes the owner's relationships when this is the owner's own card.
-        contacts.refresh(database: database)
-        // PRF2: the newly linked card's details (here and in the profile) show now; the cards themselves did not
-        // change, so the directory has nothing to announce.
-        card = contactID.flatMap(contacts.card(for:))
-        NotificationCenter.default.post(name: ContactDirectory.didChange, object: nil)
+    private enum SaveError: Error { case personUnavailable }
+
+    private func updateLink(_ saved: ContactLink, pickedName: String? = nil) {
+        card = saved.contactID.flatMap(contacts.card(for:))
+        name = card.map(Self.displayName) ?? pickedName
+        link = saved
     }
 
     private static func displayName(_ card: ContactCard) -> String {
@@ -100,10 +123,15 @@ struct PersonContactSection: View {
     @ObservedObject private var settings = AccountSettings.standard
 
     var body: some View {
-        if contact.available(settings) && contact.linked {
-            Section {
-                row
-                if let card = contact.card { contactInfo(card) }
+        if contact.available(settings) {
+            if contact.linked || contact.saveFailed {
+                Section {
+                    if contact.linked { row }
+                    if let card = contact.card { contactInfo(card) }
+                    if contact.saveFailed {
+                        Text("Couldn’t save the contact link. Try again.").foregroundStyle(.secondary)
+                    }
+                }
             }
         }
     }

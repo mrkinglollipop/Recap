@@ -152,6 +152,8 @@ final class AccountSettingsTests: XCTestCase {
             "App/Capture/MicMonitor.swift", "App/Capture/MicDiagnosticsView.swift",
             // Balance cache, crossing latch and refresh time belong to this phone; warning preference uses AccountSettings.
             "App/Settings/OpenRouterBalance.swift",
+            // The single shared split view remembers only this device's sidebar choice.
+            "App/Recaps/ToggleOnlySplitView.swift",
             // Account deletion clears this app's local preferences after successful deletion.
             "App/Accounts/AccountDeletionModel.swift",
             // #210: an erase killed part-way finishes at the next launch, clearing the same local preferences.
@@ -201,13 +203,10 @@ final class AccountSettingsTests: XCTestCase {
                 let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
                 let relative = filePath.hasPrefix(prefix) ? String(filePath.dropFirst(prefix.count)) : filePath
                 let source = try String(contentsOf: url)
-                // The same device-local sidebar key now belongs to every split, through one wrapper.
-                let accountStorageSource = relative == "App/Recaps/ToggleOnlySplitView.swift"
-                    ? source.replacingOccurrences(of: "@AppStorage(\"recaps.sidebarShown\")", with: "") : source
                 let lockScreenCard = relative == "App/Settings/LockScreenCardSection.swift"
                     && source.components(separatedBy: "@AppStorage").count == 2
                     && source.contains("@AppStorage(RecordingActivityController.enabledKey)")
-                XCTAssertFalse(accountStorageSource.contains("@AppStorage") && relative != "App/Capture/MicDiagnosticsView.swift" && !lockScreenCard,
+                XCTAssertFalse(source.contains("@AppStorage") && relative != "App/Capture/MicDiagnosticsView.swift" && !lockScreenCard,
                                "Account preferences must use AccountSettings: \(relative)")
                 guard source.contains("UserDefaults"), relative != "Core/Storage/AccountSettings.swift" else { continue }
                 XCTAssertTrue(allowedFiles.contains(relative), "New defaults consumer must use AccountSettings: \(relative)")

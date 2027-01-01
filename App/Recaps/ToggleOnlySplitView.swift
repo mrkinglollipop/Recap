@@ -6,7 +6,7 @@ import SwiftUI
 /// banners, navigation, data refreshes) is presentation bookkeeping: it is held in volatile state
 /// and put back from the preference once the scene is active at regular width again.
 struct ToggleOnlySplitView<Sidebar: View, Detail: View>: View {
-    @AppStorage("recaps.sidebarShown") private var shown = true
+    @ObservedObject private var preference = SidebarPreference.shared
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.scenePhase) private var scenePhase
     @State private var presented: NavigationSplitViewVisibility?
@@ -28,6 +28,7 @@ struct ToggleOnlySplitView<Sidebar: View, Detail: View>: View {
         self.detail = detail
     }
 
+    private var shown: Bool { preference.shown }
     private var regular: Bool { sizeClass == .regular }
     private var desired: NavigationSplitViewVisibility { SplitPresentation.visibility(shown: shown) }
     private struct Context: Equatable {
@@ -62,7 +63,7 @@ struct ToggleOnlySplitView<Sidebar: View, Detail: View>: View {
                     }
                 }
                 .environment(\.recapSidebarToggle,
-                             regular && shown && sidebarPlacesToggle ? RecapSidebarToggle(hide: toggleSidebar) : nil)
+                             regular && shown && sidebarPlacesToggle && preference.loaded ? RecapSidebarToggle(hide: toggleSidebar) : nil)
         } detail: {
             detail()
                 .toolbar(removing: regular ? .sidebarToggle : nil)
@@ -75,17 +76,18 @@ struct ToggleOnlySplitView<Sidebar: View, Detail: View>: View {
         }
         .navigationSplitViewStyle(.balanced)
         .onGeometryChange(for: CGFloat.self, of: { $0.size.width.rounded() }) { width = $0 }
+        .task { await preference.hydrate() }
         .task(id: context) { await restoreAfterLayout() }
         .task(id: presented) { await restoreAfterLayout() }
     }
     private var toggle: some View {
         Button(action: toggleSidebar) {
             Label(shown ? "Hide Sidebar" : "Show Sidebar", systemImage: "sidebar.left")
-        }
+        }.disabled(!preference.loaded)
     }
     private func toggleSidebar() {
-        // The only write to the saved choice anywhere in the app.
-        shown.toggle()
+        guard preference.loaded else { return }
+        preference.toggle()
         presented = desired
     }
     private func restoreAfterLayout() async {
@@ -96,6 +98,40 @@ struct ToggleOnlySplitView<Sidebar: View, Detail: View>: View {
         // first so foregrounding re-applies `.all` as a real transition rather than a no-op.
         if shown, presented == .all { presented = nil; await Task.yield() }
         presented = desired
+    }
+}
+
+/// The split's binding can be read during UIKit layout. It only sees a memory snapshot, even
+/// when preferences are slow to respond at launch. All split screens share the same choice.
+@MainActor final class SidebarPreference: ObservableObject {
+    static let shared: SidebarPreference = {
+        let key = "recaps.sidebarShown"
+        return SidebarPreference(read: { UserDefaults.standard.object(forKey: key) as? Bool ?? true },
+                                 write: { UserDefaults.standard.set($0, forKey: key) })
+    }()
+    @Published private(set) var shown = true
+    @Published private(set) var loaded = false
+    private var loading = false
+    private let read: @Sendable () -> Bool
+    private let write: @Sendable (Bool) -> Void
+    private let writes = DispatchQueue(label: "recap.sidebar-preference", qos: .utility)
+
+    init(read: @escaping @Sendable () -> Bool, write: @escaping @Sendable (Bool) -> Void) {
+        self.read = read; self.write = write
+    }
+
+    func hydrate() async {
+        guard !loaded, !loading else { return }
+        loading = true
+        shown = await Task.detached(priority: .utility, operation: read).value
+        loaded = true
+    }
+
+    func toggle() {
+        guard loaded else { return }
+        shown.toggle()
+        let value = shown
+        writes.async { [write] in write(value) }
     }
 }
 
