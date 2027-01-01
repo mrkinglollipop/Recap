@@ -12,13 +12,21 @@ protocol BoundaryMotionManager: AnyObject {
 }
 
 final class AppleBoundaryMotionManager: BoundaryMotionManager {
-    private let manager = CMMotionActivityManager()
+    /// Creating CMMotionActivityManager or stopping its updates on iOS 27 can raise the motion prompt.
+    /// Create it on first use so a person who has not opted in is never asked at launch.
+    private lazy var manager = CMMotionActivityManager()
+    private var started = false
     var available: Bool { CMMotionActivityManager.isActivityAvailable() }
     var authorization: CMAuthorizationStatus { CMMotionActivityManager.authorizationStatus() }
     func start(_ handler: @escaping (BoundaryMotionEvent?) -> Void) {
+        started = true
         manager.startActivityUpdates(to: .main) { handler($0.map(Self.event)) }
     }
-    func stop() { manager.stopActivityUpdates() }
+    func stop() {
+        guard started else { return }
+        started = false
+        manager.stopActivityUpdates()
+    }
     func history(from: Date, through: Date, reply: @escaping ([BoundaryMotionEvent]?, Error?) -> Void) {
         manager.queryActivityStarting(from: from, to: through, to: .main) { reply($0?.map(Self.event), $1) }
     }
@@ -68,14 +76,15 @@ final class BoundaryMotionSource: ObservableObject {
          scheduler: CaptureScheduler = MainCaptureScheduler(), flushDelay: TimeInterval = 600) {
         self.manager = manager; self.evidence = evidence; self.now = now
         self.scheduler = scheduler; self.flushDelay = flushDelay
-        enabled = evidence.state.enabledAt != nil; status = manager.authorization
+        let optedIn = evidence.state.enabledAt != nil
+        enabled = optedIn; status = optedIn ? manager.authorization : .notDetermined
         foreground = NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in self?.resume() }
         lifecycle = [UIApplication.didEnterBackgroundNotification, UIApplication.willTerminateNotification].map {
             NotificationCenter.default.addObserver(forName: $0, object: nil, queue: .main) { [weak self] _ in self?.flushNow() }
         }
     }
     deinit {
-        manager.stop()
+        if streaming { manager.stop() }
         if let foreground { NotificationCenter.default.removeObserver(foreground) }
         lifecycle.forEach { NotificationCenter.default.removeObserver($0) }
     }
@@ -94,7 +103,8 @@ final class BoundaryMotionSource: ObservableObject {
             enabled = value; failure = nil
             cancelFlush()
         } catch { failure = "Could not save the motion setting."; return }
-        generation += 1; querying = false; manager.stop(); streaming = false
+        generation += 1; querying = false
+        if streaming { manager.stop(); streaming = false }
         status = manager.authorization
         guard value, available else { return }
         if status == .notDetermined && !evidence.state.asked {
@@ -111,7 +121,8 @@ final class BoundaryMotionSource: ObservableObject {
     }
     /// Account deletion erases the storage root; nothing may keep sensing or recreate motion.json there.
     func stopForAccountDeletion() {
-        generation += 1; querying = false; manager.stop(); streaming = false
+        generation += 1; querying = false
+        if streaming { manager.stop(); streaming = false }
         cancelFlush(); evidence.forget(); enabled = false; failure = nil
     }
     /// Live events stay in memory; at most one timer writes them out. A lost tail is re-queried
@@ -141,9 +152,14 @@ final class BoundaryMotionSource: ObservableObject {
         catch { failure = "Could not save motion activity." }
     }
     func resume() {
+        guard enabled else {
+            if streaming { manager.stop(); streaming = false }
+            return
+        }
         status = manager.authorization
-        guard enabled, available, status == .authorized else {
-            manager.stop(); streaming = false; return
+        guard available, status == .authorized else {
+            if streaming { manager.stop(); streaming = false }
+            return
         }
         if !streaming {
             streaming = true
