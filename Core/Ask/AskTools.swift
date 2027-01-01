@@ -314,8 +314,8 @@ struct AskTools {
             lines = try ConversationTranscript.read(db, conversationID: conversation, store: ProcessingStore(database: database))?.lines ?? []
             cache[conversation] = lines
         }
-        return lines.first { $0.segmentID == anchor.segmentID && $0.startTime == anchor.start && $0.endTime == anchor.end }?.speaker
-            ?? lines.first { $0.segmentID == anchor.segmentID && $0.startTime <= anchor.start && $0.endTime >= anchor.end }?.speaker
+        return lines.first { $0.segmentID == anchor.segmentID && $0.startTime == anchor.startTime && $0.endTime == anchor.endTime }?.speaker
+            ?? lines.first { $0.segmentID == anchor.segmentID && $0.startTime <= anchor.startTime && $0.endTime >= anchor.endTime }?.speaker
     }
     /// A recap body or title may leave only when the run that wrote it still reads eligible inputs (the same check read uses).
     private func hostedSummaryBody(_ db: Database, conversation: Int64, eligibility: HostedConversationEligibility, state: inout State) throws -> String? {
