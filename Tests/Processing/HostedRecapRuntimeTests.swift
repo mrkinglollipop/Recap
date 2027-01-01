@@ -765,7 +765,7 @@ import Security
         let privateConversation = try fixture.conversation([("Private synthetic line.", t0 + day, t0 + day + 5_000)])
         let forgotten = try fixture.conversation([("Forgotten synthetic line.", t0 + 2 * day, t0 + 2 * day + 5_000)])
         try fixture.write { db in
-            try db.execute(sql: "INSERT INTO person(name,aliases,owner_named,contact_id,contact_linked_by) VALUES('Avery','["Avi"]',1,'fixture-contact','owner')")
+            try db.execute(sql: "INSERT INTO person(name,aliases,owner_named,contact_id,contact_linked_by) VALUES('Avery','[\"Avi\"]',1,'fixture-contact','owner')")
             let id = db.lastInsertedRowID
             try db.execute(sql: "INSERT INTO speaker_turn(segment_id,start_time,end_time,batch_start,batch_label,person_id,assignment,confidence) VALUES(1,?,?,?,'S1',?,'owner',1)",
                            arguments: [t0, t0 + 5_000, t0, id])

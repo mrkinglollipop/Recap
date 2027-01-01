@@ -68,11 +68,12 @@ final class HostedSummaryErasureTests: ForgetTestCase {
         var previous: [String: Bool] = [:]
         intervals.write([RuleProcessingIntervals.plan(
             engine: .init(rules: [rule], signals: [.carPlay: true]), at: UInt64(t0), previous: &previous)])
-        XCTAssertTrue(try fixture.database.queue.read { try RuleProcessingIntervals.policy($0, start: t0, end: t0).isKeptPrivate })
+        let privatePolicy = try await fixture.database.queue.read { try RuleProcessingIntervals.policy($0, start: t0, end: t0).isKeptPrivate }
+        XCTAssertTrue(privatePolicy)
         let afterPrivate = try await jobs.read(beforePrivate.id, scope: scope)
         XCTAssertNil(afterPrivate)
 
-        try fixture.database.queue.write { db in
+        try await fixture.database.queue.write { db in
             try db.execute(sql: """
                 INSERT INTO outside_import(id,uid,kind,door,recorded_at,time_source,duration_ms,state,created_at)
                 VALUES(1,'fixture-import','audio','picker',?,'owner',5000,'ready',0)

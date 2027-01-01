@@ -414,7 +414,7 @@ final class HostedSummaryTests: XCTestCase {
                            arguments: [t0, t0 + 5_000, t0, id])
         }
         let template = RecapTemplate(uid: "template-legacy", name: "Fixture template", outline: "Synthetic heading", role: nil)
-        let legacyFingerprint: String = try fixture.database.queue.read { db in
+        let legacyFingerprint: String = try await fixture.database.queue.read { db in
             let row = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT start_time,end_time FROM conversation WHERE id=?", arguments: [conversation]))
             let transcript = try XCTUnwrap(ConversationTranscript.read(db, conversationID: conversation, store: ProcessingStore(database: fixture.database)))
             var stripped = transcript.lines
