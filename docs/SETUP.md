@@ -463,12 +463,27 @@ Note the new full 40-character commit, then:
 ```sh
 dc() { docker compose -p recap -f deploy/compose.yaml --env-file /etc/recap/recap.env "$@"; }
 docker build -f deploy/server.Dockerfile -t recap-server:NEWRELEASE .
+sqlite3 /srv/recap/recap-server.sqlite ".backup '/root/recap-before-NEWRELEASE.sqlite'"
+sqlite3 /root/recap-before-NEWRELEASE.sqlite 'PRAGMA integrity_check; PRAGMA foreign_key_check;'
+```
+
+Continue only if the backup prints `ok` with no foreign-key violations. Let active uploads and worker jobs finish. Stop any running workers that share the database before migrating.
+
+```sh
+dc stop service
+# Continue only after a clean stop. Exit 137 means Docker forced the stop.
+docker inspect -f '{{.State.ExitCode}}' recap-service-1
+dc logs --tail 20 service
+```
+
+Once the current stop has logged `Application shutdown complete`:
+
+```sh
 chmod 0600 /etc/recap/recap.env
 sed -i 's/^RECAP_RELEASE=.*/RECAP_RELEASE=NEWRELEASE/' /etc/recap/recap.env
 chmod 0400 /etc/recap/recap.env
-sqlite3 /srv/recap/recap-server.sqlite ".backup '/root/recap-before-NEWRELEASE.sqlite'"
-dc run --rm service migrate
-dc up -d service
+dc run --rm --no-deps service migrate
+dc up -d --no-deps service
 sleep 20; curl -fsS http://127.0.0.1:8850/v1/health
 ```
 
@@ -482,7 +497,7 @@ It builds `recap-worker:NEWRELEASE` from the updated checkout and restarts the w
 
 If the template `deploy/recap.caddy.template` changed in the update, repeat step 3.9.
 
-To go back to the previous version, check out its commit in `/opt/recap`, set `RECAP_RELEASE` back to it, and run `dc up -d service`. If you use the voice worker, run `RECAP_SRC=/opt/recap bash deploy/start-worker.sh` too. If the update ran a database migration, also stop the service and put the copy from `/root/recap-before-NEWRELEASE.sqlite` back first.
+To go back, select the previous commit and image with `RECAP_RELEASE` only if you verified that release can open the current database. If the schemas are incompatible, preserve the database and WAL and use a verified recovery plan. Copying an older backup over live data would discard writes since the backup.
 
 ### Update the app
 
