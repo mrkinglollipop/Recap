@@ -83,7 +83,7 @@ final class PendantButtonTests: XCTestCase {
         let committed = expectation(description: "new conversation committed")
         let transport = ScriptedTransport()
         let session = CaptureSession(transport: transport,
-                                     persistence: try DiskCapturePersistence(storage: storage, onButtonActionSettled: { committed.fulfill() }),
+                                     persistence: try DiskCapturePersistence(storage: storage, boundaryCommitObserver: { _, _ in committed.fulfill() }),
                                      scheduler: clock, preferences: UserDefaults(suiteName: UUID().uuidString)!,
                                      settings: settings, appState: { "background" })
         let device = UUID()
@@ -91,6 +91,7 @@ final class PendantButtonTests: XCTestCase {
         transport.emit(.characteristics([OmiGATT.button], primary: false))
         button(1, transport: transport); clock.advance(300)
         await fulfillment(of: [committed], timeout: 5)
+        try await waitForReceiptsEmpty(storage)
 
         try await database.queue.read { db in
             XCTAssertEqual(try Int64.fetchAll(db, sql: "SELECT at_time FROM conversation_separation"), [tap])
@@ -234,14 +235,14 @@ final class PendantButtonTests: XCTestCase {
         let settings = try AccountSettings(database: database)
         XCTAssertTrue(settings.set(PendantButtonAction.newConversation.rawValue, forKey: PendantButtonAction.tapKey))
         XCTAssertTrue(settings.set(PendantButtonAction.bookmark.rawValue, forKey: PendantButtonAction.doubleKey))
-        let acked = expectation(description: "button feedback acknowledged")
-        acked.expectedFulfillmentCount = 3
+        let lock = NSLock()
+        var commits = 0
+        let committed = expectation(description: "boundary committed")
         let transport = ScriptedTransport()
-        transport.onWrite = { _, characteristic in
-            if characteristic == OmiGATT.haptic { acked.fulfill() }
-        }
-        let settled = expectation(description: "boundary committed")
-        let disk = try DiskCapturePersistence(storage: storage, onButtonActionSettled: { settled.fulfill() })
+        let disk = try DiskCapturePersistence(storage: storage, boundaryCommitObserver: { _, _ in
+            lock.lock(); commits += 1; lock.unlock()
+            committed.fulfill()
+        })
         let session = CaptureSession(transport: transport, persistence: disk, scheduler: clock,
                                      preferences: UserDefaults(suiteName: UUID().uuidString)!,
                                      settings: settings, appState: { "background" })
@@ -273,8 +274,10 @@ final class PendantButtonTests: XCTestCase {
         XCTAssertEqual(whileHeld.1, 0)
 
         release.signal()
-        await fulfillment(of: [settled], timeout: 5)
-        await fulfillment(of: [acked], timeout: 5)
+        await fulfillment(of: [committed], timeout: 5)
+        try await waitForHapticWrites(transport, count: 3, clock: clock)
+        lock.lock(); let commitCount = commits; lock.unlock()
+        XCTAssertEqual(commitCount, 1)
         try await waitForReceiptsEmpty(storage)
         XCTAssertEqual(transport.writes.filter { $0.0 == OmiGATT.haptic }.map(\.1), [Data([1]), Data([1]), Data([1])])
         try await database.queue.read { db in
@@ -297,7 +300,7 @@ final class PendantButtonTests: XCTestCase {
         let settings = try AccountSettings(database: database)
         XCTAssertTrue(settings.set(PendantButtonAction.newConversation.rawValue, forKey: PendantButtonAction.tapKey))
         let settled = expectation(description: "interrupted press settled")
-        let disk = try DiskCapturePersistence(storage: storage, onButtonActionSettled: { settled.fulfill() })
+        let disk = try DiskCapturePersistence(storage: storage, onButtonActionSettled: fulfillOnce(settled))
         let transport = ScriptedTransport()
         let session = CaptureSession(transport: transport, persistence: disk, scheduler: clock,
                                      preferences: UserDefaults(suiteName: UUID().uuidString)!,
@@ -330,7 +333,7 @@ final class PendantButtonTests: XCTestCase {
         XCTAssertEqual(afterInterrupt, 0)
 
         let recovered = expectation(description: "receipt replayed")
-        let next = try DiskCapturePersistence(storage: storage, onButtonActionSettled: { recovered.fulfill() })
+        let next = try DiskCapturePersistence(storage: storage, onButtonActionSettled: fulfillOnce(recovered))
         next.recoverNewConversations { XCTFail("Recovery failed: \($0)") }
         await fulfillment(of: [recovered], timeout: 5)
         try await waitForReceiptsEmpty(storage)
@@ -346,7 +349,7 @@ final class PendantButtonTests: XCTestCase {
         let receipt = storage.liveDirectory.appendingPathComponent("pending-boundaries", isDirectory: true).appendingPathComponent(uid)
         try ArchiveFiles.write(Data(String(tap).utf8), to: receipt)
         let idempotent = expectation(description: "committed receipt cleaned")
-        let last = try DiskCapturePersistence(storage: storage, onButtonActionSettled: { idempotent.fulfill() })
+        let last = try DiskCapturePersistence(storage: storage, onButtonActionSettled: fulfillOnce(idempotent))
         last.recoverNewConversations { XCTFail("Idempotent recovery failed: \($0)") }
         await fulfillment(of: [idempotent], timeout: 5)
         try await waitForReceiptsEmpty(storage)
@@ -372,7 +375,7 @@ final class PendantButtonTests: XCTestCase {
         XCTAssertTrue(settings.set(PendantButtonAction.newConversation.rawValue, forKey: PendantButtonAction.doubleKey))
         let committed = expectation(description: "both boundaries committed")
         committed.expectedFulfillmentCount = 2
-        let disk = try DiskCapturePersistence(storage: storage, onButtonActionSettled: { committed.fulfill() })
+        let disk = try DiskCapturePersistence(storage: storage, boundaryCommitObserver: { _, _ in committed.fulfill() })
         let transport = ScriptedTransport()
         let session = CaptureSession(transport: transport, persistence: disk, scheduler: clock,
                                      preferences: UserDefaults(suiteName: UUID().uuidString)!,
@@ -388,12 +391,13 @@ final class PendantButtonTests: XCTestCase {
         let second = clock.now
         button(2, transport: transport)
         await fulfillment(of: [committed], timeout: 10)
+        try await waitForHapticWrites(transport, count: 4, clock: clock)
         try await waitForReceiptsEmpty(storage)
         try await database.queue.read { db in
             XCTAssertEqual(try Int64.fetchAll(db, sql: "SELECT at_time FROM conversation_separation ORDER BY at_time"), [Int64(first), Int64(second)])
             XCTAssertEqual(try Int64.fetchAll(db, sql: "SELECT start_time FROM conversation WHERE state!='merged' ORDER BY start_time"), [left, right])
         }
-        XCTAssertEqual(transport.writes.filter { $0.0 == OmiGATT.haptic }.count, 4)
+        XCTAssertEqual(transport.writes.filter { $0.0 == OmiGATT.haptic }.map(\.1), [Data([1]), Data([1]), Data([1]), Data([1])])
         withExtendedLifetime(session) {}
     }
 
@@ -410,7 +414,7 @@ final class PendantButtonTests: XCTestCase {
             let settings = try AccountSettings(database: database)
             XCTAssertTrue(settings.set(PendantButtonAction.newConversation.rawValue, forKey: PendantButtonAction.tapKey))
             let committed = expectation(description: "boundary committed \(tapFirst)")
-            let disk = try DiskCapturePersistence(storage: storage, onButtonActionSettled: { committed.fulfill() })
+            let disk = try DiskCapturePersistence(storage: storage, boundaryCommitObserver: { _, _ in committed.fulfill() })
             let transport = ScriptedTransport()
             let session = CaptureSession(transport: transport, persistence: disk, scheduler: clock,
                                          preferences: UserDefaults(suiteName: UUID().uuidString)!,
@@ -480,7 +484,8 @@ final class PendantButtonTests: XCTestCase {
             var scopes: [Bool] = []
             let prepared = try DiskCapturePersistence(storage: storageB, boundaryCommitObserver: { full, _ in
                 lock.lock(); scopes.append(full); lock.unlock()
-            }, onButtonActionSettled: { committed.fulfill() })
+                committed.fulfill()
+            })
             let transport = ScriptedTransport()
             let session = CaptureSession(transport: transport, persistence: prepared, scheduler: clock,
                                          preferences: UserDefaults(suiteName: UUID().uuidString)!,
@@ -500,20 +505,25 @@ final class PendantButtonTests: XCTestCase {
     }
 
     @MainActor func testLargeLibraryBoundaryOccupationNormalAndFallbackBenchmark() async throws {
-        let count = 150
-        let base: Int64 = 1_790_000_000_000
-        let lastStart = base + Int64(count - 1) * 1_200_000
+        let environment = ProcessInfo.processInfo.environment
+        let count = max(1, Int(environment["RECAP_PENDANT_BENCH_CONVERSATIONS"] ?? "") ?? 150)
+        let linesPerConversation = max(4, Int(environment["RECAP_PENDANT_BENCH_LINES"] ?? "") ?? 4)
+        let onlyFallback = environment["RECAP_PENDANT_BENCH_CASE"] == "fallback"
+        let cases: [(label: String, nearCalendar: Bool)] = onlyFallback
+            ? [("fallback", true)] : [("normal", false), ("fallback", true)]
+        let layout = largeLibraryLayout(count: count, linesPerConversation: linesPerConversation)
+        let lastStart = layout.lastStart
         let tap = lastStart + 15_000
         let previousRecorder = HeatActivity.recorder
         HeatActivity.recorder = { _, _ in }
         defer { HeatActivity.recorder = previousRecorder; _ = HeatActivity.takeCosts() }
 
-        for (label, nearCalendar) in [("normal", false), ("fallback", true)] {
+        for (label, nearCalendar) in cases {
             let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: root) }
             let storage = try RecapStorage(root: root)
             let database = storage.database
-            try seedLargeLibrary(database, count: count)
+            try seedLargeLibrary(database, count: count, linesPerConversation: linesPerConversation)
             if nearCalendar {
                 try await database.queue.write { db in
                     try ConversationHints.storeCalendar(db, [
@@ -531,7 +541,8 @@ final class PendantButtonTests: XCTestCase {
             let committed = expectation(description: "benchmark \(label)")
             let disk = try DiskCapturePersistence(storage: storage, boundaryCommitObserver: { full, nanoseconds in
                 lock.lock(); observations.append((full, nanoseconds)); lock.unlock()
-            }, onButtonActionSettled: { committed.fulfill() })
+                committed.fulfill()
+            })
             let clock = ManualScheduler()
             clock.now = UInt64(tap)
             let transport = ScriptedTransport()
@@ -563,6 +574,7 @@ final class PendantButtonTests: XCTestCase {
                 XCTAssertTrue(pauses.status(at: clock.now).isPaused)
             }
             await fulfillment(of: [committed], timeout: 10)
+            if !nearCalendar { try await waitForHapticWrites(transport, count: 3, clock: clock) }
             try await waitForReceiptsEmpty(storage)
             let seqAfter = try await database.queue.read { try Int64.fetchOne($0, sql: "SELECT value FROM change_seq WHERE id=1") ?? 0 }
             let untouchedAfter = try await database.queue.read { conn in
@@ -581,7 +593,7 @@ final class PendantButtonTests: XCTestCase {
             XCTAssertEqual(untouchedBefore, untouchedAfter)
             XCTAssertLessThan(seqAfter - seqBefore, 30)
             let occupationMs = Double(observation.ns) / 1_000_000
-            print("4T benchmark \(label) full=\(observation.full) occupationMs=\(occupationMs) pressReturnMs=\(pressReturnMs) pauseMs=\(pauseMs ?? -1) seqDelta=\(seqAfter - seqBefore)")
+            print("4T benchmark \(label) conversations=\(count) lines=\(count * linesPerConversation) full=\(observation.full) occupationMs=\(occupationMs) pressReturnMs=\(pressReturnMs) pauseMs=\(pauseMs ?? -1) seqDelta=\(seqAfter - seqBefore)")
             try await database.queue.read { conn in
                 XCTAssertEqual(try Int64.fetchAll(conn, sql: "SELECT at_time FROM conversation_separation"), [tap])
                 XCTAssertEqual(try Int.fetchOne(conn, sql: "SELECT COUNT(*) FROM conversation WHERE state!='merged'"), count + 1)
@@ -668,14 +680,20 @@ final class PendantButtonTests: XCTestCase {
         }
     }
 
-    private func seedLargeLibrary(_ database: RecapDatabase, count: Int) throws {
+    private func largeLibraryLayout(count: Int, linesPerConversation: Int) -> (base: Int64, spacing: Int64, lastStart: Int64) {
         let base: Int64 = 1_790_000_000_000
+        let spacing = max(1_200_000, Int64(linesPerConversation) * 10_000 + 300_000)
+        return (base, spacing, base + Int64(max(0, count - 1)) * spacing)
+    }
+
+    private func seedLargeLibrary(_ database: RecapDatabase, count: Int, linesPerConversation: Int) throws {
+        let layout = largeLibraryLayout(count: count, linesPerConversation: linesPerConversation)
         try database.queue.write { conn in
             for index in 0..<count {
-                let start = base + Int64(index) * 1_200_000
+                let start = layout.base + Int64(index) * layout.spacing
                 try conn.execute(sql: "INSERT INTO segment(start_time,uid) VALUES(?,?)", arguments: [Double(start) / 1000, UUID().uuidString])
                 let segment = conn.lastInsertedRowID
-                for part in 0..<4 {
+                for part in 0..<linesPerConversation {
                     let chunkStart = start + Int64(part) * 10_000
                     let chunkEnd = chunkStart + 2_000
                     try conn.execute(sql: "INSERT INTO transcript_chunk(segment_id,start_time,end_time,text,engine) VALUES(?,?,?,'Line','fixture')",
@@ -686,10 +704,54 @@ final class PendantButtonTests: XCTestCase {
             }
         }
         let settings = try AccountSettings(database: database)
-        let lastStart = base + Int64(count - 1) * 1_200_000
         let builder = ConversationBuilder(store: ProcessingStore(database: database), coverage: { _ in nil },
-                                          now: { lastStart + 60_000 }, settings: { .current(defaults: settings) })
+                                          now: { layout.lastStart + 60_000 }, settings: { .current(defaults: settings) })
         try builder.drain()
+    }
+
+    func testHapticPatternsStayOrderedAndDisconnectDropsPendingPulses() throws {
+        let database = try RecapDatabase(path: ":memory:")
+        let settings = try AccountSettings(database: database)
+        let clock = ManualScheduler(), transport = ScriptedTransport(), persistence = MemoryPersistence()
+        let session = CaptureSession(transport: transport, persistence: persistence, scheduler: clock,
+                                     preferences: UserDefaults(suiteName: UUID().uuidString)!, settings: settings)
+        let device = UUID()
+        session.start(); transport.emit(.power(true)); session.select(device); transport.emit(.connected(device))
+        transport.emit(.characteristics([OmiGATT.features, OmiGATT.haptic], primary: false))
+        var features = Data(); features.appendInteger(UInt32(1 << 5))
+        transport.emit(.value(OmiGATT.features, features))
+
+        session.previewHaptic([1, 1])
+        session.previewHaptic([2])
+        clock.advance(400)
+        XCTAssertEqual(transport.writes.filter { $0.0 == OmiGATT.haptic }.map(\.1), [Data([1]), Data([1]), Data([2])])
+
+        transport.writes.removeAll()
+        session.previewHaptic([1, 1])
+        transport.emit(.disconnected("range"))
+        clock.advance(400)
+        XCTAssertEqual(transport.writes.filter { $0.0 == OmiGATT.haptic }.map(\.1), [Data([1])])
+        withExtendedLifetime(session) {}
+    }
+
+    @MainActor private func waitForHapticWrites(_ transport: ScriptedTransport, count: Int, clock: ManualScheduler) async throws {
+        for _ in 0..<60 {
+            if transport.writes.filter({ $0.0 == OmiGATT.haptic }).count >= count { return }
+            try await Task.sleep(nanoseconds: 10_000_000)
+            clock.advance(250)
+        }
+        XCTFail("Haptic patterns incomplete: expected \(count), got \(transport.writes.filter { $0.0 == OmiGATT.haptic }.count)")
+    }
+
+    private func fulfillOnce(_ expectation: XCTestExpectation) -> () -> Void {
+        let lock = NSLock()
+        var fulfilled = false
+        return {
+            lock.lock(); defer { lock.unlock() }
+            guard !fulfilled else { return }
+            fulfilled = true
+            expectation.fulfill()
+        }
     }
 
     private func receiptNames(_ storage: RecapStorage) throws -> [String] {

@@ -628,11 +628,24 @@ final class DiskCapturePersistence: CapturePersistence {
             boundaryActiveUID = nil
             if let first = boundaryQueue.first { boundaryActiveUID = first.uid; next = first }
         }
-        boundaryQueuedUIDs.remove(item.uid)
-        boundaryLock.unlock()
+        let succeeded: Bool
         if case .success = result {
+            succeeded = true
+        } else {
+            succeeded = false
+            boundaryQueuedUIDs.remove(item.uid)
+        }
+        boundaryLock.unlock()
+        if succeeded {
             let url = item.url
-            boundaryReceiptQueue.async { try? FileManager.default.removeItem(at: url) }
+            // Keep the uid claimed until the receipt is gone, so recovery cannot replay a completed success.
+            boundaryReceiptQueue.async { [weak self] in
+                try? FileManager.default.removeItem(at: url)
+                guard let self else { return }
+                self.boundaryLock.lock()
+                self.boundaryQueuedUIDs.remove(item.uid)
+                self.boundaryLock.unlock()
+            }
         }
         let settled = onButtonActionSettled
         DispatchQueue.main.async { [weak self] in

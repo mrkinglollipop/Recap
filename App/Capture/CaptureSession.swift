@@ -78,6 +78,8 @@ final class CaptureSession: ObservableObject {
     private lazy var buttonDispatcher = PendantButtonDispatcher(scheduler: scheduler)
     private var pendantFeatures: UInt32 = 0
     private var hapticGeneration = 0
+    private var hapticQueue: [[UInt8]] = []
+    private var hapticPlaying: (bytes: [UInt8], index: Int)?
     private var suppressPauseHaptic = false
     private var lowBatteryHaptics: Set<UInt8> = []
     private func lowBatteryHapticKey(_ identifier: UUID) -> String { "pendant.lowBatteryHaptic.\(identifier.uuidString)" }
@@ -611,14 +613,30 @@ final class CaptureSession: ObservableObject {
             guard (stored as? NSNumber)?.boolValue ?? defaultOn else { return false }
         }
         guard pendantHapticAvailable, !bytes.isEmpty else { return false }
-        hapticGeneration += 1
-        writeHaptic(bytes, 0, hapticGeneration)
+        hapticQueue.append(bytes)
+        if hapticPlaying == nil { startNextHaptic() }
         return true
     }
+    private func startNextHaptic() {
+        guard hapticPlaying == nil, pendantHapticAvailable, !hapticQueue.isEmpty else { return }
+        let bytes = hapticQueue.removeFirst()
+        hapticPlaying = (bytes, 0)
+        writeHaptic(bytes, 0, hapticGeneration)
+    }
     private func writeHaptic(_ bytes: [UInt8], _ index: Int, _ generation: Int) {
-        guard generation == hapticGeneration, pendantHapticAvailable, index < bytes.count else { return }
+        guard generation == hapticGeneration else { return }
+        guard pendantHapticAvailable, index < bytes.count else {
+            hapticPlaying = nil
+            hapticQueue.removeAll()
+            return
+        }
         transport.write(Data([bytes[index]]), to: OmiGATT.haptic)
-        if index + 1 < bytes.count { scheduler.after(0.2) { [weak self] in self?.writeHaptic(bytes, index + 1, generation) } }
+        if index + 1 < bytes.count {
+            scheduler.after(0.2) { [weak self] in self?.writeHaptic(bytes, index + 1, generation) }
+        } else {
+            hapticPlaying = nil
+            startNextHaptic()
+        }
     }
     /// The live drop: the frame's stamp inside a pause, or the clock stepped back behind an open pause's start.
     private func dropsLive(stampedAt timestamp: UInt64) -> Bool {
@@ -1240,6 +1258,7 @@ final class CaptureSession: ObservableObject {
     }
     private func resetConnection(reportLinkLoss: Bool = true) {
         buttonDispatcher.cancel(); pendantFeatures = 0; hapticGeneration += 1
+        hapticQueue.removeAll(); hapticPlaying = nil
         mic.stop()
         lightWriter.reset(); lightCaptureActive = false; lightTimerGeneration += 1
         pendantLightStatus = "Applies when connected"; finishFirmwareLight(false)
