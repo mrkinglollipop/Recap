@@ -59,6 +59,27 @@ enum SpeakerLabels {
         return (result, true)
     }
 
+    /// One line of an imported transcript with its prefix read: the name on the heading, and the words left to show.
+    struct ImportedLine: Equatable {
+        let speaker: String?
+        let text: String
+    }
+
+    /// Reads `Name: ` prefixes across an imported transcript under the same rule as the parser: at least 60% of
+    /// non-empty lines labelled and 30 distinct names or fewer. Returns nil when the rule does not accept, so callers
+    /// keep the lines as written. A line without a label keeps its text and has no speaker.
+    static func importedLines(_ texts: [String]) -> [ImportedLine]? {
+        let candidates = texts.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let labels = candidates.compactMap(splitLabel)
+        guard !candidates.isEmpty, !labels.isEmpty,
+              labels.count * 10 >= candidates.count * minShareTimesTen,
+              Set(labels.map(\.name)).count <= maxDistinctNames else { return nil }
+        return texts.map { text in
+            guard let label = splitLabel(text) else { return ImportedLine(speaker: nil, text: text) }
+            return ImportedLine(speaker: label.name, text: label.rest)
+        }
+    }
+
     /// Distinct labels in order of first appearance.
     static func distinct(in chunks: [ParsedChunk]) -> [String] {
         var seen = Set<String>()

@@ -12,6 +12,8 @@ struct RecapView: View {
     @Environment(\.askScreenHandoff) private var askHandoff
     enum Page: String, CaseIterable { case summary = "Summary", transcript = "Transcript", files = "Files" }
     let conversation: RecapConversation
+    /// Display-only names read from a text import's line prefixes; nil for recordings, Claude, and unlabelled text.
+    private let importedDisplay: ImportedSpeakerDisplay?
     let transcriptionProgress: TranscriptionProgress?
     let transcriptionPaused: Bool
     let transcriptionWaitReason: String?
@@ -139,6 +141,7 @@ struct RecapView: View {
          clipPlayback: SpeakerClipPlayback? = nil, initialSpeakers: RecapSpeakers? = nil, previewCutLine: TranscriptChunk.ID? = nil,
          initialTranscriptionError: String? = nil, selectionRedo: SelectionRedo? = nil) {
         self.selectionRedo = selectionRedo
+        self.importedDisplay = ImportedSpeakerDisplay(conversation: conversation)
         self.conversation = conversation; self.transcriptionProgress = transcriptionProgress; self.transcriptionPaused = transcriptionPaused; self.transcriptionWaitReason = transcriptionWaitReason; self.focus = focus; self.playRequest = playRequest
         self.onPlayConsumed = onPlayConsumed
         self.onDelete = onDelete
@@ -423,7 +426,20 @@ struct RecapView: View {
             }
     }
 
+    private func displaySpeaker(for line: TranscriptChunk) -> ConversationSpeaker? {
+        if let importedDisplay { return importedDisplay.speaker(for: line) }
+        return speakers.speaker(for: line)
+    }
+    private func displayText(for line: TranscriptChunk) -> String { importedDisplay?.lines[line.id]?.text ?? line.text }
+    private func startsTurn(_ line: TranscriptChunk, joinLines: Set<TranscriptChunk.ID>) -> Bool {
+        if let importedDisplay { return importedDisplay.starts.contains(line.id) || joinLines.contains(line.id) }
+        return speakers.runStarts.contains(line.id) || speakers.speaker(for: line) == nil || joinLines.contains(line.id)
+    }
     private func correctionSpeaker(for line: TranscriptChunk) -> String? {
+        if let importedDisplay {
+            guard let speaker = importedDisplay.speaker(for: line) else { return nil }
+            return speaker.isOwner ? "Me" : speaker.personName
+        }
         guard let speaker = speakers.speaker(for: line) else { return nil }
         if speaker.isOwner { return "Me" }
         return speaker.personName ?? "Speaker \(speaker.number)"
@@ -979,15 +995,13 @@ struct RecapView: View {
     private func transcriptRows(joinLines: Set<TranscriptChunk.ID>, guide: SeparateCues.Guide? = nil) -> [TranscriptRow] {
         var result: [TranscriptRow] = []
         result.reserveCapacity(conversation.lines.count)
-        let starts = speakers.runStarts
         var turn = -1
         var turnFirst: TranscriptChunk?
         for line in conversation.lines {
             let lineRows = rows(of: line)
             for (index, row) in lineRows.enumerated() {
                 let lead = row.firstWord == line.firstWord
-                let opens = turnFirst == nil
-                    || (lead && (starts.contains(line.id) || speakers.speaker(for: line) == nil || joinLines.contains(line.id))) || isCut(row)
+                let opens = turnFirst == nil || (lead && startsTurn(line, joinLines: joinLines)) || isCut(row)
                     || guide?.opensTurn(result.count) == true
                 if opens {
                     if !result.isEmpty { result[result.count - 1].endsTurn = true }
@@ -1056,7 +1070,7 @@ struct RecapView: View {
     }
     private func transcriptRow(_ row: TranscriptRow, context: TranscriptRowContext, first: Bool, guide: SeparateCues.Guide?) -> some View {
         let line = row.line
-        let speaker = speakers.speaker(for: row.turnFirst)
+        let speaker = displaySpeaker(for: row.turnFirst)
         let color = speakerColor(personID: speaker?.personID, isMe: speaker?.isOwner ?? false)
         let playing = context.playingTurn == row.turn
         let correction = context.corrections[line.id]
@@ -1072,7 +1086,7 @@ struct RecapView: View {
                 TranscriptTurnHeader(speaker: speaker, time: TranscriptTimestamp.label(for: line, in: conversation),
                                      justNamed: speaker != nil && speakers.justNamed == speaker?.number,
                                      updating: speaker != nil && speakers.updating == speaker?.number,
-                                     canEdit: speakers.store != nil && !separating && lineSelection == nil, line: line.id) {
+                                     canEdit: importedDisplay == nil && speakers.store != nil && !separating && lineSelection == nil, line: line.id) {
                     guard let speaker else { return }
                     player.pause(); whoIsThis = SpeakerSheetItem(speaker: speaker)
                 }
@@ -1085,7 +1099,7 @@ struct RecapView: View {
                     }
                     // Plain Text, as before #369: a selectable UITextView here took the line's tap and hold. "Correct…"
                     // is in the hold menu; a corrected line keeps its faint dotted underline.
-                    Text(line.text).underline(correction != nil, pattern: .dot, color: .secondary)
+                    Text(displayText(for: line)).underline(correction != nil, pattern: .dot, color: .secondary)
                         .font(.body).foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1102,7 +1116,7 @@ struct RecapView: View {
                     .contentShape(.rect)
             }.buttonStyle(.plain)
                 .accessibilityIdentifier(leads ? "recap.line.\(line.id)" : "recap.line.\(line.rowKey)")
-                .accessibilityLabel([TranscriptTimestamp.label(for: line, in: conversation), line.text].compactMap { $0 }.joined(separator: ", "))
+                .accessibilityLabel([TranscriptTimestamp.label(for: line, in: conversation), displayText(for: line)].compactMap { $0 }.joined(separator: ", "))
                 .accessibilityHint(separating ? (startsConversation(line) ? "" : "Starts the next conversation here") : lineSelection != nil ? "Extends the selection to this line" : conversation.isText ? "" : context.currentLine == line.id ? "Pauses audio" : player.pausedLine == line.id ? "Resumes audio" : "Plays audio from this line")
                 .accessibilityAddTraits(context.selectedIDs.contains(line.id) || emphasis != .none ? .isSelected : [])
                 .disabled(deleting)
@@ -1114,7 +1128,7 @@ struct RecapView: View {
                     }
                     if canSelect { Button { selectLine(line) } label: { Label("Select lines", systemImage: "checkmark.circle") } }
                     // LT1: a mixed diarizer voice, such as speech and TV, cannot be named as a whole. Its lines can.
-                    if namesLine(speakers.speaker(for: line)) {
+                    if namesLine(displaySpeaker(for: line)) {
                         Button("Who Said This?", systemImage: "person.crop.circle.badge.questionmark") {
                             player.pause(); lineSpeaker = LineSpeakerItem(line: line)
                         }

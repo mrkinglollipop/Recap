@@ -84,19 +84,14 @@ enum RecapPDFLayout {
     }
     static func turns(_ lines: [Line]) -> [Turn] {
         var result: [Turn] = []
-        let unlabelled = lines.filter {
-            $0.speaker == nil && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
-        let labels = unlabelled.compactMap { SpeakerLabels.splitLabel($0.text) }
-        let acceptsPrefixes = !unlabelled.isEmpty && !labels.isEmpty
-            && labels.count * 10 >= unlabelled.count * SpeakerLabels.minShareTimesTen
-            && Set(labels.map(\.name)).count <= SpeakerLabels.maxDistinctNames
-        for raw in lines {
+        // Lines without a speaker take a prefix read under the same rule the parser and the transcript use.
+        let imported = SpeakerLabels.importedLines(lines.map { $0.speaker == nil ? $0.text : "" })
+        for (index, raw) in lines.enumerated() {
             var line = raw
-            line.text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if acceptsPrefixes, line.speaker == nil, let label = SpeakerLabels.splitLabel(line.text) {
-                line.speaker = label.name; line.text = label.rest
+            if line.speaker == nil, let prefix = imported?[index], let speaker = prefix.speaker {
+                line.speaker = speaker; line.text = prefix.text
             }
+            line.text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !line.text.isEmpty else { continue }
             if let speaker = line.speaker, let last = result.last, last.speaker == speaker {
                 result[result.count - 1].text += " " + line.text

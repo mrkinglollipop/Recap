@@ -41,7 +41,7 @@ struct TranscriptCorrectionSheet: View {
                         Spacer()
                         Button("Play", systemImage: "play.fill", action: play)
                     }
-                    Text(line.text).textSelection(.enabled)
+                    Text(Self.spokenText(line.text)).textSelection(.enabled)
                 }
                 Section {
                     TextField("Words to replace", text: $original, axis: .vertical)
