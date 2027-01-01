@@ -458,10 +458,13 @@ final class HostedAskTests: XCTestCase {
         server.rounds = [try toolRound("read", try AskTools.json(AskToolFixture.read)),
                          try textResult("First hosted answer [s1]."), try textResult("Second hosted answer")]
         let service = makeService(fixture, server, try route(try joined(at: 4_500)))
-        let first = try service.start(question: "First hosted question", scope: .everything, label: "Everything")
+        let pasted = AskAttachment(name: "old.txt", mimeType: "text/plain", bytes: Data("Old pasted hosted text".utf8))
+        let first = try service.start(question: "First hosted question", scope: .everything, label: "Everything", attachments: [pasted])
         guard case .answered = await service.run(first, question: "First hosted question", scope: .everything) else {
             return XCTFail("Expected first hosted answer")
         }
+        let firstWire = try userContent(XCTUnwrap(server.putBodies[0]))
+        XCTAssertTrue(firstWire.contains("Old pasted hosted text"))
         let second = try service.start(question: "Second hosted question", scope: .everything, label: "Everything", threadID: first.threadID)
         guard case .answered = await service.run(second, question: "Second hosted question", scope: .everything) else {
             return XCTFail("Expected second hosted answer")
@@ -471,6 +474,7 @@ final class HostedAskTests: XCTestCase {
         XCTAssertTrue(wire.contains("First hosted answer"), "An answer with persisted eligible sources travels with the follow-up")
         XCTAssertTrue(wire.contains("Second hosted question"))
         XCTAssertFalse(wire.contains("[a1]"), "Citation markers are stripped from history")
+        XCTAssertFalse(wire.contains("Old pasted hosted text"), "Only the current exchange's attachments travel with a hosted follow-up")
     }
 
     func testHostedContinueAfterCutOffSendsOriginalQuestionAndEligiblePartialResponse() async throws {
@@ -613,6 +617,100 @@ final class HostedAskTests: XCTestCase {
             XCTAssertFalse(wire.contains("Earlier marker answer"), "The earlier answer must not leave when one of its sources is gone")
             XCTAssertFalse(secondRound.contains("banana"), "The forgotten or private line must not leave through tools either")
         }
+    }
+
+    func testHostedMultiHopInheritedEvidenceStaysOffTheWireAfterSourceIsPrivateOrMissing() async throws {
+        for missing in [false, true] {
+            let fixture = try AskToolFixture(), server = HostedAskFakeServer()
+            try await fixture.database.queue.write { db in
+                try db.execute(sql: "INSERT INTO transcript_chunk(segment_id,start_time,end_time,text,engine) VALUES(2,1793783100,1793783105,'maple second source','fixture')")
+            }
+            server.rounds = [
+                try toolRound("read", try AskTools.json(AskToolFixture.read)),
+                try textResult("Alpha answer marker [s1]."),
+                try toolRound("read", try AskTools.json(["what": "conversation", "id": "2", "parts": [], "page": ""])),
+                try textResult("Beta derivative marker [s1]."),
+                try textResult("Gamma answer marker")
+            ]
+            let service = makeService(fixture, server, try route(try joined(at: 4_500)))
+            let a = try service.start(question: "Alpha question", scope: .everything, label: "Everything")
+            guard case .answered = await service.run(a, question: "Alpha question", scope: .everything) else {
+                return XCTFail("Expected A hosted answer")
+            }
+            let b = try service.start(question: "Beta question", scope: .everything, label: "Everything", threadID: a.threadID)
+            guard case .answered = await service.run(b, question: "Beta question", scope: .everything) else {
+                return XCTFail("Expected B hosted answer")
+            }
+            let savedB = try XCTUnwrap(fixture.asks.exchanges(threadID: a.threadID).first { $0.uid == b.uid })
+            XCTAssertEqual(savedB.sources.map(\.segmentID), [2], "B cites only its independent source visibly")
+            try await fixture.database.queue.write { db in
+                let inherited = try XCTUnwrap(Int.fetchOne(db, sql: "SELECT count(*) FROM ask_exchange_input WHERE exchange_id=? AND kind='context' AND segment_id=1", arguments: [savedB.id]))
+                XCTAssertEqual(inherited, 1, "B persists the inherited A span in ask_exchange_input, not ask_exchange_source")
+                if missing {
+                    // Import deletion removes segment-linked inputs for both A's source and B's inherited row; the marker stays.
+                    try db.execute(sql: "DELETE FROM ask_exchange_source WHERE exchange_id=? AND segment_id=1", arguments: [a.id])
+                    try db.execute(sql: "DELETE FROM ask_exchange_input WHERE exchange_id=? AND segment_id=1", arguments: [savedB.id])
+                } else {
+                    try db.execute(sql: "INSERT INTO rule_processing_interval(rule_id,start_time,end_time,private_level,priority) VALUES('fixture-private',?,?,'noCloudAIOrClaude',0)",
+                                   arguments: [MadeFixture.t1 - 60_000, MadeFixture.t1 + 1_200_000])
+                }
+            }
+            let c = try service.start(question: "Gamma question", scope: .everything, label: "Everything", threadID: a.threadID)
+            guard case .answered = await service.run(c, question: "Gamma question", scope: .everything) else {
+                return XCTFail("Expected C hosted answer")
+            }
+            let wire = try userContent(XCTUnwrap(server.putBodies[4]))
+            XCTAssertTrue(wire.contains("Alpha question"))
+            XCTAssertTrue(wire.contains("Beta question"))
+            XCTAssertTrue(wire.contains("Gamma question"))
+            XCTAssertFalse(wire.contains("Alpha answer marker"), "A stops replaying once its source is private or missing")
+            XCTAssertFalse(wire.contains("Beta derivative marker"), "B stops replaying when its inherited evidence is private or missing")
+        }
+    }
+
+    func testHostedHistoryEvidenceSentEarlierIsStillRecheckedAfterRebuildDropsIt() async throws {
+        let fixture = try AskToolFixture(), server = HostedAskFakeServer()
+        server.rounds = [
+            try toolRound("read", try AskTools.json(AskToolFixture.read)),
+            try textResult("Alpha answer [s1]."),
+            try toolRound("search", try AskTools.json(["query": "no-such-fixture-word", "kinds": [], "from": "", "to": "", "page": ""])),
+            try textResult("Must not be sent")
+        ]
+        final class Gate: @unchecked Sendable {
+            let database: RecapDatabase
+            private let lock = NSLock()
+            private var reads = 0
+            private var fired = false
+            init(_ database: RecapDatabase) { self.database = database }
+            func makePrivateOnSecondCall() async {
+                lock.lock()
+                reads += 1
+                let fire = reads == 2 && !fired
+                if fire { fired = true }
+                lock.unlock()
+                guard fire else { return }
+                try? await database.queue.write { db in
+                    try db.execute(sql: "INSERT INTO rule_processing_interval(rule_id,start_time,end_time,private_level,priority) VALUES('fixture-private',?,?,'noCloudAIOrClaude',0)",
+                                   arguments: [MadeFixture.t1 - 60_000, MadeFixture.t1 + 1_200_000])
+                }
+            }
+        }
+        let gate = Gate(fixture.database)
+        let service = makeService(fixture, server, try route(try joined(at: 4_500)))
+        let a = try service.start(question: "Alpha question", scope: .everything, label: "Everything")
+        guard case .answered = await service.run(a, question: "Alpha question", scope: .everything) else {
+            return XCTFail("Expected A hosted answer")
+        }
+        let b = try service.start(question: "Beta question", scope: .everything, label: "Everything", threadID: a.threadID)
+        let result = await service.run(b, question: "Beta question", scope: .everything, progress: { update in
+            guard update.phrase == "Searching Recap" else { return }
+            await gate.makePrivateOnSecondCall()
+        })
+        guard case .hostedFailed(let failure) = result else {
+            return XCTFail("Expected Beta question to stop before another send")
+        }
+        XCTAssertEqual(failure.message, "A conversation changed. Your question was stopped.")
+        XCTAssertEqual(server.putBodies.count, 3, "A used two sends and Beta only one before its sent history source became private")
     }
 }
 

@@ -248,6 +248,7 @@ struct AskService {
             let rewritten = AskCitations.rewrite(result.text, refs: result.refs)
             try db.execute(sql: "DELETE FROM ask_exchange_source WHERE exchange_id=?", arguments: [exchange.id])
             try asks.finishExchange(db, exchangeID: exchange.id, exchangeUID: exchange.uid, answer: rewritten.text, sources: rewritten.sources, engine: engine)
+            try persistHistoryInputs(db, exchangeID: exchange.id, anchors: result.historySources)
             let state: String, outcome: AskStore.AttemptOutcome
             switch result.state {
             case .answered: state = "answered"; outcome = .ok
@@ -262,6 +263,23 @@ struct AskService {
             }
             return true
         }
+    }
+    /// Store inherited history spans as exchange inputs (not visible citations), with a count marker so import
+    /// deletion that removes segment-linked rows is detected instead of silently making the derivative look safe.
+    static func persistHistoryInputs(_ db: Database, exchangeID: Int64, anchors: [AskStore.Anchor]) throws {
+        var keys = Set<AnchorKey>()
+        let unique = anchors.filter { keys.insert(AnchorKey($0)).inserted }
+        guard !unique.isEmpty else { return }
+        try db.execute(sql: "DELETE FROM ask_exchange_input WHERE exchange_id=? AND kind='context' AND segment_id IS NOT NULL", arguments: [exchangeID])
+        try db.execute(sql: "DELETE FROM ask_exchange_input WHERE exchange_id=? AND kind='question' AND segment_id IS NULL AND person_id IS NULL AND topic_id IS NULL", arguments: [exchangeID])
+        for anchor in unique {
+            try db.execute(sql: "INSERT INTO ask_exchange_input(exchange_id,kind,start_time,end_time,segment_id) VALUES(?,'context',?,?,?)",
+                           arguments: [exchangeID, anchor.startTime, anchor.endTime, anchor.segmentID])
+        }
+        // Marker: kind='question' with no segment/person/topic and start_time=end_time=expected row count.
+        let count = Int64(unique.count)
+        try db.execute(sql: "INSERT INTO ask_exchange_input(exchange_id,kind,start_time,end_time) VALUES(?,'question',?,?)",
+                       arguments: [exchangeID, count, count])
     }
     static func keep(_ db: Database, asks: AskStore, exchangeID: Int64, uid: String, text: String, refs: [String: AskStore.Anchor]) throws {
         let rewritten = AskCitations.rewrite(text, refs: refs)

@@ -77,6 +77,38 @@ struct AskPrompt {
                          screenHint: screenHint, timeZone: timeZone, hostedAfter: joinedAt)
     }
 
+    /// Every anchor evidence an earlier hosted answer carried: its visible sources plus inherited history spans.
+    /// Returns nil when the answer has no visible source, any span is no longer eligible, or captured inputs went missing.
+    private func hostedHistoryAnchors(_ db: Database, exchangeID: Int64,
+                                      eligibility: HostedConversationEligibility) throws -> [AskStore.Anchor]? {
+        let visible = try Row.fetchAll(db, sql: "SELECT segment_id,start_time,end_time,quote FROM ask_exchange_source WHERE exchange_id=? ORDER BY start_time,end_time,segment_id,ref", arguments: [exchangeID])
+        guard !visible.isEmpty else { return nil }
+        var anchors: [AskStore.Anchor] = []
+        var seen = Set<AnchorKey>()
+        for source in visible {
+            let start: Int64 = source["start_time"], end: Int64 = source["end_time"], segment: Int64 = source["segment_id"]
+            guard try eligibility.safeSpan(db, start: start, end: end, segment: segment) else { return nil }
+            let anchor = AskStore.Anchor(segmentID: segment, startTime: start, endTime: end, quote: source["quote"])
+            if seen.insert(AnchorKey(anchor)).inserted { anchors.append(anchor) }
+        }
+        let inherited = try Row.fetchAll(db, sql: "SELECT segment_id,start_time,end_time FROM ask_exchange_input WHERE exchange_id=? AND kind='context' AND segment_id IS NOT NULL ORDER BY start_time,end_time,segment_id", arguments: [exchangeID])
+        let sentinel = try Row.fetchOne(db, sql: "SELECT start_time FROM ask_exchange_input WHERE exchange_id=? AND kind='question' AND segment_id IS NULL AND person_id IS NULL AND topic_id IS NULL ORDER BY rowid LIMIT 1", arguments: [exchangeID])
+        let expected: Int
+        if let sentinel {
+            let count: Int64? = sentinel["start_time"]
+            expected = Int(max(0, count ?? 0))
+        } else { expected = 0 }
+        // Import deletion removes rows by segment_id; a surviving sentinel with fewer rows means captured evidence is missing.
+        guard inherited.count == expected else { return nil }
+        for source in inherited {
+            let start: Int64 = source["start_time"], end: Int64 = source["end_time"], segment: Int64 = source["segment_id"]
+            guard try eligibility.safeSpan(db, start: start, end: end, segment: segment) else { return nil }
+            let anchor = AskStore.Anchor(segmentID: segment, startTime: start, endTime: end, quote: "")
+            if seen.insert(AnchorKey(anchor)).inserted { anchors.append(anchor) }
+        }
+        return anchors
+    }
+
     private func buildRequest(question: String, scope: AskStore.Scope, threadID: Int64?, excluding exchangeID: Int64?,
                               model: String, screenHint: String, timeZone: TimeZone,
                               hostedAfter: Int64?) throws -> (request: AskWireRequest, historySources: [AskStore.Anchor]) {
@@ -113,7 +145,8 @@ struct AskPrompt {
                 for row in try Row.fetchAll(db, sql: historySQL, arguments: historyArguments) {
                     let id: Int64 = row["id"]
                     if let exchangeID, id > exchangeID { continue }
-                    let files = try store.attachments(db, exchangeID: id)
+                    // Hosted prompts carry only the current exchange's attachments; older pasted text is not replayed.
+                    let files = hosted == nil || id == exchangeID ? try store.attachments(db, exchangeID: id) : []
                     attachments += files
                     let names = files.map { $0.name + " (attachment_id: " + $0.id + ")" }
                     if !names.isEmpty { history += "\nAttachments: " + names.joined(separator: ", ") }
@@ -125,19 +158,10 @@ struct AskPrompt {
                         history += "\nOwner: \(questionText)\n"
                         let rawAnswer: String = row["answer"]
                         let state: String = row["state"]
-                        if !rawAnswer.isEmpty, (state == "answered" || state == "incomplete") {
-                            let rows = try Row.fetchAll(db, sql: "SELECT segment_id,start_time,end_time,quote FROM ask_exchange_source WHERE exchange_id=? ORDER BY start_time,end_time,segment_id,ref", arguments: [id])
-                            var anchors: [AskStore.Anchor] = []
-                            var safe = !rows.isEmpty
-                            for source in rows {
-                                let start: Int64 = source["start_time"], end: Int64 = source["end_time"], segment: Int64 = source["segment_id"]
-                                guard try hosted.safeSpan(db, start: start, end: end, segment: segment) else { safe = false; break }
-                                anchors.append(.init(segmentID: segment, startTime: start, endTime: end, quote: source["quote"]))
-                            }
-                            if safe {
-                                history += "\nAssistant: \(answerText)\n"
-                                historySources += anchors
-                            }
+                        if !rawAnswer.isEmpty, (state == "answered" || state == "incomplete"),
+                           let anchors = try hostedHistoryAnchors(db, exchangeID: id, eligibility: hosted) {
+                            history += "\nAssistant: \(answerText)\n"
+                            historySources += anchors
                         }
                     } else {
                         history += "\nOwner: \(questionText)\nAssistant: \(answerText)\n"

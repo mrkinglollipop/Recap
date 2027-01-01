@@ -21,7 +21,12 @@ struct HostedAskLoop {
         var active: Int64?, activeReceipt: AskToolLoop.Receipt?
         var streaming = false, rounds = 0
         var currentRequest = request
-        var historyAnchors = historySources
+        var historyAnchors: [AskStore.Anchor] = []
+        var historyKeys = Set<AnchorKey>()
+        func addHistoryAnchors(_ sources: [AskStore.Anchor]) {
+            for source in sources where historyKeys.insert(AnchorKey(source)).inserted { historyAnchors.append(source) }
+        }
+        addHistoryAnchors(historySources)
         let toolDefinitions = tools.availableDefinitions
         let eligibility = HostedConversationEligibility(joinedAt: hosted.joinedAt)
         let hasOlderConversations = (try? read { db in
@@ -60,7 +65,7 @@ struct HostedAskLoop {
             if case .answered = value, showOlderNotice {
                 displayed = HostedConversationEligibility.beforeJoinNotice + "\n\n" + text
             } else { displayed = text }
-            return .init(state: value, text: displayed, refs: state.refs, finalAttempt: receipt, hostedExchangeID: hostedExchangeID)
+            return .init(state: value, text: displayed, refs: state.refs, finalAttempt: receipt, hostedExchangeID: hostedExchangeID, historySources: historyAnchors)
         }
         func report(_ phrase: String) async {
             await progress(.init(phrase: phrase, costMicroUSD: 0, hasUnknownCost: false, steps: steps, isStreaming: streaming))
@@ -140,7 +145,7 @@ struct HostedAskLoop {
                 if let rebuildRequest {
                     let rebuilt = try rebuildRequest()
                     currentRequest = rebuilt.request
-                    historyAnchors = rebuilt.historySources
+                    addHistoryAnchors(rebuilt.historySources)
                 }
                 let body = try preparedBody()
                 active = try write { db in
