@@ -72,7 +72,9 @@ services:
     mem_limit: 1g
     memswap_limit: 1g
     pids_limit: 64
-    stop_grace_period: 45s
+    # Drain ingress before an upgrade. Allow time for a closing HTTP connection
+    # and the application's 30-second cleanup before Docker can force the stop.
+    stop_grace_period: 90s
     healthcheck:
       test: [CMD, python, -c, 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8850/v1/health", timeout=3).close()']
       interval: 30s

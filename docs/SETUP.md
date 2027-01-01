@@ -458,19 +458,41 @@ git pull
 git rev-parse HEAD
 ```
 
-Note the new full 40-character commit, then:
+Note the new full 40-character commit. Build it without stopping the current server:
 
 ```sh
 dc() { docker compose -p recap -f deploy/compose.yaml --env-file /etc/recap/recap.env "$@"; }
 docker build -f deploy/server.Dockerfile -t recap-server:NEWRELEASE .
+sqlite3 /srv/recap/recap-server.sqlite ".backup '/root/recap-before-NEWRELEASE.sqlite'"
+sqlite3 /root/recap-before-NEWRELEASE.sqlite 'PRAGMA integrity_check; PRAGMA foreign_key_check;'
+```
+
+The integrity check must print `ok`, with no foreign-key violations. Rehearse any migration on a copy and check whether the previous release opens the migrated database before proceeding.
+
+Temporarily block **new** connections to Recap at the proxy or its upstream listener without closing existing connections. Let all existing requests finish, including uploads and downloads. Do not stop the API while an upload or database write is in flight; if it cannot drain, reopen ingress and postpone the update. Let any workers that use the same database finish their current jobs and stop them before migrating.
+
+Then stop the API:
+
+```sh
+dc stop --timeout 90 service
+docker inspect -f '{{.State.ExitCode}}' recap-service-1
+dc logs --tail 30 service
+```
+
+Confirm the current stop logged `Application shutdown complete`, and that Docker did not force-kill the container (exit 137). If shutdown was not clean, restart the previous image and reopen ingress without migrating.
+
+Only after a clean stop:
+
+```sh
 chmod 0600 /etc/recap/recap.env
 sed -i 's/^RECAP_RELEASE=.*/RECAP_RELEASE=NEWRELEASE/' /etc/recap/recap.env
 chmod 0400 /etc/recap/recap.env
-sqlite3 /srv/recap/recap-server.sqlite ".backup '/root/recap-before-NEWRELEASE.sqlite'"
-dc run --rm service migrate
-dc up -d service
-sleep 20; curl -fsS http://127.0.0.1:8850/v1/health
+dc run --rm --no-deps service migrate
+dc up -d --no-deps service
+dc exec -T service python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8850/v1/health", timeout=3).close()'
 ```
+
+Reopen ingress after that health check succeeds, and confirm health over the public URL.
 
 If you use transcription and speaker labels on the server, rebuild and restart the voice worker at the new commit too:
 
@@ -482,7 +504,7 @@ It builds `recap-worker:NEWRELEASE` from the updated checkout and restarts the w
 
 If the template `deploy/recap.caddy.template` changed in the update, repeat step 3.9.
 
-To go back to the previous version, check out its commit in `/opt/recap`, set `RECAP_RELEASE` back to it, and run `dc up -d service`. If you use the voice worker, run `RECAP_SRC=/opt/recap bash deploy/start-worker.sh` too. If the update ran a database migration, also stop the service and put the copy from `/root/recap-before-NEWRELEASE.sqlite` back first.
+To go back to the previous version, use the same drain steps. If you verified that the previous release can open the migrated database, select the previous commit and image with `RECAP_RELEASE` and run `dc up -d service`. Restore the previous worker if you changed it. If the schemas are incompatible, do not install an older database over live data as a routine rollback: that would discard writes since the backup. Keep the database and WAL intact and use a verified recovery plan.
 
 ### Update the app
 
