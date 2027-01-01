@@ -903,6 +903,123 @@ final class ProcessingQueue {
         }
     }
 
+    /// Topics offered to a hosted recap: visible topics with at least one conversation that is eligible now.
+    static func hostedThreads(_ db: Database, joinedAt: Int64) throws -> [ExtractionThread] {
+        let eligibility = HostedConversationEligibility(joinedAt: joinedAt)
+        var threads: [ExtractionThread] = []
+        for row in try Row.fetchAll(db, sql: "SELECT t.id,t.title,t.last_seen,t.owner_named FROM thread t WHERE t.hidden=0 ORDER BY t.id") {
+            let id: Int64 = row["id"]
+            let members = try Int64.fetchAll(db, sql: "SELECT conversation_id FROM conversation_thread WHERE thread_id=?", arguments: [id])
+            var eligible = 0
+            for member in members {
+                if try eligibility.includes(db, conversation: member) { eligible += 1 }
+            }
+            guard eligible > 0 else { continue }
+            threads.append(ExtractionThread(id: id, title: row["title"], lastSeen: row["last_seen"], conversations: eligible, ownerNamed: row["owner_named"]))
+        }
+        return threads
+    }
+
+    /// True when the context lines of a stored hosted request still satisfy hosted source rules: every
+    /// THREADS entry names a visible topic with at least one eligible conversation, and every PEOPLE entry
+    /// carries current names and aliases with no relationship. Fails closed on anything unparseable.
+    static func hostedContextEligible(_ db: Database, envelope: Data, joinedAfter: Int64) throws -> Bool {
+        guard let object = try? JSONSerialization.jsonObject(with: envelope) as? [String: Any],
+              let requests = object["requests"] as? [[String: Any]], !requests.isEmpty else { return false }
+        for request in requests {
+            guard let messages = request["messages"] as? [[String: Any]] else { return false }
+            var user = ""
+            for message in messages where (message["role"] as? String) == "user" {
+                let text: String
+                if let value = message["content"] as? String { text = value }
+                else if let blocks = message["content"] as? [[String: Any]] { text = blocks.compactMap { $0["text"] as? String }.joined(separator: "\n") }
+                else { return false }
+                user += (user.isEmpty ? "" : "\n") + text
+            }
+            guard try hostedContextEligible(db, userText: user, joinedAfter: joinedAfter) else { return false }
+        }
+        return true
+    }
+
+    static func hostedContextEligible(_ db: Database, userText: String, joinedAfter: Int64) throws -> Bool {
+        let eligibility = HostedConversationEligibility(joinedAt: joinedAfter)
+        for line in userText.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
+            if line == "TRANSCRIPT:" { break }
+            if line.hasPrefix("THREADS: ") {
+                let rest = String(line.dropFirst("THREADS: ".count))
+                guard try hostedThreadsLineEligible(db, rest: rest, eligibility: eligibility) else { return false }
+            } else if line.hasPrefix("PEOPLE: ") {
+                let rest = String(line.dropFirst("PEOPLE: ".count))
+                guard try hostedPeopleLineEligible(db, rest: rest) else { return false }
+            }
+        }
+        return true
+    }
+
+    private static func hostedContextEntries(_ text: String, marker: Character) -> [String]? {
+        guard !text.isEmpty else { return [] }
+        func startsEntry(_ value: String) -> Bool {
+            guard let first = value.first, first == marker else { return false }
+            return value.dropFirst().first?.isNumber == true
+        }
+        var entries: [String] = []
+        for piece in text.components(separatedBy: " | ") {
+            if startsEntry(piece) { entries.append(piece) }
+            else if entries.isEmpty { return nil }
+            else { entries[entries.count - 1] += " | " + piece }
+        }
+        return entries
+    }
+
+    private static func hostedContextID(_ entry: String, marker: Character) -> Int64? {
+        guard entry.first == marker else { return nil }
+        let after = entry.dropFirst()
+        let digits = after.prefix { $0.isNumber }
+        guard !digits.isEmpty, after.dropFirst(digits.count).first == " " else { return nil }
+        return Int64(String(digits))
+    }
+
+    private static func hostedThreadsLineEligible(_ db: Database, rest: String, eligibility: HostedConversationEligibility) throws -> Bool {
+        guard let entries = hostedContextEntries(rest, marker: "t") else { return false }
+        for entry in entries {
+            guard let id = hostedContextID(entry, marker: "t"),
+                  let row = try Row.fetchOne(db, sql: "SELECT title,hidden FROM thread WHERE id=?", arguments: [id]),
+                  (row["hidden"] as Bool) == false else { return false }
+            let title: String = row["title"]
+            guard entry == "t\(id) \(RecapTemplates.escaped(title))" else { return false }
+            let members = try Int64.fetchAll(db, sql: "SELECT conversation_id FROM conversation_thread WHERE thread_id=?", arguments: [id])
+            var hasEligible = false
+            for member in members {
+                if try eligibility.includes(db, conversation: member) { hasEligible = true; break }
+            }
+            guard hasEligible else { return false }
+        }
+        return true
+    }
+
+    private static func hostedPersonEntry(id: Int64, name: String, aliases: [String]) -> String {
+        var entry = "p\(id) \(RecapTemplates.escaped(name))"
+        if !aliases.isEmpty { entry += " (\(aliases.map(RecapTemplates.escaped).joined(separator: "; ")))" }
+        return entry
+    }
+
+    private static func hostedPeopleLineEligible(_ db: Database, rest: String) throws -> Bool {
+        guard let entries = hostedContextEntries(rest, marker: "p") else { return false }
+        for entry in entries {
+            guard let id = hostedContextID(entry, marker: "p"),
+                  let row = try Row.fetchOne(db, sql: "SELECT name,aliases FROM person WHERE id=?", arguments: [id]) else { return false }
+            let name: String = row["name"]
+            let aliases = (try? JSONDecoder().decode([String].self, from: Data((row["aliases"] as String).utf8))) ?? []
+            var allowed: Set<String> = [hostedPersonEntry(id: id, name: name, aliases: aliases)]
+            let base = ExtractionPerson(id: id, name: name, aliases: aliases, lastSeen: nil)
+            if let decorated = try PersonContactLinks.decorate(db, people: [base]).first, !decorated.contactAliases.isEmpty {
+                allowed.insert(hostedPersonEntry(id: id, name: name, aliases: aliases + decorated.contactAliases))
+            }
+            guard allowed.contains(entry) else { return false }
+        }
+        return true
+    }
+
     static func storedHostedInputsAreAfter(_ db: Database, generation: String, cutoff: Int64) throws -> Bool {
         let eligibility = HostedConversationEligibility(joinedAt: cutoff)
         let inputs = try Row.fetchAll(db, sql: """
@@ -2039,11 +2156,23 @@ final class ProcessingQueue {
         if try AccountSettings(database: store.database).bool(forKey: ContactsPreferences.enabledKey) {
             people = try PersonContactLinks.decorate(db, people: people)
         }
-        let threads = try Row.fetchAll(db, sql: """
-            SELECT t.id,t.title,t.last_seen,t.owner_named,(SELECT COUNT(*) FROM conversation_thread ct WHERE ct.thread_id=t.id) AS n
-            FROM thread t WHERE t.hidden=0
-            """).map {
-            ExtractionThread(id: $0["id"], title: $0["title"], lastSeen: $0["last_seen"], conversations: $0["n"], ownerNamed: $0["owner_named"])
+        let threads: [ExtractionThread]
+        if let joinedAfter {
+            // Hosted context: current names, spellings and aliases only; no relationship from contacts,
+            // and topics need at least one linked conversation that is eligible now.
+            people = people.map { person in
+                var clean = person
+                clean.relation = nil
+                return clean
+            }
+            threads = try Self.hostedThreads(db, joinedAt: joinedAfter)
+        } else {
+            threads = try Row.fetchAll(db, sql: """
+                SELECT t.id,t.title,t.last_seen,t.owner_named,(SELECT COUNT(*) FROM conversation_thread ct WHERE ct.thread_id=t.id) AS n
+                FROM thread t WHERE t.hidden=0
+                """).map {
+                ExtractionThread(id: $0["id"], title: $0["title"], lastSeen: $0["last_seen"], conversations: $0["n"], ownerNamed: $0["owner_named"])
+            }
         }
         var keep: [ExtractionInputBuilder.FrozenItem] = [], dropped: [ExtractionInputBuilder.FrozenItem] = []
         for item in try Row.fetchAll(db, sql: """

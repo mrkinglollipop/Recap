@@ -274,10 +274,12 @@ actor TopicGrouper {
         for row in try eligibleTopics(db) {
             let id: Int64 = row["id"]
             if let hosted {
-                // Automatic topic names and cached summaries do not have a reliable source history.
+                // Automatic topic names and cached summaries do not have a reliable source history. A title the
+                // owner kept is accepted, but only when it still has a linked member conversation and every
+                // linked member is eligible now (none from before joining, private or forgotten).
                 guard row["owner_named"] as Bool else { continue }
                 let members = try Int64.fetchAll(db, sql: "SELECT conversation_id FROM conversation_thread WHERE thread_id=?", arguments: [id])
-                guard try members.allSatisfy({ try hosted.includes(db, conversation: $0) }) else { continue }
+                guard !members.isEmpty, try members.allSatisfy({ try hosted.includes(db, conversation: $0) }) else { continue }
             }
             topics.append(id)
             var entry = Self.entry(row)
