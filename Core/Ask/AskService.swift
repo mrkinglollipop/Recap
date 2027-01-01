@@ -117,14 +117,14 @@ struct AskService {
         var hostedExchangeID: UUID?
         do {
             guard let row = try read({
-                try Row.fetchOne($0, sql: "SELECT scope_label,own_model_selection FROM ask_exchange WHERE id=? AND uid=? AND state='asking'",
+                try Row.fetchOne($0, sql: "SELECT scope_label,question,own_model_selection FROM ask_exchange WHERE id=? AND uid=? AND state='asking'",
                                  arguments: [exchange.id, exchange.uid])
             }) else { return .exchangeGone }
             let label: String = row["scope_label"]
             let selection = ownModel ?? OwnModelSelection(defaults: defaults)
             if let selected: String = row["own_model_selection"] {
                 return try await runOwnModel(exchange, selectionID: selected, selection: selection,
-                                             question: question, scope: scope, screenHint: screenHint ?? label, progress: progress)
+                                             question: row["question"], scope: scope, screenHint: screenHint ?? label, progress: progress)
             }
             let onDevice = exchange.submittedOnDevice == true || isOnDeviceOnly()
             if !onDevice, selection.id != nil {
