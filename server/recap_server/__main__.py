@@ -56,6 +56,9 @@ def main(argv=None):
             with db.transaction(config.database_path) as conn:
                 now = clock.SYSTEM.now_ms()
                 result = hosted_invites.create(conn, now_ms=now, expires_at_ms=now + args.expires_in_hours * HOUR_MS)
+            link = hosted_invites.invitation_link(config.public_url, result['code'])
+            if link is not None:
+                result['link'] = link
             print(json.dumps(result))
         else:
             with db.transaction(config.database_path) as conn:

@@ -65,7 +65,7 @@ EXPECTED_V1 |= {('/v1/family/invites', 'POST'), ('/v1/family/join', 'POST'), ('/
                 ('/v1/shared/{id}/audio', 'GET'), ('/v1/shared/{id}/audio/{index}', 'GET')}
 # Footnote voices on the phone (footnote_voices.register_phone_routes): writer only, like the routes above.
 EXPECTED_V1 |= {('/v1/processing/footnote-people', 'GET'), ('/v1/processing/footnote-people/links', 'PUT')}
-EXPECTED = EXPECTED_V1 | {('/.well-known/oauth-protected-resource', 'GET'),
+EXPECTED = EXPECTED_V1 | {('/cloud/invite', 'GET'), ('/.well-known/oauth-protected-resource', 'GET'),
                         ('/.well-known/oauth-protected-resource/mcp', 'GET'),
                         ('/.well-known/oauth-authorization-server', 'GET'),
                         ('/oauth/register', 'POST'), ('/oauth/authorize', 'GET'), ('/oauth/authorize', 'POST'),

@@ -9,14 +9,18 @@ struct AppleSignInBody: Encodable {
     let deviceLabel: String
     /// Present only during invitation enrollment. Ordinary sign-in requests keep the same JSON they always had.
     let inviteCode: String?
+    /// Bound to the Apple-verified account before the server spends a replacement invitation.
+    let expectedAccountId: String?
 
-    init(identityToken: String, nonce: String, user: String, authorizationCode: String, deviceLabel: String, inviteCode: String? = nil) {
+    init(identityToken: String, nonce: String, user: String, authorizationCode: String, deviceLabel: String,
+         inviteCode: String? = nil, expectedAccountId: String? = nil) {
         self.identityToken = identityToken
         self.nonce = nonce
         self.user = user
         self.authorizationCode = authorizationCode
         self.deviceLabel = deviceLabel
         self.inviteCode = inviteCode
+        self.expectedAccountId = expectedAccountId
     }
 }
 struct AppleSignInReply: Decodable { let token: String; let accountId: String; let created: Bool }
@@ -77,6 +81,7 @@ struct RecapAccountTransport: AccountTransport {
             let error = (try? JSONDecoder().decode(SignInFailure.self, from: data))?.error
             if response.statusCode == 401 && error == "apple-signups-closed" { throw AccountError.signupsClosed }
             if response.statusCode == 401 && error == "invite-invalid" { throw AccountError.inviteInvalid }
+            if response.statusCode == 409 && error == "different-account" { throw AccountError.differentAccount }
             if response.statusCode == 409 && error == "deletion-in-progress" { throw AccountError.deletionInProgress }
         }
         guard (200..<300).contains(response.statusCode) || (method == "DELETE" && response.statusCode == 401) else { throw AccountError.response }

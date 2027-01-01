@@ -58,6 +58,7 @@ struct RecapApp: App {
                 .modifier(RecapThemeRoot())
                 .task { await HostedCloudModel.shared?.applicationBecameActive() }
                 .onOpenURL { url in
+                    if HostedInvitationLink.open(url, cloud: HostedCloudModel.shared) { return }
                     if MCPRecapLink.open(url) { return }
                     if ReminderRecapLink.open(url) { return }
                     Logger(subsystem: RecapIdentity.logSubsystem, category: "FileHandoff").info("SwiftUI URL")
