@@ -242,6 +242,8 @@ enum ArchiveRestoreCutover {
         var reattach: [String: (id: Int64, localState: String)] = [:]
         var starts: [String: Double] = [:]
         var journalRanges: [String: [ForgottenRange]] = [:]
+        var restoredJournal: [OwnerJournal.JournalRange] = []
+        var previousJournal: [OwnerJournal.JournalRange] = []
         var ranges: [ForgottenRange] = []
         var pathlessForgotten: Set<String> = []
         var legacyReceipts: [CustodyRecordingIdentity.LegacyKey: Set<String>] = [:]
@@ -262,7 +264,7 @@ enum ArchiveRestoreCutover {
                 else { reattach[uid] = (row["id"], row["local_state"]) }
             }
             var all = try restored.queue.read { db in try ProcessingForget.forgottenCaptureRanges(db) }
-            journalRanges = try restored.queue.read { try CustodyRecordingIdentity.pendingForgets($0) }
+            restoredJournal = try restored.queue.read { try CustodyRecordingIdentity.pendingForgets($0) }
             pathlessForgotten.formUnion(try restored.queue.read { try CustodyRecordingIdentity.pathlessForgottenUIDs($0) })
             if fm.fileExists(atPath: previous.path) {
                 var config = Configuration(); config.readonly = true
@@ -273,10 +275,11 @@ enum ArchiveRestoreCutover {
                 try queue.read { db in
                     pathlessForgotten.formUnion(try CustodyRecordingIdentity.pathlessForgottenUIDs(db))
                     if try db.tableExists("owner_action") {
-                        journalRanges.merge(try CustodyRecordingIdentity.pendingForgets(db), uniquingKeysWith: +)
+                        previousJournal = try CustodyRecordingIdentity.pendingForgets(db)
                     }
                 }
             }
+            journalRanges = CustodyRecordingIdentity.forgetRanges(restoredJournal + previousJournal)
             for range in all where !ranges.contains(range) { ranges.append(range) }
         } catch { return }  // Without the forgotten ranges nothing is safe to bring back.
         do {
@@ -307,7 +310,8 @@ enum ArchiveRestoreCutover {
                     } else {
                         if pathlessForgotten.contains(where: custody.couldOverlapLegacy) { continue }
                         if journalRanges[canonical] == nil {
-                            if journalRanges.keys.contains(where: { $0 != custody.legacyUID && custody.couldOverlapLegacy($0) }) { continue }
+                            if restoredJournal.contains(where: custody.couldOverlapUnmatchedJournal)
+                                || previousJournal.contains(where: custody.couldOverlapUnmatchedJournal) { continue }
                             if journalRanges[custody.legacyUID] != nil && legacyReceipts[custody.legacyKey]?.count != 1 { continue }
                         }
                     }
@@ -321,6 +325,8 @@ enum ArchiveRestoreCutover {
                   (walker.fileAttributes?[.type] as? FileAttributeType) == .typeRegular else { continue }
             files.append((relative, uid, custody))
         }
+        let custodyRepository = journalRanges.isEmpty ? nil : try? TranscriptRepository(
+            database: restored, root: audio.deletingLastPathComponent(), rewriteAfterCommit: false)
         for (relative, uid, custody) in files {
             let from = quarantined.appendingPathComponent(relative), to = audio.appendingPathComponent(relative)
             let path = "audio/" + relative
@@ -330,9 +336,12 @@ enum ArchiveRestoreCutover {
                 // A backup can have a Forget journal for a segment it hasn't seen. Apply it
                 // before reintroducing this file under either custody identity.
                 var fileRanges = ranges
+                var custodyJournalApplies = false
                 if let custody {
-                    for range in (journalRanges[custody.uid] ?? []) + (journalRanges[custody.legacyUID] ?? [])
-                        where !fileRanges.contains(range) { fileRanges.append(range) }
+                    let pending = (journalRanges[custody.uid] ?? []) + (journalRanges[custody.legacyUID] ?? [])
+                    custodyJournalApplies = !pending.isEmpty
+                    if custodyJournalApplies && custodyRepository == nil { continue }
+                    for range in pending where !fileRanges.contains(range) { fileRanges.append(range) }
                 }
                 let (start, low, high) = try span(from)
                 if let custody, UInt64(start) != custody.startMilliseconds { continue }
@@ -366,8 +375,13 @@ enum ArchiveRestoreCutover {
                         id = db.lastInsertedRowID
                         try db.execute(sql: "INSERT OR IGNORE INTO transcription_progress(segment_id) VALUES(?)", arguments: [id])
                     }
-                    for range in fileRanges where min(range.start, range.chosenStart) < high && max(range.end, range.chosenEnd) > low {
-                        if existingRow != nil, try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM forgotten_range WHERE segment_id=? AND chosen_start=? AND chosen_end=?)",
+                    if custodyJournalApplies, let custody, let custodyRepository {
+                        try OwnerJournal.replayCustodyForgets(db, identity: custody, segment: id, repository: custodyRepository, previous: previousJournal)
+                    }
+                    // Pending journal ranges went through full Forget above. Materialize only
+                    // already-applied ranges here, so replay can never mistake the two.
+                    for range in ranges where min(range.start, range.chosenStart) < high && max(range.end, range.chosenEnd) > low {
+                        if try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM forgotten_range WHERE segment_id=? AND chosen_start=? AND chosen_end=?)",
                                                                  arguments: [id, range.chosenStart, range.chosenEnd])! { continue }
                         // The backup's transcript of a range forgotten here after that backup goes too, as `forget` does.
                         if existingRow != nil {
@@ -388,7 +402,14 @@ enum ArchiveRestoreCutover {
                 // A row with no file would never transcribe; drop it and leave the file aside. The backup's own row
                 // stays, back to having no local audio, and so does a row found already pointing here (a kill
                 // between commit and move): it may be the backup's, and the next launch tries it again.
-                if let inserted, let existing = reattach[uid], inserted == existing.id {
+                if let inserted, custody != nil {
+                    // A full Forget may already have replayed. Keep its segment and tombstones
+                    // if the move failed; do not turn an applied journal into an orphan.
+                    let state = reattach[uid]?.localState ?? "lost"
+                    try? restored.queue.write { db in
+                        try db.execute(sql: "UPDATE segment SET audio_path=NULL,local_state=? WHERE id=?", arguments: [state, inserted])
+                    }
+                } else if let inserted, let existing = reattach[uid], inserted == existing.id {
                     try? restored.queue.write { db in
                         try db.execute(sql: "UPDATE segment SET audio_path=NULL,local_state=? WHERE id=?", arguments: [existing.localState, inserted])
                     }

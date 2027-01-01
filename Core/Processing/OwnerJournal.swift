@@ -41,6 +41,46 @@ final class OwnerJournal {
     /// `journal_replay` run is reused, so one restore never mints a run per launch (decision 15).
     @discardableResult func retryPending() throws -> Result { try run(reuseRun: true) }
 
+    /// Registration can make a pending Forget resolvable. Apply all of its effects before
+    /// the receipt becomes visible, not just the audio hull that would mark the replay a no-op.
+    static func replayCustodyForgets(_ db: Database, identity: CustodyRecordingIdentity, segment: Int64,
+                                    repository: TranscriptRepository, previous: [JournalRange] = []) throws {
+        func matches(_ range: JournalRange) -> Bool {
+            (range.segmentUID == identity.uid || range.segmentUID == identity.legacyUID) &&
+                range.end > range.start && range.chosenEnd > range.chosenStart
+        }
+        let rows = try Row.fetchAll(db, sql: """
+            SELECT id,payload FROM owner_action WHERE kind='forget' AND replayed_at IS NULL
+              AND (instr(payload,?)>0 OR instr(payload,?)>0) ORDER BY id
+            """, arguments: [identity.uid, identity.legacyUID])
+        let extra = previous.filter(matches)
+        guard !rows.isEmpty || !extra.isEmpty else { return }
+        let store = ProcessingStore(database: repository.database)
+        let builder = ConversationBuilder(store: store, coverage: { try repository.coverage(in: $0) })
+        let journal = OwnerJournal(database: repository.database, repository: repository, builder: builder,
+                                   store: store, settings: { ConversationBuilder.JobSettings.current() })
+        var hulls: [ForgottenHull] = [], settled: [Int64] = [], anchors: [ForgetSteps.JournalAnchor] = []
+        func apply(_ ranges: [JournalRange]) throws {
+            guard !ranges.isEmpty else { return }
+            _ = try journal.replayForget(db, ranges: ranges, hulls: &hulls, custodySegment: segment)
+            for range in ranges {
+                for uid in [identity.uid, identity.legacyUID] {
+                    anchors.append(.init(segmentUID: uid, start: min(range.start, range.chosenStart), end: max(range.end, range.chosenEnd)))
+                }
+            }
+        }
+        for row in rows {
+            let all = ranges(row["payload"])
+            let relevant = all.filter(matches)
+            try apply(relevant)
+            if !relevant.isEmpty && relevant.count == all.count { settled.append(row["id"]) }
+        }
+        try apply(extra)
+        if !hulls.isEmpty { try journal.steps.apply(db, hulls: hulls, journal: false) }
+        try ForgetSteps.blankJournal(db, anchors: anchors, names: [], titles: [], madeItems: [])
+        for id in settled { try journal.markReplayed(db, id, at: journal.now()) }
+    }
+
     private func run(reuseRun: Bool) throws -> Result {
         try database.queue.write { db in
             var result = Result()
@@ -55,7 +95,7 @@ final class OwnerJournal {
             }
             // Step 3: forget rows first, so no later row brings back what a forget removed.
             for row in try Row.fetchAll(db, sql: "SELECT id,payload FROM owner_action WHERE kind='forget' AND replayed_at IS NULL ORDER BY id") {
-                if try replayForget(db, payload: row["payload"], hulls: &result.hulls) {
+                if try replayForget(db, ranges: Self.ranges(row["payload"]), hulls: &result.hulls) {
                     try markReplayed(db, row["id"], at: context.now); result.replayed.append(row["id"])
                 } else { result.waiting.append(row["id"]) }
             }
@@ -120,12 +160,11 @@ final class OwnerJournal {
 
     /// Recreates each range on its segment: transcription's forget at the chosen bounds, then the
     /// journal's hull where it is wider (R106, decision 21). True when every range resolved.
-    private func replayForget(_ db: Database, payload: String, hulls: inout [ForgottenHull]) throws -> Bool {
-        let ranges = Self.ranges(payload)
+    private func replayForget(_ db: Database, ranges: [JournalRange], hulls: inout [ForgottenHull], custodySegment: Int64? = nil) throws -> Bool {
         guard !ranges.isEmpty else { return true }  // nothing to apply; the row carries no range
         var resolved = true
         for range in ranges {
-            guard let segmentID = try CustodyRecordingIdentity.segmentID(db, uid: range.segmentUID)
+            guard let segmentID = try custodySegment ?? CustodyRecordingIdentity.segmentID(db, uid: range.segmentUID)
                     ?? CustodyRecordingIdentity.repairPathless(db, uid: range.segmentUID, legacyUID: range.custodyLegacyUID, start: range.custodyStart) else {
                 resolved = false; continue
             }

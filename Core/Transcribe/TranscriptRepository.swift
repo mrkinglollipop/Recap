@@ -194,9 +194,10 @@ final class TranscriptRepository {
             guard try identity.repair(db, id: id) else { return false }
         } else {
             guard try !CustodyRecordingIdentity.pathlessForgottenUIDs(db).contains(where: identity.couldOverlapLegacy) else { return false }
-            let journal = try CustodyRecordingIdentity.pendingForgets(db)
+            let pending = try CustodyRecordingIdentity.pendingForgets(db)
+            let journal = CustodyRecordingIdentity.forgetRanges(pending)
             if journal[identity.uid] == nil {
-                if journal.keys.contains(where: { $0 != identity.legacyUID && identity.couldOverlapLegacy($0) }) { return false }
+                if pending.contains(where: identity.couldOverlapUnmatchedJournal) { return false }
                 if let ranges = journal[identity.legacyUID] {
                     let candidates = try CustodyRecordingIdentity.receipts(in: url.deletingLastPathComponent())
                     guard candidates.filter({ $0.identity.legacyKey == identity.legacyKey }).count == 1,
@@ -207,8 +208,7 @@ final class TranscriptRepository {
                            arguments: [Double(start) / 1_000, path, identity.uid])
             guard db.changesCount == 1 else { return false }
             let inserted = db.lastInsertedRowID
-            let needsRewrite = try identity.protectRegisteredSegment(db, id: inserted, journal: journal)
-            scheduleCustodyRewrite(db, id: inserted, needed: needsRewrite)
+            try OwnerJournal.replayCustodyForgets(db, identity: identity, segment: inserted, repository: self)
             return true
         }
         // Archives discard incomplete cursors; don't draft a partial transcript twice.
@@ -222,16 +222,11 @@ final class TranscriptRepository {
             """, arguments: [id])
         let needsRewrite = db.changesCount > 0
         try db.execute(sql: "UPDATE segment SET audio_path=?,local_state='local' WHERE id=? AND audio_path IS NULL", arguments: [path, id])
-        let journal = try CustodyRecordingIdentity.pendingForgets(db, matching: identity)
-        let addedRanges = try identity.protectRegisteredSegment(db, id: id, journal: journal)
-        scheduleCustodyRewrite(db, id: id, needed: addedRanges || needsRewrite)
-        return true
-    }
-
-    private func scheduleCustodyRewrite(_ db: Database, id: Int64, needed: Bool) {
-        if needed && rewriteAfterCommit {
+        try OwnerJournal.replayCustodyForgets(db, identity: identity, segment: id, repository: self)
+        if needsRewrite && rewriteAfterCommit {
             db.afterNextTransaction(onCommit: { [rewriter] _ in rewriter.schedule(segmentID: id) })
         }
+        return true
     }
     func recordSkip(url: URL, reason: String) throws {
         let path = try relativePath(url)

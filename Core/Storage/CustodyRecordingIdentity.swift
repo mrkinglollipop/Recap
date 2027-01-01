@@ -109,6 +109,11 @@ struct CustodyRecordingIdentity {
         return "\(device)-\(ring)-\(first)-\(end)".hasSuffix(old)
     }
 
+    func couldOverlapUnmatchedJournal(_ range: OwnerJournal.JournalRange) -> Bool {
+        range.segmentUID != uid && range.segmentUID != legacyUID &&
+            couldOverlapLegacy(range.custodyLegacyUID ?? range.segmentUID)
+    }
+
     static func pathlessForgottenUIDs(_ db: Database) throws -> [String] {
         guard try db.tableExists("forgotten_range") else { return [] }
         let hasAlias = try db.columns(in: "segment").contains { $0.name == "custody_legacy_uid" }
@@ -210,20 +215,17 @@ struct CustodyRecordingIdentity {
         return try repairIfUnoccupied(db, id: id, uid: uid, legacyUID: legacyUID) ? id : nil
     }
 
-    static func pendingForgets(_ db: Database, matching identity: Self? = nil) throws -> [String: [ForgottenRange]] {
-        var sql = "SELECT payload FROM owner_action WHERE kind='forget' AND replayed_at IS NULL"
-        var arguments = StatementArguments()
-        if let identity {
-            sql += " AND (instr(payload,?)>0 OR instr(payload,?)>0)"
-            arguments = [identity.uid, identity.legacyUID]
-        }
-        let ranges = try String.fetchAll(db, sql: sql, arguments: arguments).flatMap(OwnerJournal.ranges)
+    static func pendingForgets(_ db: Database) throws -> [OwnerJournal.JournalRange] {
+        try String.fetchAll(db, sql: "SELECT payload FROM owner_action WHERE kind='forget' AND replayed_at IS NULL ORDER BY id")
+            .flatMap(OwnerJournal.ranges)
+    }
+
+    static func forgetRanges(_ ranges: [OwnerJournal.JournalRange]) -> [String: [ForgottenRange]] {
         var grouped: [String: [ForgottenRange]] = [:]
         for range in ranges where range.end > range.start && range.chosenEnd > range.chosenStart {
             let forgotten = ForgottenRange(start: range.start, end: range.end,
                                            chosenStart: range.chosenStart, chosenEnd: range.chosenEnd)
             grouped[range.segmentUID, default: []].append(forgotten)
-            if let legacy = range.custodyLegacyUID { grouped[legacy, default: []].append(forgotten) }
         }
         return grouped
     }
@@ -240,22 +242,4 @@ struct CustodyRecordingIdentity {
         return false
     }
 
-    func protectRegisteredSegment(_ db: Database, id: Int64, journal: [String: [ForgottenRange]]) throws -> Bool {
-        var seen: [ForgottenRange] = []
-        for range in (journal[uid] ?? []) + (journal[legacyUID] ?? []) where !seen.contains(range) {
-            if try Bool.fetchOne(db, sql: """
-                SELECT EXISTS(SELECT 1 FROM forgotten_range WHERE segment_id=? AND chosen_start=? AND chosen_end=?
-                  AND start_time<=? AND end_time>=?)
-                """, arguments: [id, range.chosenStart, range.chosenEnd, range.start, range.end]) == true { continue }
-            try db.execute(sql: "DELETE FROM transcript_chunk WHERE segment_id=? AND start_time<? AND end_time>?",
-                           arguments: [id, Double(range.end) / 1_000, Double(range.start) / 1_000])
-            try db.execute(sql: """
-                INSERT INTO forgotten_range(segment_id,start_time,end_time,chosen_start,chosen_end)
-                VALUES(?,?,?,?,?)
-                """, arguments: [id, range.start, range.end, range.chosenStart, range.chosenEnd])
-            try TranscriptRepository.signalForget(in: db, segmentID: id, start: range.chosenStart, end: range.chosenEnd, insertedRange: true)
-            seen.append(range)
-        }
-        return !seen.isEmpty
-    }
 }

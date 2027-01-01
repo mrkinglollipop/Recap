@@ -240,6 +240,37 @@ final class CustodyRecordingIdentityTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: file), bytes, "a held file is still a durable ring receipt")
     }
 
+    func testPendingCustodyForgetRemovesRestoredRecapVersionsBeforePublishing() throws {
+        for cutover in [false, true] {
+            let root = try testRoot(), db = try RecapDatabase(path: ":memory:")
+            defer { try? db.queue.close() }
+            try db.queue.write { db in
+                try db.execute(sql: """
+                    INSERT INTO conversation(id,start_time,end_time,day,state) VALUES(7,1700000000000,1700000000080,'2023-11-14','closed');
+                    INSERT INTO recap_version(conversation_id,created_at,source,body,span_start,span_end)
+                      VALUES(7,1,'Redo','{"title":"Synthetic forgotten words"}',1700000000020,1700000000040);
+                    INSERT INTO owner_action(uid,kind,at,payload) VALUES('fixture-forget','forget',0,?);
+                    """, arguments: [#"{"ranges":[{"segment_uid":"\#(legacy)","start_time":1700000000020,"end_time":1700000000040}]}"#])
+            }
+            if cutover {
+                let aside = root.appendingPathComponent("aside")
+                _ = try receipt(in: aside.appendingPathComponent("ring"))
+                ArchiveRestoreCutover.carryOver(from: aside, into: root.appendingPathComponent("audio"), restored: db,
+                                               previous: root.appendingPathComponent("missing.sqlite"))
+            } else {
+                let file = try receipt(in: root.appendingPathComponent("audio/ring"))
+                let repository = try TranscriptRepository(database: db, root: root, rewriteAfterCommit: false)
+                try repository.register(url: file)
+            }
+            try db.queue.read { db in
+                XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM recap_version"), 0, "cutover=\(cutover)")
+                XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM forgotten_range"), 1, "cutover=\(cutover)")
+                XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM owner_action WHERE replayed_at IS NOT NULL"), 1, "cutover=\(cutover)")
+            }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(relative).path))
+        }
+    }
+
     func testAmbiguousRestoreLeavesBothFilesAndTheLegacyRowUntouched() throws {
         let root = try testRoot(), aside = root.appendingPathComponent("aside")
         let ring = aside.appendingPathComponent("ring")
