@@ -67,6 +67,56 @@ final class HomeStatusTests: XCTestCase {
         XCTAssertNil(HomeStatusWording.processing(defaults: defaults))
     }
 
+    func testHostedMemberIsNotAskedForKeyAndPreJoinConversationsSayWhy() throws {
+        let items = FakeArchiveSecItems()
+        let keys = KeyStore(secItems: items)
+        let defaults = try AccountSettings(database: RecapDatabase(path: ":memory:"))
+        let info: [String: Any] = [
+            "RecapHostedURL": "https://cloud.example.com",
+            "RecapHostedProcessingDisclosure": "Fixture disclosure.",
+            "RecapSignInWithApple": true
+        ]
+        let origin = try XCTUnwrap(URL(string: "https://cloud.example.com"))
+        let store = HostedCloudMembershipStore(items: items)
+        try store.save(HostedCloudMembership(origin: origin,
+            session: AccountSession(token: "fixture-session", accountID: "fixture-account", appleUser: "fixture-sub", created: true),
+            joinedAt: 1_000, active: true))
+        let pauses = ProcessingPauseStore(defaults: defaults)
+        pauses.pauseProviderForMissingKey(.anthropic)
+        XCTAssertEqual(HomeStatusWording.processing(defaults: defaults), "Recaps wait for your Claude key. Add it in Settings")
+        XCTAssertNil(HomeStatusWording.processing(defaults: defaults, hostedActive: true))
+
+        XCTAssertEqual(HostedHomeStatus.active(defaults: defaults, items: items, info: info)?.joinedAt, 1_000)
+        let waiting = RecapWait.current(database: try RecapDatabase(path: ":memory:"), root: URL(fileURLWithPath: "/tmp"),
+                                        defaults: defaults, keys: keys, items: items,
+                                        apple: .unavailable(.deviceNotEligible), info: info)
+        XCTAssertEqual(waiting.reason(startMilliseconds: 500, endMilliseconds: 900, now: 10_000),
+                       HostedConversationEligibility.beforeJoinNotice)
+        XCTAssertEqual(HostedHomeStatus.beforeJoin, HostedConversationEligibility.beforeJoinNotice)
+        XCTAssertNil(waiting.reason(startMilliseconds: 2_000, endMilliseconds: 2_500, now: 10_000),
+                     "Conversations after joining are written by Recap Cloud, not by a personal key.")
+        XCTAssertFalse(try HomeEmptyStart.showsRecapHelp(apple: .unavailable(.deviceNotEligible), keys: keys,
+                                                         items: items, defaults: defaults, info: info))
+        XCTAssertFalse(HomeEmptyStart.showsRecapHelp(apple: .unavailable(.deviceNotEligible), keysAbsent: true,
+                                                     signedIn: false, hostedActive: true))
+
+        // Leaving or turning On-Device Only on returns pre-join work to the personal route, which still asks for its key.
+        try store.leave()
+        XCTAssertNotNil(HomeStatusWording.processing(defaults: defaults))
+        XCTAssertNil(HostedHomeStatus.active(defaults: defaults, items: items, info: info))
+        let personal = RecapWait.current(database: try RecapDatabase(path: ":memory:"), root: URL(fileURLWithPath: "/tmp"),
+                                         defaults: defaults, keys: keys, items: items,
+                                         apple: .unavailable(.deviceNotEligible), info: info)
+        XCTAssertEqual(personal.reason(startMilliseconds: 500, endMilliseconds: 900, now: 10_000),
+                       HomeStatusWording.missingKey(.anthropic))
+
+        try store.save(HostedCloudMembership(origin: origin,
+            session: AccountSession(token: "fixture-session", accountID: "fixture-account", appleUser: "fixture-sub", created: true),
+            joinedAt: 1_000, active: true))
+        defaults.set(true, forKey: ServerProcessingMode.onDeviceOnlyKey)
+        XCTAssertNil(HostedHomeStatus.active(defaults: defaults, items: items, info: info))
+    }
+
     func testImproveWithPauseDoesNotSayFirstRecapsAreWaiting() throws {
         let defaults = try AccountSettings(database: RecapDatabase(path: ":memory:"))
         AIPreferences.setModel("claude-opus-5-5", defaults: defaults)

@@ -3,10 +3,11 @@ import Foundation
 /// First recap: wording for who wrote a recap and why its queued model could not write it.
 /// Nothing here picks another model: no automatic hand-off.
 enum RecapWriter {
-    /// The quiet line at the end of a recap: "Written by Claude Haiku 5.5" or "Written on this iPhone".
-    /// nil for a writer the app no longer names (an older provider's run, a journal replay).
-    static func writtenBy(origin: String, model: String) -> String? {
+    /// The quiet line at the end of a recap: "Written by Claude Haiku 5.5", "Written by Recap Cloud" or
+    /// "Written on this iPhone". nil for a writer the app no longer names (an older provider's run, a journal replay).
+    static func writtenBy(origin: String, model: String, hosted: Bool = false) -> String? {
         if origin == "device" { return "Written on this iPhone" }
+        if hosted, origin == "cloud" { return "Written by Recap Cloud" }
         guard origin == "cloud", AIModels.vendor(of: model) != nil else { return nil }
         return "Written by " + AIModels.fullTitle(model: model)
     }

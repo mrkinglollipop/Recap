@@ -251,6 +251,9 @@ final class FirstRecapRoutingTests: XCTestCase {
         XCTAssertEqual(RecapWriter.writtenBy(origin: "cloud", model: haiku), "Written by Claude Haiku 5.5")
         XCTAssertEqual(RecapWriter.writtenBy(origin: "cloud", model: "gpt-6.2-sol"), "Written by GPT-6.2 Sol")
         XCTAssertEqual(RecapWriter.writtenBy(origin: "device", model: "apple-fm"), "Written on this iPhone")
+        XCTAssertEqual(RecapWriter.writtenBy(origin: "cloud", model: haiku, hosted: true), "Written by Recap Cloud")
+        XCTAssertEqual(RecapWriter.writtenBy(origin: "cloud", model: "gpt-6.2-sol", hosted: false), "Written by GPT-6.2 Sol")
+        XCTAssertEqual(RecapWriter.writtenBy(origin: "device", model: "apple-fm", hosted: true), "Written on this iPhone")
         XCTAssertNil(RecapWriter.writtenBy(origin: "cloud", model: "grok-4.7"))
         XCTAssertEqual(RecapWriter.failure(model: sonnet, attempts: 1, error: "rejected_400"), "Claude Sonnet 5.5 couldn’t write this recap: the request was refused.")
         XCTAssertEqual(RecapWriter.failure(model: sonnet, attempts: 1, error: "hosted_too_large"),

@@ -229,6 +229,9 @@ final class TranscriptsModel: ObservableObject {
             recapWaitObserver = NotificationCenter.default.addObserver(forName: ProviderSettings.didChange, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in if self?.recapsEnabled == true { self?.reloadRecaps() } }
             }
+            hostedMembershipObserver = NotificationCenter.default.addObserver(forName: .hostedMembershipChanged, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in if self?.recapsEnabled == true { self?.reloadRecaps() } }
+            }
             backgroundObserver = NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in self?.enteredBackground() }
             }
@@ -349,6 +352,7 @@ final class TranscriptsModel: ObservableObject {
         if let transcriberSettingsObserver { NotificationCenter.default.removeObserver(transcriberSettingsObserver) }
         if let foregroundObserver { NotificationCenter.default.removeObserver(foregroundObserver) }
         if let recapWaitObserver { NotificationCenter.default.removeObserver(recapWaitObserver) }
+        if let hostedMembershipObserver { NotificationCenter.default.removeObserver(hostedMembershipObserver) }
         recapWaitRecheck?.cancel()
         if let backgroundObserver { NotificationCenter.default.removeObserver(backgroundObserver) }
     }
@@ -396,6 +400,7 @@ final class TranscriptsModel: ObservableObject {
     var recapWait: @Sendable () -> RecapWait = { RecapWait() }
     private var recapWaitRecheck: Task<Void, Never>?
     private var recapWaitObserver: NSObjectProtocol?
+    private var hostedMembershipObserver: NSObjectProtocol?
     private var deferredRecapsReload: Task<Void, Never>?
     /// `fromCommit`: the reload follows a database commit and may wait off screen. An explicit edit, delete or filter
     /// change reloads at once, so what hangs off the list (family shares) follows it without the off-screen wait.
@@ -437,7 +442,8 @@ final class TranscriptsModel: ObservableObject {
                     if cards.contains(where: \.needsFirstRecap) {
                         let waiting = wait(), now = Int64(Date().timeIntervalSince1970 * 1000)
                         for index in cards.indices {
-                            cards[index].wait(for: waiting.reason(endMilliseconds: cards[index].endMilliseconds, now: now))
+                            cards[index].wait(for: waiting.reason(startMilliseconds: cards[index].startMilliseconds,
+                                                                 endMilliseconds: cards[index].endMilliseconds, now: now))
                         }
                     }
                     let visible = ConversationGrouping.visible(cards, showNotConversations: showNot, bookmarkedOnly: bookmarked)

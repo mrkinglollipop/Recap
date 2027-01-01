@@ -123,6 +123,50 @@ final class HostedDeletionTransportTests: XCTestCase {
         XCTAssertEqual(gets.count, 2)
     }
 
+    func testPollingWhileDeletingChecksStatusUntilDeleted() async throws {
+        let f = try Fixture()
+        f.http.replies = [.response(200, "application/json", #"{"nonce":"n1","expiresAt":1800000000000}"#),
+                          .response(204, nil, ""),
+                          .response(202, "application/json", #"{"state":"deleting","finished_at_ms":null}"#),
+                          .failure(URLError(.notConnectedToInternet)),
+                          .response(200, "application/json", #"{"state":"deleting","finished_at_ms":null}"#),
+                          .response(200, "application/json", #"{"state":"deleted","finished_at_ms":1800000000000}"#)]
+        await f.model.delete(anchor: UIWindow())
+        XCTAssertEqual(f.model.phase, .deleting)
+        await f.model.pollWhileDeleting(interval: .milliseconds(1))
+        XCTAssertEqual(f.model.phase, .deleted(finishedAt: 1_800_000_000_000))
+        XCTAssertNil(try f.receipts.read())
+        XCTAssertEqual(f.http.requests.filter { $0.httpMethod == "GET" }.count, 3)
+    }
+
+    func testPollingWhileDeletingStopsWhenTheScreenClosesAndNeverRunsOutsideDeleting() async throws {
+        let idle = try Fixture()
+        await idle.model.pollWhileDeleting(interval: .milliseconds(1))
+        XCTAssertTrue(idle.http.requests.isEmpty, "Closed or idle screens do not poll.")
+
+        let f = try Fixture()
+        var replies: [HostedDeletionHTTP.Reply] = [
+            .response(200, "application/json", #"{"nonce":"n1","expiresAt":1800000000000}"#),
+            .response(204, nil, ""),
+            .response(202, "application/json", #"{"state":"deleting","finished_at_ms":null}"#)
+        ]
+        replies += Array(repeating: .response(200, "application/json", #"{"state":"deleting","finished_at_ms":null}"#), count: 400)
+        f.http.replies = replies
+        await f.model.delete(anchor: UIWindow())
+        let task = Task { @MainActor in await f.model.pollWhileDeleting(interval: .milliseconds(2)) }
+        for _ in 0..<400 {
+            if f.http.requests.filter({ $0.httpMethod == "GET" }).count >= 2 { break }
+            try? await Task.sleep(for: .milliseconds(1))
+        }
+        task.cancel()
+        await task.value
+        let stopped = f.http.requests.filter { $0.httpMethod == "GET" }.count
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(f.http.requests.filter { $0.httpMethod == "GET" }.count, stopped, "Leaving the screen cancels polling.")
+        XCTAssertEqual(f.model.phase, .deleting)
+        XCTAssertNotNil(try f.receipts.read())
+    }
+
     func testAnUnknownReceiptOlderThanSevenDaysIsNotSubmittedAgain() async throws {
         let old = Int64(Date().timeIntervalSince1970 * 1000) - HostedDeletionReceipt.retryWindow - 60_000
         let f = try Fixture()

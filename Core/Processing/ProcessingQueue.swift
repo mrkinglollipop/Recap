@@ -2599,6 +2599,22 @@ final class ProcessingQueue {
             """, arguments: [generation, kind, target]) ?? false
     }
 
+    /// Local provenance mark for a run whose recap was written through Recap Cloud's relay. The run
+    /// keeps its provider and model so personal routing stays unchanged; only the credit line reads this.
+    private static let hostedRunPrefix = "processing.hostedRun."
+
+    static func isHostedRun(_ db: Database, run: Int64) throws -> Bool {
+        try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM setting WHERE key=?)",
+                          arguments: [hostedRunPrefix + String(run)]) == true
+    }
+
+    private static func markHostedRunIfNeeded(_ db: Database, generation: String, run: Int64) throws {
+        guard try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM setting WHERE key=?)",
+                                arguments: ["hosted.current." + generation]) == true else { return }
+        try db.execute(sql: "INSERT INTO setting(key,value) VALUES(?,'1') ON CONFLICT(key) DO UPDATE SET value='1'",
+                       arguments: [hostedRunPrefix + String(run)])
+    }
+
     /// Flow 4 step 1: the run is recorded with `applied = 0`, the job is `superseded`, its bodies
     /// are deleted. Its attempt (and cost) was closed when it was received.
     private func drainObsolete(_ db: Database, _ job: Job, at stamp: Int64) throws {
@@ -2918,7 +2934,9 @@ final class ProcessingQueue {
                     INSERT INTO run(job_id,kind,target,input_rev,provider,model,prompt_version,schema_version,effort,origin,via_batch,applied,finished_at)
                     VALUES(?,?,?,?,?,?,?,?,?,'cloud',EXISTS(SELECT 1 FROM batch_member bm WHERE bm.job_id=? AND bm.attempt_id=(SELECT MAX(id) FROM job_attempt WHERE job_id=?)),1,?)
                     """, arguments: [job.id, job.kind, job.target, job.inputRev, job.provider, job.model, job.promptVersion, job.schemaVersion, job.effort, job.id, job.id, stamp])
-                results.append((job, result, db.lastInsertedRowID))
+                let run = db.lastInsertedRowID
+                try markHostedRunIfNeeded(db, generation: generation, run: run)
+                results.append((job, result, run))
             }
 
             // Step 3 and 4 inputs as they are now, not as the request listed them.
