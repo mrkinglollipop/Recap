@@ -140,7 +140,8 @@ def register(app, ctx):
 
         def work(conn):
             return accounts.sign_in_with_apple(conn, identity, nonce, label, now_ms=ctx.now(), config=ctx.config,
-                                               invite_code=payload.get('inviteCode'))
+                                               invite_code=payload.get('inviteCode'),
+                                               expected_account_id=payload.get('expectedAccountId'))
         signed_in = await run_in_threadpool(ctx.run, work)
         if code is not None:  # After the commit, outside any transaction. Its failure never changes the answer.
             failed = None

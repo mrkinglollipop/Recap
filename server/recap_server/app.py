@@ -438,6 +438,8 @@ def create_app(config: Config, *, clock=None, free_bytes=None, free_inodes=None,
     from .processing import relay as stt_relay
     stt_relay.register(app, ctx)  # Optional Mac relays transcribe before the provider; the server can transcribe locally.
     privacy.register(app)  # The App Store privacy policy page.
+    from . import hosted_invite_page
+    hosted_invite_page.register(app, ctx)  # The tappable invitation page for hosted testers.
     app.state.mcp_server = mcp_server
     mcp_route = Route('/mcp', endpoint=mcp_app, methods=['GET', 'POST', 'DELETE'])
     app.router.routes.append(mcp_route)
