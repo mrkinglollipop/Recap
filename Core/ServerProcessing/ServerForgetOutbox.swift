@@ -21,6 +21,59 @@ final class ServerForgetOutbox {
     let database: RecapDatabase
     init(database: RecapDatabase) { self.database = database }
 
+    struct Recording {
+        let id: Int64
+        let uid: String
+        let start: Int64
+        let end: Int64
+    }
+
+    /// A recording for which this phone finished transcription. The upload and segment start both
+    /// come from the capture header; transcription's sealed cursor covers the recording through
+    /// its last frame. Pending server work or a partial transcription cannot establish that.
+    static func completedRecordings(_ db: Database, touchedBy ranges: [ForgetRange]) throws -> [Recording] {
+        var recordings: [Int64: Recording] = [:]
+        for range in ranges where recordings[range.segmentID] == nil {
+            guard let row = try Row.fetchOne(db, sql: """
+                SELECT s.id,s.uid,CAST(round(s.start_time*1000) AS INTEGER) AS start,p.consumed_through_ms AS end
+                FROM segment s JOIN transcription_progress p ON p.segment_id=s.id
+                JOIN server_processing sp ON sp.segment_id=s.id
+                WHERE s.id=? AND s.import_id IS NULL AND s.kind='audio'
+                  AND p.sealed=1 AND p.consumed_through_ms IS NOT NULL
+                  AND (sp.state IN ('applied','voices_waiting','kept') OR
+                       (sp.state IN ('phone','released') AND (sp.upload_id IS NOT NULL
+                        OR EXISTS(SELECT 1 FROM hosted_audio_copy h WHERE h.segment_uid=s.uid))))
+                  AND EXISTS(SELECT 1 FROM transcript_chunk t WHERE t.segment_id=s.id AND t.start_time<? AND t.end_time>?)
+                """, arguments: [range.segmentID, Double(range.end)/1000, Double(range.start)/1000]),
+                  let uid: String = row["uid"] else { continue }
+            let start: Int64 = row["start"], end: Int64 = row["end"]
+            guard start >= 0, end > start else { continue }
+            recordings[range.segmentID] = Recording(id: range.segmentID, uid: uid, start: start, end: end)
+        }
+        return recordings.values.sorted { $0.id < $1.id }
+    }
+
+    /// The last conversation on a fully processed recording is gone. Let both server routes purge the
+    /// whole copy, including the gaps and tails that don't belong to a conversation. Do not widen the
+    /// phone's time-based Forget: it also matches other local and quarantined recordings by time.
+    static func enqueueUnownedRecordings(_ db: Database, recordings: [Recording]) throws {
+        for recording in recordings {
+            guard try Bool.fetchOne(db, sql: """
+                SELECT NOT EXISTS(SELECT 1 FROM transcript_chunk WHERE segment_id=?)
+                   AND NOT EXISTS(SELECT 1 FROM conversation WHERE import_id IS NULL AND state!='merged'
+                       AND start_time<? AND MAX(start_time+1,end_time)>?)
+                """, arguments: [recording.id, recording.end, recording.start]) == true else { continue }
+            let id = "recording-\(recording.uid)-\(recording.start)-\(recording.end)"
+            try db.execute(sql: """
+                INSERT OR IGNORE INTO server_forget_outbox(forget_id,segment_uid,start_ms,end_ms) VALUES(?,?,?,?)
+                """, arguments: ["fr-" + id, recording.uid, recording.start, recording.end])
+            try db.execute(sql: """
+                INSERT OR IGNORE INTO hosted_audio_forget(origin,account,forget_id,segment_uid,start_ms,end_ms)
+                SELECT origin,account,?,segment_uid,?,? FROM hosted_audio_copy WHERE segment_uid=?
+                """, arguments: ["hosted-" + id, recording.start, recording.end, recording.uid])
+        }
+    }
+
     /// Cloud stage 1: deleting an enrollment recording queues an `enrollment-<id>` forget
     /// (`ServerProcessingSchema.migrateEnrollmentForget`). Every Undo that can bring a recording back (a person deleted,
     /// Forget voice, a pet kind change, a merge) calls this after its restore: a forget not sent yet is withdrawn for each

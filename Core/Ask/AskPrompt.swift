@@ -78,12 +78,11 @@ struct AskPrompt {
                          screenHint: screenHint, timeZone: timeZone, hostedAfter: joinedAt)
     }
 
-    /// Every anchor evidence an earlier hosted answer carried: its visible sources plus inherited history spans.
-    /// Returns nil when the answer has no visible source, any span is no longer eligible, or captured inputs went missing.
+    /// Check what the model saw, not just what it cited. A completed hosted exchange records provenance even
+    /// when it used no library inputs. Without that record we cannot distinguish zero inputs from missing ones.
     private func hostedHistoryEvidence(_ db: Database, exchangeID: Int64, exchangeUID: String,
                                        eligibility: HostedConversationEligibility) throws -> (anchors: [AskStore.Anchor], scopes: HostedAskScopes)? {
         let visible = try Row.fetchAll(db, sql: "SELECT segment_id,start_time,end_time,quote FROM ask_exchange_source WHERE exchange_id=? ORDER BY start_time,end_time,segment_id,ref", arguments: [exchangeID])
-        guard !visible.isEmpty else { return nil }
         var anchors: [AskStore.Anchor] = []
         var seen = Set<AnchorKey>()
         for source in visible {
@@ -93,25 +92,18 @@ struct AskPrompt {
             if seen.insert(AnchorKey(anchor)).inserted { anchors.append(anchor) }
         }
         let inherited = try Row.fetchAll(db, sql: "SELECT segment_id,start_time,end_time FROM ask_exchange_input WHERE exchange_id=? AND kind='context' AND segment_id IS NOT NULL ORDER BY start_time,end_time,segment_id", arguments: [exchangeID])
-        let scopes: HostedAskScopes
-        if let stored = try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key=?", arguments: [HostedAskProvenance.key(exchangeUID)]) {
-            // Import deletion removes segment-linked rows. A mismatch means a source is missing.
-            guard let provenance = try? JSONDecoder().decode(HostedAskProvenance.self, from: Data(stored.utf8)),
-                  provenance.visibleCount == visible.count, provenance.inputCount == inherited.count,
-                  !provenance.hadAttachments,
-                  try provenance.scopes.eligible(db, eligibility) else { return nil }
-            scopes = provenance.scopes
-        } else {
-            guard inherited.isEmpty, try AskStore(database: database).attachments(db, exchangeID: exchangeID).isEmpty else { return nil }
-            scopes = .init()
-        }
+        // Import deletion removes segment-linked rows. A mismatch means captured input has gone missing.
+        guard let stored = try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key=?", arguments: [HostedAskProvenance.key(exchangeUID)]),
+              let provenance = try? JSONDecoder().decode(HostedAskProvenance.self, from: Data(stored.utf8)),
+              provenance.visibleCount == visible.count, provenance.inputCount == inherited.count,
+              !provenance.hadAttachments, try provenance.scopes.eligible(db, eligibility) else { return nil }
         for source in inherited {
             let start: Int64 = source["start_time"], end: Int64 = source["end_time"], segment: Int64 = source["segment_id"]
             guard try eligibility.safeSpan(db, start: start, end: end, segment: segment) else { return nil }
             let anchor = AskStore.Anchor(segmentID: segment, startTime: start, endTime: end, quote: "")
             if seen.insert(AnchorKey(anchor)).inserted { anchors.append(anchor) }
         }
-        return (anchors, scopes)
+        return (anchors, provenance.scopes)
     }
 
     private func buildRequest(question: String, scope: AskStore.Scope, threadID: Int64?, excluding exchangeID: Int64?,

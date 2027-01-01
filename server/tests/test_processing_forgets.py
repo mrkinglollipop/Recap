@@ -545,3 +545,32 @@ def test_completed_upload_metadata_is_not_required_to_forget_its_audio(env):
     assert response.status_code == 200
     assert response.json()['forgets'][0]['state'] == 'done'
     assert not any(segment in str(path) for path in files(harness))
+
+
+def test_a_hosted_whole_forget_removes_jobs_results_and_audio_without_touching_ordinary_storage(hosted_env):
+    harness, client, a = hosted_env
+    seg, data = uid(), opuslog(3000)
+    ordinary = upload(client, a, seg, data)['job']
+    finish_one(harness, a.account_id, [])
+    enroll(harness, a)
+    hosted = marked_upload(client, a, seg, data)['job']
+    scope = scope_of(harness, a)
+    finish_one(harness, scope, [])
+    feed = client.get('/v1/processing/jobs', params={'after': 0}, headers=mheaders(a)).json()
+    cursor = feed['cursor']
+    purged = item(seg, T_START, manifest(data)['end_ms'])
+    for _ in range(2):
+        answer = marked_forget(client, a, purged)
+        assert answer.status_code == 200, answer.text
+        assert answer.json()['forgets'] == [{'forget_id': purged['forget_id'], 'state': 'done'}]
+    for table in ('processing_job', 'processing_result', 'processing_upload', 'processing_segment', 'processing_chunk'):
+        assert harness.rows(f'SELECT count(*) FROM {table} WHERE account_id=? AND segment_uid=?', (scope, seg)) == [(0,)], table
+    assert not stores.Store(harness.config).path(scope, stores.audio_path(seg, 0, 0)).exists()
+    assert stores.Store(harness.config).path(a.account_id, stores.audio_path(seg, 0, 0)).is_file()
+    assert harness.rows('SELECT job_id FROM processing_job WHERE segment_uid=?', (seg,)) == [(ordinary['job_id'],)]
+    assert client.get(f"/v1/processing/jobs/{hosted['job_id']}/result", headers=mheaders(a)).status_code == 404
+
+    next_recording = marked_upload(client, a, uid(), opuslog(3000, seed=2))['job']
+    feed = client.get('/v1/processing/jobs', params={'after': cursor}, headers=mheaders(a)).json()
+    assert feed['cursor'] > cursor
+    assert [job['job_id'] for job in feed['jobs']] == [next_recording['job_id']]
