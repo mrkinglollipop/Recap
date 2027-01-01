@@ -427,6 +427,10 @@ import Combine
             XCTAssertEqual(f.driver.phase, .readyToReopen)
             try f.live.restoreWrite { db in
                 try db.execute(sql: "INSERT INTO hosted_audio_copy VALUES('https://cloud.example.com','hosted-fixture','uploaded-after-staging')")
+                try db.execute(sql: """
+                    INSERT INTO owner_action(id,uid,kind,at,item_uid,payload)
+                    VALUES(1,'previous-only','forget',1,'previous-only',?)
+                    """, arguments: [#"{"ranges":[{"segment_uid":"uploaded-after-staging","start_time":700,"end_time":800}]}"#])
             }
             try f.live.queue.close()
             XCTAssertThrowsError(try ArchiveRestoreCutover.apply(root: f.root, session: f.session, afterStep: {
@@ -439,11 +443,29 @@ import Combine
                 XCTAssertEqual(try String.fetchAll(db, sql: "SELECT segment_uid FROM hosted_audio_copy ORDER BY segment_uid"),
                                ["missing-from-snapshot", "segment-42", "uploaded-after-staging"])
                 XCTAssertEqual(try String.fetchAll(db, sql: "SELECT forget_id FROM hosted_audio_forget ORDER BY forget_id"),
-                               ["hosted-missing-from-snapshot-450-475", "hosted-segment-42-100-200", "pending-id"])
+                               ["hosted-missing-from-snapshot-450-475", "hosted-segment-42-100-200", "hosted-uploaded-after-staging-700-800", "pending-id"])
                 XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT pending FROM hosted_audio_forget WHERE forget_id='pending-id'"), 1)
                 try db.execute(sql: "INSERT INTO forgotten_range(segment_id,start_time,end_time) VALUES(42,500,600)")
-                XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM hosted_audio_forget"), 4)
+                XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT count(*) FROM hosted_audio_forget"), 5)
             }
+        }
+    }
+
+    func testStagedSnapshotCanForgetHostedCopyMissingLocallyOnAFreshInstall() async throws {
+        let f = try Fixture(); defer { f.close() }
+        try f.source.restoreWrite { db in
+            try db.execute(sql: "INSERT INTO hosted_audio_copy VALUES('https://cloud.example.com','hosted-fixture','snapshot-copy')")
+        }
+        try f.snapshot()
+        try f.journal(id: 1, kind: "forget", payload: ["ranges": [
+            ["segment_uid": "snapshot-copy", "start_time": 50, "end_time": 60]
+        ]])
+        await f.restore()
+        XCTAssertEqual(f.driver.phase, .readyToReopen)
+        let staged = try f.staged()
+        defer { try? staged.queue.close() }
+        try staged.queue.read { db in
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT forget_id FROM hosted_audio_forget"), "hosted-snapshot-copy-50-60")
         }
     }
 
