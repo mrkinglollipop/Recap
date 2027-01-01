@@ -43,6 +43,15 @@ protocol CapturePersistence: AnyObject {
     /// A bookmark row at a wall time. The pendant button writes "Pendant tap"; a When rule writes "Rule" (RUL-C).
     func bookmark(at milliseconds: UInt64, label: String) throws
     func newConversation(at milliseconds: UInt64) throws
+    /// Queues a pendant bookmark on the ordered writer and reports its commit on the main thread.
+    func enqueuePendantBookmark(at milliseconds: UInt64, completion: @escaping (Result<Void, Error>) -> Void)
+    /// Stages a durable pendant boundary receipt, then commits the separation and its neighbourhood rebuild in one
+    /// short validated transaction. The completion runs on the main thread after commit (or failure).
+    func enqueueNewConversation(at milliseconds: UInt64, completion: @escaping (Result<Void, Error>) -> Void)
+    /// Retries boundary receipts left by an interrupted press or commit.
+    func recoverNewConversations(onFailure: @escaping (Error) -> Void)
+    /// Drops in-flight async button work when the capture owner is forgotten or released; receipts stay for recovery.
+    func cancelPendingButtonActions()
     func saveMicSleep(_ span: MicSleepSpan) throws
     func micSleeps(from lower: UInt64, to upper: UInt64) throws -> [MicSleepSpan]
     func setPendantBacklog(firstSeen: UInt64?) throws
@@ -55,6 +64,14 @@ extension CapturePersistence {
         do { try record(event) } catch { onFailure(error) }
     }
     func bookmark(at milliseconds: UInt64) throws { try bookmark(at: milliseconds, label: "Pendant tap") }
+    func enqueuePendantBookmark(at milliseconds: UInt64, completion: @escaping (Result<Void, Error>) -> Void) {
+        completion(Result { try bookmark(at: milliseconds) })
+    }
+    func enqueueNewConversation(at milliseconds: UInt64, completion: @escaping (Result<Void, Error>) -> Void) {
+        completion(Result { try newConversation(at: milliseconds) })
+    }
+    func recoverNewConversations(onFailure: @escaping (Error) -> Void) {}
+    func cancelPendingButtonActions() {}
     func setPendantBacklog(firstSeen: UInt64?) throws {}
     func updatePendantTail(_ update: PendantTailUpdate) throws {}
     func closeLive() throws { try flushLive() }
@@ -157,19 +174,50 @@ final class DiskCapturePersistence: CapturePersistence {
     private var pendingRingFiles: Set<URL> = [] // Same owner as `ring`.
     private var custodyFiles: [String: [(range: Range<UInt64>, url: URL)]] = [:]
     private let availableCapacity: (URL) throws -> Int64?
+    /// Boundary receipts keep an accepted press across a kill; the writer commits each receipt in order.
+    private let boundaryReceiptQueue = DispatchQueue(label: "recap.pendant-boundary-receipts", qos: .utility)
+    private let boundaryLock = NSLock()
+    private let boundaryCommitObserver: (@Sendable (_ usedFullRebuild: Bool, _ occupiedNanoseconds: UInt64) -> Void)?
+    private let onButtonActionSettled: (@Sendable () -> Void)?
+    private var boundaryQueue: [PendingBoundary] = []
+    private var boundaryActiveUID: String?
+    private var boundaryQueuedUIDs: Set<String> = []
+    private var boundaryGeneration = 0
+    private struct PendingBoundary {
+        let uid: String
+        let atTime: Int64
+        let url: URL
+        let generation: Int
+        let completion: (Result<Void, Error>) -> Void
+    }
+    private struct BoundaryCommitOutcome: Sendable {
+        let inserted: Bool
+        let usedFullRebuild: Bool
+        let occupiedNanoseconds: UInt64
+    }
+    private var pendingBoundaryDirectory: URL {
+        liveDirectory.appendingPathComponent("pending-boundaries", isDirectory: true)
+    }
     convenience init(directory: URL, storeFactory: @escaping (URL) throws -> CaptureStore = { try CaptureStore(directory: $0) },
                      synchronizeRetiredRing: @escaping (FileHandle) throws -> Void = { try $0.synchronize() },
                      availableCapacity: @escaping (URL) throws -> Int64? = DiskCapturePersistence.volumeCapacity,
-                     queuesRingWrites: Bool = false) throws {
+                     queuesRingWrites: Bool = false,
+                     boundaryCommitObserver: (@Sendable (_ usedFullRebuild: Bool, _ occupiedNanoseconds: UInt64) -> Void)? = nil,
+                     onButtonActionSettled: (@Sendable () -> Void)? = nil) throws {
         try self.init(storage: RecapStorage(root: directory), storeFactory: storeFactory, synchronizeRetiredRing: synchronizeRetiredRing,
-                      availableCapacity: availableCapacity, queuesRingWrites: queuesRingWrites)
+                      availableCapacity: availableCapacity, queuesRingWrites: queuesRingWrites,
+                      boundaryCommitObserver: boundaryCommitObserver, onButtonActionSettled: onButtonActionSettled)
     }
     init(storage: RecapStorage, storeFactory: @escaping (URL) throws -> CaptureStore = { try CaptureStore(directory: $0) },
          synchronizeRetiredRing: @escaping (FileHandle) throws -> Void = { try $0.synchronize() },
          availableCapacity: @escaping (URL) throws -> Int64? = DiskCapturePersistence.volumeCapacity,
-         queuesRingWrites: Bool = false) throws {
+         queuesRingWrites: Bool = false,
+         boundaryCommitObserver: (@Sendable (_ usedFullRebuild: Bool, _ occupiedNanoseconds: UInt64) -> Void)? = nil,
+         onButtonActionSettled: (@Sendable () -> Void)? = nil) throws {
         self.storeFactory = storeFactory; self.synchronizeRetiredRing = synchronizeRetiredRing
         self.availableCapacity = availableCapacity; self.queuesRingWrites = queuesRingWrites
+        self.boundaryCommitObserver = boundaryCommitObserver
+        self.onButtonActionSettled = onButtonActionSettled
         database = storage.database
         liveDirectory = storage.liveDirectory
         live = try storeFactory(liveDirectory)
@@ -427,6 +475,7 @@ final class DiskCapturePersistence: CapturePersistence {
         database.enqueueCaptureEvent(event, onFailure: onFailure)
     }
     /// R50's durable hard boundary also applies to late/offline transcript drains.
+    /// This legacy synchronous form keeps the full rebuild in the writer; callers on the main thread use the enqueue form.
     func newConversation(at milliseconds: UInt64) throws {
         guard milliseconds <= UInt64(Int64.max) else { throw WireError.invalidValue }
         try database.queue.write { db in
@@ -434,6 +483,175 @@ final class DiskCapturePersistence: CapturePersistence {
                            arguments: [UUID().uuidString, Int64(milliseconds)])
             let builder = ConversationBuilder(store: ProcessingStore(database: database), coverage: { _ in nil })
             try builder.rebuildAll(db, preserveExistingAutomaticTemplateEligibility: true)
+        }
+    }
+    func enqueuePendantBookmark(at milliseconds: UInt64, completion: @escaping (Result<Void, Error>) -> Void) {
+        database.queue.asyncWrite({ db in
+            try CaptureBookmarkStore.add(db, at: milliseconds, label: "Pendant tap")
+        }, completion: { _, result in
+            DispatchQueue.main.async { completion(result) }
+        })
+    }
+    func enqueueNewConversation(at milliseconds: UInt64, completion: @escaping (Result<Void, Error>) -> Void) {
+        guard let time = Int64(exactly: milliseconds) else { completion(.failure(WireError.invalidValue)); return }
+        let uid = UUID().uuidString
+        let url = pendingBoundaryDirectory.appendingPathComponent(uid)
+        // Reserve the uid before the receipt becomes visible so a concurrent recovery cannot claim the same press.
+        let generation: Int = {
+            boundaryLock.lock(); defer { boundaryLock.unlock() }
+            boundaryQueuedUIDs.insert(uid)
+            return boundaryGeneration
+        }()
+        do {
+            // A tiny durable receipt before returning, so a classified press is not lost if the app is suspended or
+            // killed before the writer commits. Replay reuses this exact separation id.
+            try ArchiveFiles.write(Data(String(time).utf8), to: url)
+        } catch {
+            boundaryLock.lock(); boundaryQueuedUIDs.remove(uid); boundaryLock.unlock()
+            completion(.failure(error))
+            return
+        }
+        enqueueBoundary(PendingBoundary(uid: uid, atTime: time, url: url, generation: generation, completion: completion))
+    }
+    func recoverNewConversations(onFailure: @escaping (Error) -> Void) {
+        let directory = pendingBoundaryDirectory
+        boundaryReceiptQueue.async { [weak self] in
+            guard let self else { return }
+            let manager = FileManager.default
+            guard manager.fileExists(atPath: directory.path) else { return }
+            let files: [URL]
+            do { files = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) }
+            catch { DispatchQueue.main.async { onFailure(error) }; return }
+            let generation = self.currentBoundaryGeneration()
+            var found: [(url: URL, time: Int64)] = []
+            for url in files where UUID(uuidString: url.lastPathComponent) != nil {
+                guard !self.isBoundaryQueued(url.lastPathComponent) else { continue }
+                do {
+                    let payload = try String(contentsOf: url, encoding: .utf8)
+                    guard let time = Int64(payload), time >= 0 else { throw WireError.invalidValue }
+                    found.append((url, time))
+                } catch { DispatchQueue.main.async { onFailure(error) } }
+            }
+            for entry in found.sorted(by: { ($0.time, $0.url.lastPathComponent) < ($1.time, $1.url.lastPathComponent) }) {
+                let uid = entry.url.lastPathComponent
+                guard self.claimBoundaryUID(uid, generation: generation) else { continue }
+                let item = PendingBoundary(uid: uid, atTime: entry.time, url: entry.url, generation: generation) { result in
+                    if case .failure(let error) = result, !(error is CancellationError) {
+                        DispatchQueue.main.async { onFailure(error) }
+                    }
+                }
+                self.enqueueBoundary(item)
+            }
+        }
+    }
+    func cancelPendingButtonActions() {
+        let settled = onButtonActionSettled
+        let dropped: [PendingBoundary] = {
+            boundaryLock.lock(); defer { boundaryLock.unlock() }
+            boundaryGeneration += 1
+            let active = boundaryActiveUID
+            let items = boundaryQueue.filter { $0.uid != active }
+            boundaryQueue.removeAll { $0.uid != active }
+            for item in items { boundaryQueuedUIDs.remove(item.uid) }
+            return items
+        }()
+        for item in dropped {
+            DispatchQueue.main.async {
+                item.completion(.failure(CancellationError()))
+                settled?()
+            }
+        }
+    }
+    private func currentBoundaryGeneration() -> Int {
+        boundaryLock.lock(); defer { boundaryLock.unlock() }
+        return boundaryGeneration
+    }
+    private func isBoundaryCancelled(_ generation: Int) -> Bool {
+        boundaryLock.lock(); defer { boundaryLock.unlock() }
+        return generation != boundaryGeneration
+    }
+    private func isBoundaryQueued(_ uid: String) -> Bool {
+        boundaryLock.lock(); defer { boundaryLock.unlock() }
+        return boundaryQueuedUIDs.contains(uid)
+    }
+    private func claimBoundaryUID(_ uid: String, generation: Int) -> Bool {
+        boundaryLock.lock(); defer { boundaryLock.unlock() }
+        guard generation == boundaryGeneration else { return false }
+        return boundaryQueuedUIDs.insert(uid).inserted
+    }
+    private func enqueueBoundary(_ item: PendingBoundary) {
+        var start: PendingBoundary?
+        boundaryLock.lock()
+        boundaryQueue.append(item)
+        if boundaryActiveUID == nil { boundaryActiveUID = item.uid; start = item }
+        boundaryLock.unlock()
+        if let start { runBoundary(start) }
+    }
+    private func runBoundary(_ item: PendingBoundary) {
+        let database = self.database
+        let observer = boundaryCommitObserver
+        database.queue.asyncWrite({ [weak self] db -> BoundaryCommitOutcome in
+            let started = DispatchTime.now().uptimeNanoseconds
+            guard let self, !self.isBoundaryCancelled(item.generation) else { throw CancellationError() }
+            try db.execute(sql: "INSERT INTO conversation_separation(uid,at_time) VALUES(?,?) ON CONFLICT(uid) DO NOTHING",
+                           arguments: [item.uid, item.atTime])
+            guard db.changesCount == 1 else {
+                return BoundaryCommitOutcome(inserted: false, usedFullRebuild: false,
+                                             occupiedNanoseconds: DispatchTime.now().uptimeNanoseconds - started)
+            }
+            let builder = ConversationBuilder(store: ProcessingStore(database: database), coverage: { _ in nil })
+            var fullFallback = false
+            builder.regroupScopeHandler = { fullFallback = $0 }
+            try builder.rebuild(db, around: item.atTime, to: item.atTime, preserveExistingAutomaticTemplateEligibility: true)
+            return BoundaryCommitOutcome(inserted: true, usedFullRebuild: fullFallback,
+                                         occupiedNanoseconds: DispatchTime.now().uptimeNanoseconds - started)
+        }, completion: { [weak self] _, result in
+            guard let self else { return }
+            switch result {
+            case .success(let outcome):
+                if outcome.inserted { observer?(outcome.usedFullRebuild, outcome.occupiedNanoseconds) }
+                self.finishBoundary(item, result: .success(()))
+            case .failure(let error):
+                if error is CancellationError || self.isBoundaryCancelled(item.generation) {
+                    self.finishBoundary(item, result: .failure(CancellationError()))
+                } else {
+                    self.finishBoundary(item, result: .failure(error))
+                }
+            }
+        })
+    }
+    private func finishBoundary(_ item: PendingBoundary, result: Result<Void, Error>) {
+        var next: PendingBoundary?
+        boundaryLock.lock()
+        if boundaryActiveUID == item.uid {
+            boundaryQueue.removeAll { $0.uid == item.uid }
+            boundaryActiveUID = nil
+            if let first = boundaryQueue.first { boundaryActiveUID = first.uid; next = first }
+        }
+        let succeeded: Bool
+        if case .success = result {
+            succeeded = true
+        } else {
+            succeeded = false
+            boundaryQueuedUIDs.remove(item.uid)
+        }
+        boundaryLock.unlock()
+        if succeeded {
+            let url = item.url
+            // Keep the uid claimed until the receipt is gone, so recovery cannot replay a completed success.
+            boundaryReceiptQueue.async { [weak self] in
+                try? FileManager.default.removeItem(at: url)
+                guard let self else { return }
+                self.boundaryLock.lock()
+                self.boundaryQueuedUIDs.remove(item.uid)
+                self.boundaryLock.unlock()
+            }
+        }
+        let settled = onButtonActionSettled
+        DispatchQueue.main.async { [weak self] in
+            item.completion(result)
+            settled?()
+            if let next { self?.runBoundary(next) }
         }
     }
     func bookmark(at milliseconds: UInt64, label: String) throws {

@@ -219,6 +219,8 @@ final class ConversationBuilder {
     var writtenSplit: Int64? = nil
     /// Test-only hook receiving inner-loop lookup counts from `adjustedGroups`.
     var adjustedGroupsMetricsHandler: ((AdjustedGroupsMetrics) -> Void)?
+    /// Benchmark hook reporting whether an around-rebuild took the full-library fallback.
+    var regroupScopeHandler: ((Bool) -> Void)?
 
     /// `coverage` is transcription's `TranscriptRepository.coverage(in:)` (R3). The drain reads it
     /// inside its own write transaction, on that transaction's connection, so no closure runs on
@@ -422,12 +424,16 @@ final class ConversationBuilder {
     ///   reaches conversations the stretch does not hold);
     /// - transcript changes inside it that no drain has consumed yet (a conversation they emptied is retired
     ///   into its neighbour, which may lie outside the stretch).
-    func rebuild(_ db: Database, around lo: Int64, to hi: Int64) throws {
+    func rebuild(_ db: Database, around lo: Int64, to hi: Int64,
+                 preserveExistingAutomaticTemplateEligibility: Bool = false) throws {
         let window = Span(lo: min(lo, hi), hi: max(lo, hi))
         // `recompute` widens `window` to this same stretch; the checks read the span it will recompute.
         let span = try Self.standsAlone(db, stretch(db, around: window)) ? window : Span.everything
-        HeatActivity.count(span.isEverything ? "conversation_regroup.all" : "conversation_regroup.stretch")
-        try rebuild(db, spans: [span], reviving: [], preserveExistingAutomaticTemplateEligibility: false)
+        let fullFallback = span.isEverything
+        HeatActivity.count(fullFallback ? "conversation_regroup.all" : "conversation_regroup.stretch")
+        regroupScopeHandler?(fullFallback)
+        try rebuild(db, spans: [span], reviving: [],
+                    preserveExistingAutomaticTemplateEligibility: preserveExistingAutomaticTemplateEligibility)
     }
     private static func standsAlone(_ db: Database, _ span: Span) throws -> Bool {
         guard !span.isEverything else { return false }
