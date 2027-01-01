@@ -24,6 +24,32 @@ final class HostedCloudRenderTests: XCTestCase {
         }
     }
 
+    @MainActor func testHostedAccountShowsSignOutAndNoOrdinaryBackupControls() async throws {
+        let fixture = try AccountTests.Fixture()
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: [
+            "RecapHostedURL": "https://cloud.example.com",
+            "RecapHostedProcessingDisclosure": "Synthetic disclosure for the test.",
+            "RecapSignInWithApple": true
+        ]))
+        let account = AccountCoordinator(database: fixture.db, sessions: AccountSessionStore(items: fixture.items),
+                                         profileKeys: KeychainStore(secItems: fixture.items), transport: fixture.remote,
+                                         apple: fixture.apple, defaults: fixture.defaults, hostedTransport: { _ in fixture.remote })
+        _ = try await account.joinHosted(code: "Fixture-Code", anchor: UIWindow(), configuration: configuration)
+        try account.saveProfile(name: "Fixture", color: "Cyan")
+
+        for (width, sizeClass, type) in [(440.0, UIUserInterfaceSizeClass.compact, DynamicTypeSize.large),
+                                         (780.0, .regular, .accessibility5)] {
+            let screen = NavigationStack { AccountBackupScreen(account: account) }.environment(\.dynamicTypeSize, type)
+            try await LiveAccessibility.host(screen, size: CGSize(width: width, height: 900), sizeClass: sizeClass) { view in
+                XCTAssertNotNil(LiveAccessibility.revealed(in: view) { $0.isButton && $0.label == "Sign Out" })
+                let blocked = ["Back Up Now", "Recovery Code", "Signed-In iPhones", "Passkeys", "Delete Account"]
+                for label in blocked {
+                    XCTAssertNil(LiveAccessibility.revealed(in: view) { $0.label.contains(label) }, label)
+                }
+            }
+        }
+    }
+
     @MainActor func testInvitationAndReviewReflowAtLargestText() async throws {
         let configuration = try XCTUnwrap(HostedCloudConfiguration(info: [
             "RecapHostedURL": "https://cloud.example.com",

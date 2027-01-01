@@ -14,6 +14,7 @@ enum SettingsTone: Equatable {
 /// The account card's second line: the backup state, most important first.
 enum SettingsAccountStatus: Equatable {
     case signedOut
+    case hostedAccount(signedIn: Bool)
     case finishSetup(AccountSetupStep)
     case backupPaused(StoreStatus)
     case newRecoveryCode
@@ -33,7 +34,8 @@ enum SettingsAccountStatus: Equatable {
     }
 
     /// `backup` is nil when the account has no backup runtime. `now` is wall-clock milliseconds.
-    static func make(signedIn: Bool, step: AccountSetupStep, backup: Backup?, now: Int64) -> SettingsAccountStatus {
+    static func make(signedIn: Bool, step: AccountSetupStep, backup: Backup?, now: Int64, hosted: Bool = false) -> SettingsAccountStatus {
+        if hosted, !signedIn || step == .ready { return .hostedAccount(signedIn: signedIn) }
         guard signedIn else { return .signedOut }
         if step != .ready { return .finishSetup(step) }
         guard let backup else { return .backupUnavailable }
@@ -48,7 +50,7 @@ enum SettingsAccountStatus: Equatable {
     var tone: SettingsTone {
         switch self {
         case .backedUp: return .good
-        case .signedOut, .backingUp: return .normal
+        case .signedOut, .backingUp, .hostedAccount: return .normal
         case .finishSetup, .backupPaused, .newRecoveryCode, .notBackedUp, .backupOld, .backupUnavailable: return .attention
         }
     }
@@ -56,6 +58,7 @@ enum SettingsAccountStatus: Equatable {
     @MainActor func text(now: Date = Date(), calendar: Calendar = .current) -> String {
         switch self {
         case .signedOut: return "Back up your history"
+        case .hostedAccount(let signedIn): return signedIn ? "Signed In" : "Sign in to Recap Cloud"
         // Use the same title case and step names as Account & Backup.
         case .finishSetup(let step):
             switch step {

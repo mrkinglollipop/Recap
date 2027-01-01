@@ -10,6 +10,7 @@ enum ArchiveRestoreCutover {
         let forgetGeneration: Int64, preparedAt: Int64
         var moving = false
         var installed = false
+        var hostedRecoveryID: UUID? = nil
     }
     static func save(_ marker: Marker, root: URL) throws {
         try ArchiveFiles.write(JSONEncoder().encode(marker), to: root.appendingPathComponent("archive/restore/pending"))
@@ -28,6 +29,10 @@ enum ArchiveRestoreCutover {
         return try queue.read { db in
             try db.tableExists("forget_clock") ? Int64.fetchOne(db, sql: "SELECT value FROM forget_clock WHERE id=1") ?? 0 : 0
         }
+    }
+    private static func isDamagedDatabase(_ error: Error) -> Bool {
+        guard let error = error as? DatabaseError else { return false }
+        return error.resultCode == .SQLITE_CORRUPT || error.resultCode == .SQLITE_NOTADB
     }
     /// `afterStep` is a process-kill seam. Every durable boundary can be retried at launch.
     @discardableResult static func apply(root: URL, session: AccountSession?,
@@ -59,7 +64,10 @@ enum ArchiveRestoreCutover {
         if fm.fileExists(atPath: staged.path) {
             guard try ArchiveFiles.digest(staged).sha256 == marker.digest else { throw ArchiveRestoreError.invalidSnapshot }
             if !marker.moving {
-                guard try generation(live) <= marker.forgetGeneration else {
+                let currentGeneration: Int64?
+                do { currentGeneration = try generation(live) }
+                catch where isDamagedDatabase(error) { currentGeneration = nil }
+                if let currentGeneration, currentGeneration > marker.forgetGeneration {
                     // A committed local Forget invalidates the complete staging tree, including its plaintext.
                     try fm.removeItem(at: folder)
                     return false
@@ -131,9 +139,35 @@ enum ArchiveRestoreCutover {
                     BackgroundRetryDiagnostics.record("restore_cancellations", error, dataErrorsOnly: false)
                 }
             }
-            // Before the receipt, so a kill here carries the rest over on the next launch.
-            carryOver(from: quarantined, into: audio, restored: database, previous: previous.appendingPathComponent("recap.sqlite"))
-            carryImports(from: quarantined, into: audio, restored: database, previous: previous.appendingPathComponent("recap.sqlite"), now: now)
+            let records: HostedAudioStorage.RestoreRecords?
+            if fm.fileExists(atPath: previousDB.path) {
+                do {
+                    var config = Configuration(); config.readonly = true
+                    let old = try DatabaseQueue(path: previousDB.path, configuration: config)
+                    defer { try? old.close() }
+                    records = try old.read { try HostedAudioStorage.RestoreRecords($0) }
+                } catch where isDamagedDatabase(error) {
+                    records = nil
+                    let id = UUID()
+                    marker.hostedRecoveryID = id
+                    try save(marker, root: root)
+                    let recovery = hostedRecoveryFolder(root).appendingPathComponent(id.uuidString, isDirectory: true)
+                    // A damaged database has no trustworthy deletion inventory. Keep the original
+                    // (including WAL) outside the routine restore cleanup; never guess which audio to delete.
+                    try ArchiveFiles.directory(recovery.deletingLastPathComponent())
+                    try fm.moveItem(at: previous, to: recovery)
+                    BackgroundRetryDiagnostics.record("restore_hosted_forgets", error, dataErrorsOnly: false)
+                    try afterStep("hosted-forget-recovery")
+                }
+            } else { records = nil }
+            // A destination write failure must retry cutover rather than opening without this inventory.
+            try database.queue.write { try HostedAudioStorage.carryForRestore(records, to: $0) }
+
+            // Without a trustworthy previous Forget history, leave old audio aside, also on resumption.
+            if marker.hostedRecoveryID == nil {
+                carryOver(from: quarantined, into: audio, restored: database, previous: previousDB)
+                carryImports(from: quarantined, into: audio, restored: database, previous: previousDB, now: now)
+            }
             try database.queue.close()
         } catch { try? database.queue.close(); throw error }
         try ArchiveFiles.write(Data(String(now).utf8), to: installed)
@@ -199,12 +233,15 @@ enum ArchiveRestoreCutover {
         try ArchiveFiles.directory(audio)
         return true
     }
+    static func hostedRecoveryFolder(_ root: URL) -> URL {
+        root.appendingPathComponent("archive/hosted-forget-recovery", isDirectory: true)
+    }
     /// Nothing on this install that a restore would replace.
     static func isFresh(_ db: Database) throws -> Bool {
         for table in ["profile", "segment", "conversation"] where try db.tableExists(table) {
             if try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM \(table))")! { return false }
         }
-        return true
+        return try !HostedAudioStorage.hasRestoreObligations(db)
     }
     /// Any regular file anywhere under `folder` (capture, ring, import or outside audio).
     static func containsFiles(_ folder: URL) -> Bool {

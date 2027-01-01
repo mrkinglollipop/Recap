@@ -119,7 +119,7 @@ final class ProcessingRuntime {
     }
 
     static func serverRecapPushWake() async {
-        guard (try? AccountSessionStore().read()) != nil, let runtime = shared() else { return }
+        guard (try? AccountConfiguration.ordinarySession()) != nil, let runtime = shared() else { return }
         await runtime.handleServerRecapPush()
     }
 

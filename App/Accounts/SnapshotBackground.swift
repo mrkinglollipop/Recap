@@ -60,6 +60,11 @@ extension ArchiveRuntime: SnapshotTicking {
     static var memo = SnapshotSubmitMemo()
     static func submit(due: Int64?) {
         guard AccountConfiguration.enabled else { return }
+        if AccountCoordinator.shared?.isHostedAccount == true {
+            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier)
+            memo.reset()
+            return
+        }
         let now = Date()
         guard memo.shouldSubmit(due: due, now: now) else { return }
         let request = BGProcessingTaskRequest(identifier: identifier)

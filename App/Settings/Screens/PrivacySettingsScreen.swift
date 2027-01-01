@@ -42,8 +42,10 @@ struct PrivacySettingsScreen: View {
                 if keepsAudio { SettingsDataRow("Recorded Audio", value: "Recap server, encrypted") }
                 if let account = AccountCoordinator.shared { AccountBackupPrivacyDataRow(account: account) }
                 else { SettingsDataRow("Backup", value: "Off") }
-                if let uploader = MirrorUploader.shared { MirrorPrivacyDataRow(uploader: uploader) }
-                else { SettingsDataRow("Recap in Claude", value: "Off") }
+                if AccountCoordinator.shared?.isHostedAccount != true {
+                    if let uploader = MirrorUploader.shared { MirrorPrivacyDataRow(uploader: uploader) }
+                    else { SettingsDataRow("Recap in Claude", value: "Off") }
+                }
                 SettingsDataRow("Place Names", value: settings.onDeviceOnly ? "Off" : "Apple")
             }.headerProminence(.increased)
             // Settings redo, part 2: Places and Motion moved to Sources, which answers "what can Recap read?".
@@ -58,7 +60,7 @@ struct PrivacySettingsScreen: View {
             // EXP1, reachable since the Settings redo, part 2: a copy of the data for support.
             ShareDataSettingsSection(model: shareData)
             // DIAG1: Claude can ask this iPhone for the same copy, only while this switch is on.
-            if (AccountConfiguration.enabled && AccountCoordinator.shared != nil) || ClaudeDiagnostics.tourFixture {
+            if (AccountConfiguration.enabled && AccountCoordinator.shared?.isHostedAccount == false) || ClaudeDiagnostics.tourFixture {
                 ClaudeDiagnosticsSection()
             }
         } }.recapGroupedList().listStyle(.insetGrouped).environment(\.defaultMinListRowHeight, 52)
@@ -92,5 +94,5 @@ private struct MirrorPrivacyDataRow: View {
 
 private struct AccountBackupPrivacyDataRow: View {
     @ObservedObject var account: AccountCoordinator
-    var body: some View { SettingsDataRow("Backup", value: account.session == nil ? "Off" : "Recap, encrypted") }
+    var body: some View { SettingsDataRow("Backup", value: account.ordinarySession == nil ? "Off" : "Recap, encrypted") }
 }

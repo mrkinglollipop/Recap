@@ -158,18 +158,20 @@ private struct SettingsAccountCardBody: View {
         TimelineView(.periodic(from: .now, by: 60)) { context in
             let now = context.date
             let status = SettingsAccountStatus.make(signedIn: account.session != nil, step: account.step, backup: backup,
-                                                    now: Int64(now.timeIntervalSince1970 * 1000))
+                                                    now: Int64(now.timeIntervalSince1970 * 1000), hosted: account.isHostedAccount)
             let line = status.text(now: now)
+            let accountTitle = account.isHostedAccount ? "Account" : "Account & Backup"
+            let detail = account.isHostedAccount ? nil : status.detail
             Group {
                 if account.session != nil {
-                    SettingsRootLink(page: .accountBackup, title: title + ", Account & Backup",
-                                     value: [line, status.detail].compactMap { $0 }.joined(separator: ". "), selected: selected) {
+                    SettingsRootLink(page: .accountBackup, title: title + ", " + accountTitle,
+                                     value: [line, detail].compactMap { $0 }.joined(separator: ". "), selected: selected) {
                         cardLabel(line: line, status: status)
                     }.accessibilityIdentifier("settings.account")
                 } else {
                     Button { setup = true } label: { cardLabel(line: line, status: status) }
                         .foregroundStyle(.primary)
-                        .accessibilityLabel("Sign In, Account & Backup")
+                        .accessibilityLabel("Sign In, " + accountTitle)
                         .accessibilityValue(line)
                         .accessibilityIdentifier("settings.account")
                 }
@@ -377,7 +379,7 @@ struct SettingsSearchEntry: Identifiable {
         return title.localizedCaseInsensitiveContains(query) || keywords.contains { $0.localizedCaseInsensitiveContains(query) }
     }
 
-    static func all(family: Bool, hosted: Bool = false) -> [SettingsSearchEntry] {
+    static func all(family: Bool, hosted: Bool = false, hostedOnly: Bool = false) -> [SettingsSearchEntry] {
         var entries: [SettingsSearchEntry] = [
             .init(page: .accountBackup, title: "Account & Backup", glyph: .symbol("person.crop.circle"), group: "Account",
                   keywords: ["backup", "back up", "recovery code", "passkeys", "signed-in iPhones", "sign out", "delete account", "cellular", "restore",
@@ -415,7 +417,12 @@ struct SettingsSearchEntry: Identifiable {
             .init(page: .about, title: "About", glyph: .symbol("info.circle"), group: "About",
                   keywords: ["version", "diagnostics", "capture", "microphone", "smoothness"])
         ]
-        if family, let index = entries.firstIndex(where: { $0.page == .recapInClaude }) {
+        if hostedOnly {
+            entries.removeAll { $0.page == .recapInClaude }
+            entries[0] = .init(page: .accountBackup, title: "Account", glyph: .symbol("person.crop.circle"), group: "Account",
+                               keywords: ["sign out", "name", "profile"])
+        }
+        if family, !hostedOnly, let index = entries.firstIndex(where: { $0.page == .recapInClaude }) {
             entries.insert(.init(page: .family, title: "Family", glyph: .symbol("person.2"), group: "Sharing",
                                  keywords: ["share", "invite", "join", "your name"]), at: index + 1)
         }
