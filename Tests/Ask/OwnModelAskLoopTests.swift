@@ -8,7 +8,7 @@ import GRDB
         let text = "A fixture line for the successful tool round"
         let conversation = try fixture.conversation([(text, t0, t0 + 5_000)])
         let asks = AskStore(database: fixture.database)
-        let ids = try fixture.database.queue.write { db in
+        let ids = try await fixture.database.queue.write { db in
             try asks.beginExchange(db, threadID: nil, question: "What did we say?", scope: .everything, scopeLabel: "Library")
         }
         let endpoint = try OwnModelEndpoint("https://computer.example.com/proxy")
@@ -52,7 +52,7 @@ import GRDB
     func testAnUnsupportedPersonalModelLeavesTheQuestionOnThePhone() async throws {
         let fixture = try QueueFixture()
         let asks = AskStore(database: fixture.database)
-        let ids = try fixture.database.queue.write { db in
+        let ids = try await fixture.database.queue.write { db in
             try asks.beginExchange(db, threadID: nil, question: "A fixture question that must not be sent", scope: .everything, scopeLabel: "Library")
         }
         let endpoint = try OwnModelEndpoint("https://computer.example.com/proxy")
@@ -66,7 +66,7 @@ import GRDB
         let result = await loop.run(exchangeID: ids.exchangeID, exchangeUID: ids.exchangeUID,
                                     request: .init(model: "anything", instructions: "Test", input: "A private fixture question"))
         XCTAssertEqual(result.state, .failed(.doesNotUseTools))
-        let stored = try fixture.database.queue.read { db in
+        let stored = try await fixture.database.queue.read { db in
             try String.fetchOne(db, sql: "SELECT question FROM ask_exchange WHERE id=?", arguments: [ids.exchangeID])
         }
         XCTAssertEqual(stored, "A fixture question that must not be sent")
