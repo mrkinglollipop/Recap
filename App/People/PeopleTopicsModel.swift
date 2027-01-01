@@ -34,6 +34,10 @@ import GRDB
     private var loadVersion = 0
     /// Start order of the newest read whose rows were applied.
     private var publishedSequence = 0
+    /// Photo invalidation requested by an accepted read; injectable for tests.
+    var photoRefresh: @MainActor () -> Void = { PersonPhotoLibrary.shared.refresh() }
+    /// Snapshot reader; injectable for tests that hold one read open to control completion order.
+    var snapshotReader: @MainActor (PeopleTopicsStore) async -> PeopleTopicsSnapshot = { await PeopleTopicsModel.readSnapshot($0) }
     init(database: RecapDatabase?, summaries: TopicSummaryService? = nil, grouper: TopicGrouper? = nil) {
         store = database.map { PeopleTopicsStore(database: $0) }
         self.summaries = summaries ?? database.flatMap { db in
@@ -202,14 +206,18 @@ import GRDB
     /// version (it published them or a newer same-version read already did), so later steps such as topic placement
     /// still run after losing to a newer same-version read.
     @discardableResult
-    private func reloadSnapshot(expectedVersion: Int, ignoringCancellation: Bool, refreshPhotos: Bool, bumpsRevision: Bool) async -> Bool {
+    func reloadSnapshot(expectedVersion: Int, ignoringCancellation: Bool, refreshPhotos: Bool, bumpsRevision: Bool) async -> Bool {
         guard let store, expectedVersion == loadVersion else { return false }
         loadSequence += 1
         let request = loadSequence
-        let value = await Self.readSnapshot(store)
+        let value = await snapshotReader(store)
         if !ignoringCancellation, Task.isCancelled { return false }
         guard expectedVersion == loadVersion else { return false }
-        guard request > publishedSequence else { return true }
+        guard request > publishedSequence else {
+            // A newer same-version read (topic placement) already published these rows, but the edit's photo invalidation still matters.
+            if refreshPhotos { photoRefresh() }
+            return true
+        }
         publishedSequence = request
         publish(value, refreshPhotos: refreshPhotos, bumpsRevision: bumpsRevision)
         return true
@@ -227,7 +235,7 @@ import GRDB
         loaded = true
         if bumpsRevision { revision += 1 }
         // PPH1: a merge or delete moves or removes a photo; the faces read again (off main, only when changed).
-        if refreshPhotos { PersonPhotoLibrary.shared.refresh() }
+        if refreshPhotos { photoRefresh() }
     }
 
     /// Edits are committed on the main actor. Read the shared lists off main and bump `revision` when the new rows are
@@ -340,7 +348,7 @@ import GRDB
 }
 
 /// One read of the shared People and Topics lists, all on the same background hop.
-private struct PeopleTopicsSnapshot {
+struct PeopleTopicsSnapshot {
     let people: [PeopleTopicsStore.PersonRow]
     let topics: [PeopleTopicsStore.TopicRow]
     let hidden: [PeopleTopicsStore.TopicRow]

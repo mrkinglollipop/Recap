@@ -66,6 +66,35 @@ import Foundation
         XCTAssertFalse(model.people.isEmpty)
     }
 
+    func testLosingEditSnapshotStillRefreshesPhotosWhenNewerSameVersionSnapshotWins() async throws {
+        let library = try PerformanceLibrary.Library()
+        let model = PeopleTopicsModel(database: library.database)
+        var refreshes = 0
+        model.photoRefresh = { refreshes += 1 }
+        var release: CheckedContinuation<Void, Never>?
+        var reads = 0
+        model.snapshotReader = { store in
+            reads += 1
+            if reads == 1 {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    release = continuation
+                }
+            }
+            return PeopleTopicsSnapshot(store: store)
+        }
+        let edit = Task {
+            await model.reloadSnapshot(expectedVersion: 0, ignoringCancellation: true, refreshPhotos: true, bumpsRevision: true)
+        }
+        await waitUntil("edit snapshot read starts") { reads == 1 && release != nil }
+        let placed = await model.reloadSnapshot(expectedVersion: 0, ignoringCancellation: true, refreshPhotos: false, bumpsRevision: true)
+        XCTAssertTrue(placed)
+        XCTAssertEqual(refreshes, 0, "The placement snapshot itself does not ask for a photo refresh")
+        release?.resume()
+        let editAccepted = await edit.value
+        XCTAssertTrue(editAccepted)
+        XCTAssertEqual(refreshes, 1, "A losing edit read still runs its pending photo refresh")
+    }
+
     func testCancelledNewerPresentationReadsDoNotDropAnEditRefresh() async throws {
         let library = try PerformanceLibrary.Library()
         let model = PeopleTopicsModel(database: library.database)
