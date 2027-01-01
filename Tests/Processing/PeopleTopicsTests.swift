@@ -274,7 +274,7 @@ final class PeopleTopicsTests: XCTestCase {
 
     /// MRG1/PPL2: profile or owner tags beat an extraction duplicate, even when both rows
     /// were previously marked owner_named. The suggestion uses the ordinary merge and Undo.
-    @MainActor func testDuplicateSuggestionKeepsVoiceIdentityAndUsesOrdinaryMerge() throws {
+    @MainActor func testDuplicateSuggestionKeepsVoiceIdentityAndUsesOrdinaryMerge() async throws {
         for evidence in ["profile", "owner tag"] {
             let f = try QueueFixture(), people = store(f)
             _ = try f.conversation([("Ky calls Friday", t0, t0 + 5_000)])
@@ -288,7 +288,7 @@ final class PeopleTopicsTests: XCTestCase {
             }
             let model = PeopleTopicsModel(database: f.database)
             model.reload()
-            let before = try f.database.queue.read { try PeopleVoiceActionState.capture($0) }
+            let before = try await f.database.queue.read { try PeopleVoiceActionState.capture($0) }
             for id in [ky, kai] {
                 let row = try XCTUnwrap(model.people.first { $0.id == id })
                 let suggestion = try XCTUnwrap(model.duplicateSuggestion(id))
@@ -304,9 +304,14 @@ final class PeopleTopicsTests: XCTestCase {
             let options = model.mergeOptions(person: row, suggestion: suggestion)
             let keep = try XCTUnwrap(options.first?.id), remove = try XCTUnwrap(options.last?.id)
             let undo = try XCTUnwrap(model.perform { try $0.mergePeople(keep: keep, remove: remove) })
+            for _ in 0..<100 {
+                if model.people.filter({ !$0.isSelf }).map(\.name) == ["Kai DeMarco"] { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
             XCTAssertEqual(model.people.filter { !$0.isSelf }.map(\.name), ["Kai DeMarco"])
             try people.undo(undo)
-            XCTAssertEqual(try f.database.queue.read { try PeopleVoiceActionState.capture($0) }, before)
+            let after = try await f.database.queue.read { try PeopleVoiceActionState.capture($0) }
+            XCTAssertEqual(after, before)
         }
     }
 
