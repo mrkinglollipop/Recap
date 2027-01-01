@@ -50,7 +50,11 @@ final class SiriQuestionRun {
             let state = await service.run(exchange, question: question, scope: .everything, model: model, snapshot: snapshot) { value in
                 await self.update(value)
             }
-            if case .failed(let error) = state { failure = error.errorDescription }
+            switch state {
+            case .failed(let error): failure = error.errorDescription
+            case .hostedFailed(let hosted): failure = hosted.message
+            default: break
+            }
             do {
                 let text = try service.asks.exchanges(threadID: exchange.threadID).first { $0.uid == exchange.uid }?.answer ?? ""
                 answer = failure ?? (text.isEmpty ? "No answer available." : text)

@@ -347,11 +347,21 @@ final class ProfileSummaryService: @unchecked Sendable {
     /// true when new paragraphs were saved (the page reads them again).
     @discardableResult
     func refresh(person id: Int64, name: String, isPet: Bool, isSelf: Bool, facts: [ProfileStore.Fact], contact: [ProfileEntry]) async -> Bool {
-        let groups = ProfileSections.group(facts, contact: contact, isPet: isPet)
+        let route = client.claimSummaryRoute(schemaName: "profile_sections")
+        let included: [ProfileStore.Fact]
+        if case .hosted(let membership) = route {
+            let eligibility = HostedConversationEligibility(joinedAt: membership.joinedAt)
+            guard let checked = try? await database.queue.read({ db in
+                try Self.hostedFacts(db, facts, eligibility: eligibility)
+            }) else { return false }
+            included = checked
+        } else { included = facts }
+        let groups = ProfileSections.group(included, contact: contact, isPet: isPet)
         guard ProfileSummaries.worthAsking(groups), cloudAllowed else { return false }
         let model = AIPreferences.model(for: .people, defaults)
         guard let provider = AIModels.vendor(of: model) else { return false }
-        let input = ProfileSummaries.input(name: name, isPet: isPet, isSelf: isSelf, groups: groups)
+        let input = ProfileSummaries.input(name: route.usesHostedAllowance ? "This profile" : name,
+                                          isPet: isPet, isSelf: isSelf, groups: groups)
         let hash = ProfileSummaries.hash(input, model: model)
         let started: Bool = lock.withLock { inFlight.insert(id).inserted }
         guard started else { return false }
@@ -361,8 +371,8 @@ final class ProfileSummaryService: @unchecked Sendable {
         do {
             attempt = try write { db -> Int64? in
                 guard try ProfileSummaries.stored(db, person: id)?.hash != hash else { return nil }
-                guard try !SpendLedger.over(db, now: stamp, timeZone: timeZone, threshold: SpendThreshold(defaults: defaults).microUSD,
-                                           reserved: SpendHolds.inFlight(db)) else { return nil }
+                if !route.usesHostedAllowance, try SpendLedger.over(db, now: stamp, timeZone: timeZone, threshold: SpendThreshold(defaults: defaults).microUSD,
+                                                 reserved: SpendHolds.inFlight(db)) { return nil }
                 guard try RefreshInputs.purchase(db, item: item, fingerprint: hash, now: stamp) else { return nil }
                 try db.execute(sql: "INSERT INTO ask_attempt(provider,model,started_at,purpose) VALUES(?,?,?,'profile')", arguments: [provider.rawValue, model, stamp])
                 return db.lastInsertedRowID
@@ -372,25 +382,43 @@ final class ProfileSummaryService: @unchecked Sendable {
             return false
         }
         guard let attempt else { return false }
+        var request = ProfileSummaries.request(model: model, provider: provider, input: input,
+                                               effort: AIPreferences.effortChoice(.people, defaults) ?? .low)
+        request.hostedSourceCheck = { [database] eligibility in
+            let safe = try database.queue.read { db in
+                try Self.hostedFacts(db, facts, eligibility: eligibility)
+            }
+            guard safe.map(\.id) == included.map(\.id) else { throw HostedSummaryError.unverifiableSource }
+            let currentGroups = ProfileSections.group(safe, contact: contact, isPet: isPet)
+            guard ProfileSummaries.input(name: "This profile", isPet: isPet, isSelf: isSelf, groups: currentGroups) == input else {
+                throw HostedSummaryError.unverifiableSource
+            }
+        }
+        request.hostedWorkID = item
+        request.hostedSummaryValidation = {
+            ProfileSummaries.parse($0, groups: groups, facts: facts, contact: contact, isPet: isPet, hash: hash) != nil
+        }
         var result: StructuredResult?
         do {
-            let reply = try await client.summarize(ProfileSummaries.request(model: model, provider: provider, input: input,
-                                                                                  effort: AIPreferences.effortChoice(.people, defaults) ?? .low))
+            let reply = try await client.summarize(request, route: route)
             result = reply
             guard reply.outcome == .completed,
                   let summary = ProfileSummaries.parse(reply.json, groups: groups, facts: facts, contact: contact, isPet: isPet, hash: hash) else {
                 throw ProviderError.malformedResponse
             }
             let allowed = cloudAllowed
-            return try write { db -> Bool in
+            let saved = try write { db -> Bool in
                 try Self.finish(db, attempt: attempt, outcome: "ok", cost: reply.cost, usage: reply.usage, responseID: reply.responseID, at: now())
                 guard allowed, try ProfileSummaries.unchanged(db, person: id, facts: facts) else { return false }
                 try ProfileSummaries.save(db, person: id, summary)
                 return true
             }
+            await client.didSaveSummary(reply, route: route)
+            return saved
         } catch {
             let paid = error as? ProviderFailure
             let unsent = (paid?.error ?? error as? ProviderError) == .authentication
+                || HostedSummaryError.releaseWriterClaim(error)
                 || (error is URLError && ProcessingTransport.classify(error, cancelled: false) == .offline)
             try? write { db in
                 if unsent && result == nil {
@@ -404,6 +432,19 @@ final class ProfileSummaryService: @unchecked Sendable {
             }
             Self.log.error("Profile summary for \(id, privacy: .public) failed: \(String(describing: error), privacy: .public)")
             return false
+        }
+    }
+
+    private static func hostedFacts(_ db: Database, _ facts: [ProfileStore.Fact],
+                                    eligibility: HostedConversationEligibility) throws -> [ProfileStore.Fact] {
+        try facts.filter { fact in
+            if fact.author == .owner, fact.sources.isEmpty { return true }
+            guard !fact.sources.isEmpty else { return false }
+            return try fact.sources.allSatisfy { source in
+                guard try eligibility.includes(db, conversation: source.conversationID),
+                      let start = source.start, let segment = source.segmentID else { return false }
+                return try eligibility.safeSpan(db, start: start, end: source.end ?? start, segment: segment)
+            }
         }
     }
 

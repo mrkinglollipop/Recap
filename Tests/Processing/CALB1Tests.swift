@@ -754,6 +754,7 @@ final class CALB1Tests: XCTestCase {
         let after = try RecapDatabase(path: path)
         try after.queue.write { db in
             let migrationTail = [
+                "hosted-ask-exchanges",
                 "pendant-rest-tail",
                 "connector-recording-evidence",
                 "server-first-recap-incomplete-repair",
@@ -777,7 +778,7 @@ final class CALB1Tests: XCTestCase {
                 "calu2-calendar-place-and-all-day", "pph1-person-photos", "imp1-owner-importance",
                 "perf1-job-input-job-index", "org2-color-tags", "rule3-durable-defaults-marker",
                 "rule2-backed-up-rules", "vf1-voice-fill", "lcl2-cloud-retry-after-offline",
-                "srv2-enrollment-forget", "srv1-server-processing", "rn1-recap-version-rename",
+                "srv3-hosted-audio", "srv2-enrollment-forget", "srv1-server-processing", "rn1-recap-version-rename",
                 "cor1-transcript-corrections", "spk5-speaker-hold-job-span", "ctf1-cloud-failure-detail",
                 "spk4-diarization-failures-reset", "spk4-speaker-hold", "ce1-close-timing",
                 "ce0-boundary-observation", "loc6-place-business-checked", "ctxi1-reminders-completion-synced",

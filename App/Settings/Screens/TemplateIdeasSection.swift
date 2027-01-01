@@ -10,7 +10,11 @@ import SwiftUI
     /// `items` shows fixed ideas (render tests); a model without a database never refreshes them.
     init(database: RecapDatabase?, defaults: AccountSettings = .standard, drafter: TemplateIdeaDrafter? = nil, items: [TemplateIdea] = []) {
         self.database = database; self.defaults = defaults; self.items = items
-        self.drafter = drafter ?? database.map { TemplateIdeaDrafter(database: $0, defaults: defaults) }
+        self.drafter = drafter ?? database.map { db in
+            let personal = CloudTopicSummaryClient(defaults: defaults)
+            return TemplateIdeaDrafter(database: db, defaults: defaults,
+                                       client: HostedSummaryRouter.wrap(personal, database: db, defaults: defaults))
+        }
     }
     convenience init() { self.init(database: try? RecapStorage.shared.get().database) }
 
