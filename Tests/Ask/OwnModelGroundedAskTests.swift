@@ -10,7 +10,7 @@ final class OwnModelGroundedAskTests: XCTestCase {
         }
     }
 
-    private func service(_ fixture: AskToolFixture, client: OwnModelClient,
+    private func makeService(_ fixture: AskToolFixture, client: OwnModelClient,
                          supportsTools: Bool? = nil, nativeMetadata: Bool = false) throws -> AskService {
         let defaults = try AccountSettings(database: fixture.database)
         let selection = OwnModelSelection(defaults: defaults, items: FakeArchiveSecItems())
@@ -30,7 +30,7 @@ final class OwnModelGroundedAskTests: XCTestCase {
             XCTAssertTrue(String(decoding: body, as: UTF8.self).contains("Dan: deck banana plans"))
             return try Self.completion(#"{"answer":"Dan mentioned banana plans.","sources":[1]}"#)
         }
-        let service = try service(fixture, client: client, supportsTools: false)
+        let service = try makeService(fixture, client: client, supportsTools: false)
         let question = "What did Dan say about the deck banana plans?"
         let exchange = try service.start(question: question, scope: .everything, label: "")
         guard case .answered = await service.run(exchange, question: question, scope: .everything) else {
@@ -52,7 +52,7 @@ final class OwnModelGroundedAskTests: XCTestCase {
             XCTFail("A question with no candidates must not contact the model")
             throw OwnModelError.unreachable
         }
-        let service = try service(fixture, client: client)
+        let service = try makeService(fixture, client: client)
         let question = "Where is the chronometer from the Antarctic expedition?"
         let exchange = try service.start(question: question, scope: .everything, label: "")
         guard case .answered = await service.run(exchange, question: question, scope: .everything) else {
@@ -76,7 +76,7 @@ final class OwnModelGroundedAskTests: XCTestCase {
             XCTFail("The prepared evidence was forgotten before the chat request")
             return try Self.completion(#"{"answer":"The answer uses removed evidence.","sources":[1]}"#)
         }
-        let service = try service(fixture, client: client, nativeMetadata: true)
+        let service = try makeService(fixture, client: client, nativeMetadata: true)
         let question = "What did Dan say about banana plans?"
         let exchange = try service.start(question: question, scope: .everything, label: "")
         guard case .ownModelFailed(.privacyChanged) = await service.run(exchange, question: question, scope: .everything) else {
@@ -100,7 +100,7 @@ final class OwnModelGroundedAskTests: XCTestCase {
             }
             return try Self.completion(#"{"answer":"He mentioned the deck.","sources":[1]}"#)
         }
-        let service = try service(fixture, client: client)
+        let service = try makeService(fixture, client: client)
         let question = "What did Dan say about banana plans?"
         let first = try service.start(question: question, scope: .everything, label: "")
         guard case .answered = await service.run(first, question: question, scope: .everything) else {
@@ -123,7 +123,7 @@ final class OwnModelGroundedAskTests: XCTestCase {
             }
             return try Self.completion(#"{"answer":"This depended on the earlier transcript.","sources":[1]}"#)
         }
-        let service = try service(fixture, client: client)
+        let service = try makeService(fixture, client: client)
         let question = "What did Dan say about banana plans?"
         let exchange = try service.start(question: question, scope: .everything, label: "")
         guard case .ownModelFailed(.privacyChanged) = await service.run(exchange, question: question, scope: .everything) else {
@@ -145,7 +145,7 @@ final class OwnModelGroundedAskTests: XCTestCase {
             }
             return try Self.completion(#"{"answer":"Earlier answer marker.","sources":[1]}"#)
         }
-        let service = try service(fixture, client: client)
+        let service = try makeService(fixture, client: client)
         let question = "What did Dan say about banana plans?"
         let first = try service.start(question: question, scope: .everything, label: "")
         guard case .answered = await service.run(first, question: question, scope: .everything) else {
@@ -172,7 +172,7 @@ final class OwnModelGroundedAskTests: XCTestCase {
             }
             return try Self.completion(#"{"answer":"Dan mentioned banana plans.","sources":[1]}"#)
         }
-        let service = try service(fixture, client: client)
+        let service = try makeService(fixture, client: client)
         let question = "What did Dan say about banana plans?"
         let exchange = try service.start(question: question, scope: .everything, label: "")
         guard case .ownModelFailed(.privacyChanged) = await service.run(exchange, question: question, scope: .everything) else {
@@ -194,7 +194,7 @@ final class OwnModelGroundedAskTests: XCTestCase {
             }
             return try Self.completion(#"{"answer":"Dan mentioned banana plans.","sources":[1]}"#)
         }
-        let service = try service(fixture, client: client)
+        let service = try makeService(fixture, client: client)
         let question = "What did Dan say about banana plans?"
         let exchange = try service.start(question: question, scope: .everything, label: "")
         guard case .answered = await service.run(exchange, question: question, scope: .everything) else {
@@ -214,7 +214,7 @@ final class OwnModelGroundedAskTests: XCTestCase {
             XCTFail("A newly forgotten part of the passage must prevent inference")
             return try Self.completion(#"{"answer":"This must not be saved.","sources":[1]}"#)
         }
-        let service = try service(fixture, client: client)
+        let service = try makeService(fixture, client: client)
         let question = "What did Dan say about banana plans?"
         let exchange = try service.start(question: question, scope: .everything, label: "")
         guard case .ownModelFailed(.privacyChanged) = await service.run(exchange, question: question, scope: .everything) else {

@@ -620,27 +620,27 @@ fileprivate final class EvidenceLookup {
     /// pieces for that chunk; never slice text into a synthetic anchor.
     fileprivate func resolveHit(_ hit: KeywordSearch.Hit, queryTokens: Set<String>) throws -> [ResolvedEvidenceLine] {
         let raw = hit.anchor
-        if let exact = try resolveExact(segment: raw.segmentID, start: raw.startTime, end: raw.endTime, quote: raw.quote) {
+        if let exact = try resolveExact(segment: raw.segmentID, start: raw.start, end: raw.end, quote: raw.quote) {
             return [exact]
         }
-        guard let lane = try precheck(segment: raw.segmentID, start: raw.startTime, end: raw.endTime) else { return [] }
+        guard let lane = try precheck(segment: raw.segmentID, start: raw.start, end: raw.end) else { return [] }
         guard lane.importID == nil else { return [] }
-        if let owner = try pendantOwner(start: raw.startTime) {
+        if let owner = try pendantOwner(start: raw.start) {
             guard let meta = try conversationMeta(owner), meta.shown else { return [] }
         }
         guard let chunkID = try Int64.fetchOne(db, sql: """
             SELECT id FROM transcript_chunk
             WHERE segment_id=? AND CAST(round(start_time*1000) AS INTEGER)=?
               AND CAST(round(end_time*1000) AS INTEGER)=? AND text=? ORDER BY id LIMIT 1
-            """, arguments: [raw.segmentID, raw.startTime, raw.endTime, raw.quote]) else { return [] }
+            """, arguments: [raw.segmentID, raw.start, raw.end, raw.quote]) else { return [] }
 
-        let ownerID = try pendantOwner(start: raw.startTime)
+        let ownerID = try pendantOwner(start: raw.start)
         var conversationIDs: [Int64] = ownerID.map { [$0] } ?? []
         let rows = try Row.fetchAll(db, sql: """
             SELECT c.id FROM conversation c
             WHERE c.state!='merged' AND c.import_id IS NULL AND \(ConversationOperations.shownSQL)
               AND c.start_time>? AND c.start_time<? ORDER BY c.start_time,c.id LIMIT 4
-            """, arguments: [raw.startTime, raw.endTime])
+            """, arguments: [raw.start, raw.end])
         for row in rows {
             let id: Int64 = row["id"]
             if !conversationIDs.contains(id) { conversationIDs.append(id) }
