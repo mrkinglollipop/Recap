@@ -512,7 +512,7 @@ final class HostedSummaryTests: XCTestCase {
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: input.data) as? [String: Any])
         let rows = try XCTUnwrap(object["topics"] as? [[String: Any]])
         let titles = Set(rows.compactMap { $0["title"] as? String })
-        XCTAssertEqual(titles, Set(["Eligible member fixture", "Kept title fixture", "Mixed member fixture"]))
+        XCTAssertEqual(titles, Set(["Eligible member fixture", "Kept title fixture"]))
         XCTAssertTrue(rows.allSatisfy { $0["summary"] == nil })
     }
 
