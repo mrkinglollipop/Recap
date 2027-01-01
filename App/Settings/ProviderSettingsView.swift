@@ -118,7 +118,7 @@ struct ProviderSettingsView: View {
                 Label("Sign In", systemImage: "person.crop.circle").foregroundStyle(.secondary)
             }
         }
-        if hostedCloudSettings?.model.isEnrolled == true { Section { page(.hostedUsage, "Recap Cloud", .symbol("cloud"), value: hostedCloudSettings?.model.isActive == true ? "Free test" : "Off") } }
+        if hostedCloudSettings?.model.hasSettingsPage == true { Section { page(.hostedUsage, "Recap Cloud", .symbol("cloud"), value: hostedCloudSettings?.model.isActive == true ? "Free test" : "Off") } }
         Section { SettingsPendantRow(selected: isSelected(.pendant)).settingsRowBackground(selected: isSelected(.pendant)) }
         Section {
             page(.recordingRules, "Routines", .symbol("square.2.layers.3d"), value: rulesValue)
@@ -154,7 +154,7 @@ struct ProviderSettingsView: View {
     }
     private var searching: Bool { !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private var searchMatches: [SettingsSearchEntry] {
-        SettingsSearchEntry.all(family: RecapSharingModel.shared != nil, hosted: hostedCloudSettings?.model.isEnrolled == true).filter { $0.matches(query) }
+        SettingsSearchEntry.all(family: RecapSharingModel.shared != nil, hosted: hostedCloudSettings?.model.hasSettingsPage == true).filter { $0.matches(query) }
     }
     @ViewBuilder private var searchResults: some View {
         Section {

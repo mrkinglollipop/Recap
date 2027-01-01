@@ -178,6 +178,7 @@ class Config:
     apple_threads: int = APPLE_THREADS
     # MCP2a: public origin, never inferred from a request's Host or forwarded headers.
     oauth_issuer: str = 'http://localhost:8850'
+    public_url: str = ''
     apple_web_services_id: str = ''
     oauth_access_ms: int = 15 * MINUTE_MS
     oauth_refresh_ms: int = 90 * DAY_MS
@@ -275,6 +276,7 @@ class Config:
             raise SystemExit('RECAP_PORT must be a port number.')
         settings = dict(data_dir=Path(env['RECAP_DATA_DIR']), host=env.get('RECAP_HOST') or DEFAULT_HOST, port=int(port),
                         oauth_issuer=env.get('RECAP_OAUTH_ISSUER') or 'http://localhost:8850',
+                        public_url=env.get('RECAP_PUBLIC_URL') or '',
                         apple_web_services_id=env.get('RECAP_APPLE_WEB_SERVICES_ID') or '')
         if env.get('RECAP_MIRROR_KEY_FILE'):
             settings['mirror_key_file'] = Path(env['RECAP_MIRROR_KEY_FILE'])

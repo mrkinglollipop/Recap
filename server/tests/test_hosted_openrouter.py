@@ -11,7 +11,7 @@ from recap_server import db, hosted_invites, hosted_jobs, hosted_provider
 from test_processing_store import master_harness
 
 ENDPOINT = 'https://openrouter.ai/api/v1/chat/completions'
-HOSTS = ('relace/fp8/us', 'doubleword/fp8/us', 'fireworks/us')
+HOSTS = ('doubleword/fp8/us', 'relace/fp8/us', 'fireworks/us')
 MODEL = 'deepseek/deepseek-v4.1-flash-1214'
 KEY = 'synthetic-openrouter-key'
 REQUEST = {'messages': [{'role': 'user', 'content': 'fixture question'}], 'max_tokens': 100}
@@ -137,7 +137,7 @@ def test_provider_list_setting_is_ordered_validated_and_required_for_openrouter(
 
     env = {'RECAP_DATA_DIR': '/synthetic/data'}
     assert Config.from_env(env).hosted_providers == ()
-    listed = Config.from_env({**env, 'RECAP_HOSTED_PROVIDERS': ' relace/fp8/us , doubleword/fp8/us,fireworks/us '})
+    listed = Config.from_env({**env, 'RECAP_HOSTED_PROVIDERS': ' doubleword/fp8/us , relace/fp8/us,fireworks/us '})
     assert listed.hosted_providers == HOSTS
     for bad in ('relace/fp8/us,relace/fp8/us', 'bad host', 'UPPER/case', 'relace/fp8/us,',
                 ','.join(f'host-{i}/us' for i in range(17))):
@@ -158,6 +158,78 @@ def test_openrouter_without_allowed_hosts_stays_off_and_direct_route_still_works
     upstream = hosted_provider.configured(direct.config)
     assert upstream is not None and upstream.openrouter is False
     assert upstream.provider_routing() == {}
+
+
+@pytest.mark.parametrize('providers', [
+    ('fireworks',), ('relace/fp8',), ('relace/fp8/eu',), ('fireworks/eu',), ('fireworks/us/priority',),
+])
+def test_openrouter_rejects_provider_slugs_without_us_suffix_but_direct_route_keeps_them(openrouter, providers):
+    from recap_server import hosted_provider
+
+    openrouter_route = openrouter(provider_list=providers)
+    assert hosted_provider.configured(openrouter_route.config) is None
+    direct = openrouter(provider_list=providers, endpoint='https://provider.example/v1/chat/completions')
+    upstream = hosted_provider.configured(direct.config)
+    assert upstream is not None and upstream.openrouter is False
+    assert upstream.provider_routing() == {}
+
+
+@pytest.mark.parametrize('endpoint', [
+    'https://openrouter.ai./api/v1/chat/completions',
+    'https://us.openrouter.ai./api/v1/chat/completions',
+])
+def test_openrouter_detection_ignores_dns_root_dot_without_restricting_direct_https(openrouter, endpoint):
+    from recap_server import hosted_provider
+
+    no_hosts = openrouter(provider_list=(), endpoint=endpoint)
+    assert hosted_provider.configured(no_hosts.config) is None
+    non_us = openrouter(provider_list=('fireworks/eu',), endpoint=endpoint)
+    assert hosted_provider.configured(non_us.config) is None
+    routed = openrouter(provider_list=HOSTS, endpoint=endpoint)
+    upstream = hosted_provider.configured(routed.config)
+    assert upstream is not None and upstream.openrouter is True
+    assert upstream.provider_routing()['provider']['order'] == list(HOSTS)
+    direct = openrouter(provider_list=(), endpoint='https://provider.example./v1/chat/completions')
+    direct_upstream = hosted_provider.configured(direct.config)
+    assert direct_upstream is not None and direct_upstream.openrouter is False
+    assert direct_upstream.provider_routing() == {}
+
+
+def test_openrouter_max_price_reflects_configured_prices_and_requires_parameters(openrouter):
+    from recap_server import hosted_provider
+
+    h = openrouter(hosted_input_per_million=1_250_000, hosted_output_per_million=3_500_000)
+    upstream = hosted_provider.configured(h.config)
+    provider = upstream.provider_routing()['provider']
+    assert provider['max_price'] == {'prompt': 1.25, 'completion': 3.5}
+    assert provider['require_parameters'] is True
+
+
+def test_direct_https_wire_request_is_unchanged(openrouter):
+    from recap_server import hosted_provider
+
+    h = openrouter(provider_list=('relace/fp8',), endpoint='https://provider.example/v1/chat/completions')
+    upstream = hosted_provider.configured(h.config)
+    assert upstream is not None and upstream.openrouter is False
+    body, _, _ = hosted_provider.prepare(REQUEST, hosted_provider.limits_for(h.config)['recap'])
+    captured = []
+
+    def fake(request):
+        captured.append(json.loads(request.content))
+        return _sse_response([
+            _chunk({'role': 'assistant', 'content': '{"ok":true}'}),
+            _chunk({}, 'stop'),
+            _usage_chunk(10, 5, finish='stop'),
+            DONE,
+        ])
+
+    reply = hosted_provider.send(upstream, body, kind='recap', transport=httpx.MockTransport(fake))
+    assert reply.content == '{"ok":true}'
+    assert captured[0] == {
+        'model': MODEL, 'reasoning_effort': 'high', 'stream': True,
+        'stream_options': {'include_usage': True},
+        'messages': REQUEST['messages'], 'max_tokens': 131072,
+    }
 
 
 @pytest.mark.parametrize('response_format', [
@@ -196,13 +268,15 @@ def test_openrouter_wire_pins_hosts_zdr_and_denied_collection_and_settles_report
         assert _get(client, owner, job, '/result/1').json()['choices'][0]['message']['content'] == '{"ok":true}'
         assert client.post(f'{ROOT}/{job}/ack', headers=owner.headers, json={'outcome': 'applied'}).status_code == 204
     assert captured[0]['model'] == MODEL
-    assert captured[0]['reasoning_effort'] == 'high'
+    assert captured[0]['reasoning'] == {'effort': 'high'}
+    assert not {'reasoning_effort', 'stream_options'} & captured[0].keys()
     assert captured[0]['stream'] is True
     assert captured[0]['max_tokens'] == 131072
     assert captured[0]['response_format'] == response_format
     assert captured[0]['provider'] == {
         'order': list(HOSTS), 'only': list(HOSTS), 'allow_fallbacks': False,
-        'zdr': True, 'data_collection': 'deny',
+        'zdr': True, 'data_collection': 'deny', 'require_parameters': True,
+        'max_price': {'prompt': 0.1875, 'completion': 0.75},
     }
     # Reported usage.cost (0.0001234 credits) rounds up to 124 microusd, not the token estimate.
     assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(124, 0)]
@@ -343,9 +417,11 @@ def test_openrouter_ask_streaming_tools_and_reported_cost(openrouter, monkeypatc
     for body in captured:
         assert body['provider'] == {
             'order': list(HOSTS), 'only': list(HOSTS), 'allow_fallbacks': False,
-            'zdr': True, 'data_collection': 'deny',
+            'zdr': True, 'data_collection': 'deny', 'require_parameters': True,
+            'max_price': {'prompt': 0.1875, 'completion': 0.75},
         }
-        assert body['reasoning_effort'] == 'low'
+        assert body['reasoning'] == {'effort': 'low'}
+        assert not {'reasoning_effort', 'stream_options'} & body.keys()
         assert body['stream'] is True
         assert body['tools'] == tools
         assert body['max_tokens'] == 32768

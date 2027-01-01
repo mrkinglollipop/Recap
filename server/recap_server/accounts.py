@@ -30,7 +30,7 @@ def new_account_row(conn, *, now_ms):
     return account_id
 
 
-def sign_in_with_apple(conn, identity, raw_nonce, device_label, *, now_ms, config, invite_code=None):
+def sign_in_with_apple(conn, identity, raw_nonce, device_label, *, now_ms, config, invite_code=None, expected_account_id=None):
     """Takes the sign-in nonce (401 apple-refused when it is not live), then finds the account by the token's `sub` or
     creates it, and starts an `apple` session.
 
@@ -46,6 +46,11 @@ def sign_in_with_apple(conn, identity, raw_nonce, device_label, *, now_ms, confi
         raise apple_refused(401)
     row = conn.execute('SELECT account_id, revoked_at FROM apple_identity WHERE sub = ?', (identity.sub,)).fetchone()
     has_invite = config.hosted_enabled and invite_code is not None
+    if expected_account_id is not None:
+        if not has_invite:
+            raise Failure(401, 'invite-invalid')
+        if row is None or row[0] != expected_account_id:
+            raise Failure(409, 'different-account')
     if row is None and not config.new_apple_accounts and not has_invite:
         raise apple_signups_closed()
     enroll = has_invite and (row is None or hosted_invites.enrolled_at(conn, row[0]) is None)

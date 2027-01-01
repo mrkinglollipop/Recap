@@ -58,6 +58,12 @@ struct HostedCloudUsageScreen: View {
     @State private var window: UIWindow?
     @State private var confirmLeave = false
     @State private var confirmDeletion = false
+    @State private var invitation: InvitationPresentation?
+
+    private struct InvitationPresentation: Identifiable {
+        let id = UUID()
+        let view: HostedInvitationView
+    }
 
     var body: some View {
         List {
@@ -68,55 +74,17 @@ struct HostedCloudUsageScreen: View {
                 }
                 .padding(.horizontal, 16).listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
             }
-            switch model.state {
-            case .loading:
-                Section("This Month") { RecapRows { ProgressView("Loading usage…") } }
-            case .unavailable:
-                Section("This Month") {
-                    RecapRows {
-                        VStack(alignment: .leading, spacing: RecapSpacing.xSmall) {
-                            Text("Couldn’t load usage")
-                            Text("Recording still works.").font(.subheadline).foregroundStyle(.recapQuiet)
-                        }
-                        Button("Try Again") { Task { await model.refresh() } }
-                    }
-                }
-            case .signedOut:
-                Section("This Month") {
-                    RecapRows {
-                        VStack(alignment: .leading, spacing: RecapSpacing.xSmall) {
-                            Text("Sign in again")
-                            Text("Recap Cloud is paused until you sign in again on this iPhone.")
-                                .font(.subheadline).foregroundStyle(.recapQuiet)
-                        }
-                        Button("Check Again") { Task { await model.refresh() } }
-                    }
-                }
-            case .ready(let usage):
-                month(usage)
-                if let notice = HostedCloudUsageNotice.make(from: usage) {
-                    Section { HostedCloudLimitNotice(notice: notice).listRowBackground(Color.clear) }
-                }
-            }
-            if let changeSetup {
-                Section {
-                    RecapRows {
-                        Button(action: changeSetup) {
-                            HStack {
-                                Text("Change Setup")
-                                Spacer()
-                                Image(systemName: "chevron.right").font(.footnote).accessibilityHidden(true)
-                            }
-                            .frame(minHeight: RecapStyle.minimumTapTarget)
-                        }
-                    }
-                }
-            }
             if let cloud = hostedContext?.model {
+                HostedCloudUnlessDeleted(cloud: cloud) { usageAndSetup }
                 HostedCloudManagementSection(cloud: cloud, window: window,
-                                             confirmLeave: $confirmLeave, confirmDeletion: $confirmDeletion)
+                                             confirmLeave: $confirmLeave, confirmDeletion: $confirmDeletion,
+                                             turnOn: { present(cloud.turnOnInvitation()) },
+                                             enterInvitation: { present(cloud.invitation()) })
+            } else {
+                usageAndSetup
             }
-        }.background(WindowAnchor { window = $0 }.frame(width: 0, height: 0).accessibilityHidden(true))
+        }.sheet(item: $invitation) { $0.view }
+        .background(WindowAnchor { window = $0 }.frame(width: 0, height: 0).accessibilityHidden(true))
         .listStyle(.insetGrouped).recapGroupedList()
         .navigationTitle("Recap Cloud").navigationBarTitleDisplayMode(.inline)
         .task { if model.state == .loading { await model.refresh() } }
@@ -142,6 +110,58 @@ struct HostedCloudUsageScreen: View {
         } message: {
             Text("This deletes what Recap Cloud stored on its server. Your recordings, recaps, account and saved keys on this iPhone stay. You’ll confirm with Apple first.")
         }
+    }
+
+    @ViewBuilder private var usageAndSetup: some View {
+        switch model.state {
+        case .loading:
+            Section("This Month") { RecapRows { ProgressView("Loading usage…") } }
+        case .unavailable:
+            Section("This Month") {
+                RecapRows {
+                    VStack(alignment: .leading, spacing: RecapSpacing.xSmall) {
+                        Text("Couldn’t load usage")
+                        Text("Recording still works.").font(.subheadline).foregroundStyle(.recapQuiet)
+                    }
+                    Button("Try Again") { Task { await model.refresh() } }
+                }
+            }
+        case .signedOut:
+            Section("This Month") {
+                RecapRows {
+                    VStack(alignment: .leading, spacing: RecapSpacing.xSmall) {
+                        Text("Sign in again")
+                        Text("Recap Cloud is paused until you sign in again on this iPhone.")
+                            .font(.subheadline).foregroundStyle(.recapQuiet)
+                    }
+                    Button("Check Again") { Task { await model.refresh() } }
+                }
+            }
+        case .ready(let usage):
+            month(usage)
+            if let notice = HostedCloudUsageNotice.make(from: usage) {
+                Section { HostedCloudLimitNotice(notice: notice).listRowBackground(Color.clear) }
+            }
+        }
+        if let changeSetup {
+            Section {
+                RecapRows {
+                    Button(action: changeSetup) {
+                        HStack {
+                            Text("Change Setup")
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.footnote).accessibilityHidden(true)
+                        }
+                        .frame(minHeight: RecapStyle.minimumTapTarget)
+                    }
+                }
+            }
+        }
+    }
+
+    private func present(_ view: HostedInvitationView?) {
+        guard let view else { return }
+        invitation = InvitationPresentation(view: view)
     }
 
     private func month(_ usage: HostedCloudUsage) -> some View {
@@ -170,16 +190,29 @@ struct HostedCloudUsageScreen: View {
     }
 }
 
+/// A completed deletion has neither a current allowance nor a setup to leave.
+private struct HostedCloudUnlessDeleted<Content: View>: View {
+    @ObservedObject var cloud: HostedCloudModel
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if !cloud.hasDeletedEnrollment { content() }
+    }
+}
+
 /// Management lives with usage so leaving and erasure stay visibly separate from ordinary account deletion.
 private struct HostedCloudManagementSection: View {
     @ObservedObject var cloud: HostedCloudModel
     let window: UIWindow?
     @Binding var confirmLeave: Bool
     @Binding var confirmDeletion: Bool
+    let turnOn: () -> Void
+    let enterInvitation: () -> Void
     @ObservedObject private var deletion: HostedDeletionModel
 
-    init(cloud: HostedCloudModel, window: UIWindow?, confirmLeave: Binding<Bool>, confirmDeletion: Binding<Bool>) {
-        self.cloud = cloud; self.window = window
+    init(cloud: HostedCloudModel, window: UIWindow?, confirmLeave: Binding<Bool>, confirmDeletion: Binding<Bool>,
+         turnOn: @escaping () -> Void, enterInvitation: @escaping () -> Void) {
+        self.cloud = cloud; self.window = window; self.turnOn = turnOn; self.enterInvitation = enterInvitation
         _confirmLeave = confirmLeave; _confirmDeletion = confirmDeletion
         _deletion = ObservedObject(wrappedValue: cloud.deletion)
     }
@@ -196,6 +229,10 @@ private struct HostedCloudManagementSection: View {
                                 .font(.subheadline).foregroundStyle(.recapQuiet)
                         }
                         status
+                        if case .deleted = deletion.phase, cloud.hasDeletedEnrollment {
+                            Button("Have an invitation?", action: enterInvitation)
+                                .frame(minHeight: RecapStyle.minimumTapTarget)
+                        }
                     }
                 } header: { Text("Recap Cloud").textCase(nil) }
                 if cloud.isEnrolled, deletion.phase == .idle || isFailure {
@@ -205,6 +242,9 @@ private struct HostedCloudManagementSection: View {
                                 .frame(minHeight: RecapStyle.minimumTapTarget)
                             if cloud.isActive {
                                 Button("Leave Recap Cloud") { confirmLeave = true }
+                                    .frame(minHeight: RecapStyle.minimumTapTarget)
+                            } else if deletion.phase == .idle {
+                                Button("Turn Recap Cloud Back On", action: turnOn)
                                     .frame(minHeight: RecapStyle.minimumTapTarget)
                             }
                         }
@@ -247,6 +287,8 @@ private struct HostedCloudManagementSection: View {
             VStack(alignment: .leading, spacing: RecapSpacing.xSmall) {
                 Label("Hosted data deleted", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
                 Text("Your recordings, recaps, account and saved keys on this iPhone stay.")
+                    .font(.subheadline).foregroundStyle(.recapQuiet)
+                Text("A new invitation is needed to use Recap Cloud again.")
                     .font(.subheadline).foregroundStyle(.recapQuiet)
             }.accessibilityElement(children: .combine)
         case .expired:

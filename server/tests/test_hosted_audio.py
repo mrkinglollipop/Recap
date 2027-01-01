@@ -1,11 +1,12 @@
 """Hosted audio allowance counts decoded retained speech, pauses intact jobs, and leaves ordinary processing alone."""
 from contextlib import contextmanager
 
-from processing_helpers import T_START, uid, upload
+from processing_helpers import T_START, headers, uid, upload
 from processing_helpers import harness as processing_harness
 from recap_server import db, hosted_delete, hosted_invites, tokens
 from recap_server.config import DAY_MS
 from test_processing_end_to_end import FRAMES, World, capture, run_job
+from test_processing_hosted_scope import MARK, marked_upload, mheaders
 
 
 def _enroll(person, h):
@@ -20,21 +21,35 @@ def _storage(h, person):
     return row[0] if row and row[0] else person.account_id
 
 
+class HostedWorld(World):
+    def get(self, person, path, *, hosted=True):
+        return self.client.get('/v1/processing' + path, headers=(mheaders if hosted else headers)(person))
+
+    def post(self, person, path, body):
+        return self.client.post('/v1/processing' + path, json=body, headers=mheaders(person))
+
+    def feed(self, person, after=0, *, hosted=True):
+        answer = self.get(person, f'/jobs?after={after}', hosted=hosted)
+        assert answer.status_code == 200, answer.text
+        return {j['job_id']: j for j in answer.json()['jobs']}
+
+
 @contextmanager
 def _world(tmp_path, **overrides):
     """World with its own TestClient and configurable hosted settings."""
     base = {'hosted_enabled': True, 'hosted_budget_microusd': 1_000_000, 'hosted_audio_limit_ms': 15_000}
     base.update(overrides)
-    world = World(tmp_path, None, **base)
+    world = HostedWorld(tmp_path, None, **base)
     with world.h.client() as client:
         world.client = client
         yield world
 
 
-def _capture_job(world, person):
+def _capture_job(world, person, *, hosted=True):
     segment = uid()
     data = capture()
-    job = upload(world.client, person, segment, data, end_ms=T_START + FRAMES * 20)['job']['job_id']
+    send = marked_upload if hosted else upload
+    job = send(world.client, person, segment, data, end_ms=T_START + FRAMES * 20)['job']['job_id']
     return segment, data, job
 
 
@@ -46,11 +61,13 @@ def test_admit_job_counts_once_checks_quota_and_too_long(tmp_path):
     person = h.account()
     _enroll(person, h)
     with db.transaction(h.config.database_path) as conn:
-        assert admit_job(conn, h.config, person.account_id, 'job-one', 300, h.clock.now_ms()) is None
-        assert admit_job(conn, h.config, person.account_id, 'job-one', 300, h.clock.now_ms()) is None
-        assert admit_job(conn, h.config, person.account_id, 'job-two', 300, h.clock.now_ms()) == {
+        scope = hosted_delete.storage_account(conn, person.account_id, now_ms=h.clock.now_ms())
+    with db.transaction(h.config.database_path) as conn:
+        assert admit_job(conn, h.config, scope, 'job-one', 300, h.clock.now_ms()) is None
+        assert admit_job(conn, h.config, scope, 'job-one', 300, h.clock.now_ms()) is None
+        assert admit_job(conn, h.config, scope, 'job-two', 300, h.clock.now_ms()) == {
             'error': 'quota-exceeded', 'reset_at_ms': h.rows('SELECT enrolled_at FROM hosted_enrollment')[0][0] + 30 * DAY_MS}
-        assert admit_job(conn, h.config, person.account_id, 'job-too-long', 501, h.clock.now_ms()) == 'audio-too-long'
+        assert admit_job(conn, h.config, scope, 'job-too-long', 501, h.clock.now_ms()) == 'audio-too-long'
     assert h.rows("SELECT state,units FROM hosted_usage_reservation WHERE feature='audio'") == [('received', 300)]
     assert h.rows("SELECT spent_microusd,reserved_microusd FROM hosted_spend_total") == [(0, 0)]
     ordinary = h.account()
@@ -77,7 +94,7 @@ def test_worker_charges_decoded_speech_keeps_audio_and_pauses_for_quota(tmp_path
         start = int.from_bytes(data[11:19], 'little')
         second_data = capture(start=start)
         # Same retained speech would exceed the 15 s allowance (about 9.18 s each).
-        second_job = upload(world.client, person, second_segment, second_data,
+        second_job = marked_upload(world.client, person, second_segment, second_data,
                             end_ms=start + FRAMES * 20)['job']['job_id']
         run_job(world, expect='hosted-pause')
         receipt = world.feed(person)[second_job]
@@ -142,9 +159,9 @@ def test_hosted_deletion_erases_hosted_audio_but_keeps_ordinary_processing(tmp_p
     with _world(tmp_path) as world:
         h = world.h
         person = h.account()
-        ordinary_segment, ordinary_data, ordinary_job = _capture_job(world, person)
+        ordinary_segment, ordinary_data, ordinary_job = _capture_job(world, person, hosted=False)
         run_job(world)
-        assert world.feed(person)[ordinary_job]['state'] == 'done'
+        assert world.feed(person, hosted=False)[ordinary_job]['state'] == 'done'
         assert h.rows("SELECT count(*) FROM hosted_usage_reservation WHERE feature='audio'") == [(0,)]
 
         _enroll(person, h)
@@ -157,7 +174,7 @@ def test_hosted_deletion_erases_hosted_audio_but_keeps_ordinary_processing(tmp_p
         assert h.rows('SELECT state FROM hosted_usage_reservation WHERE operation_id=?', (hosted_job_id,)) == [('received',)]
         from test_processing_voices import document, put, sample, span, vector
         face = document([sample('1', vector(0), turn=span(hosted_segment, T_START, T_START + 1000))])
-        assert put(world.client, person, '12', face).status_code == 200
+        assert put(world.client, person, '12', face, **MARK).status_code == 200
         assert h.rows('SELECT count(*) FROM processing_voice_profile WHERE account_id=?', (scope,)) == [(1,)]
         assert h.rows('SELECT count(*) FROM processing_voice_profile WHERE account_id=?',
                       (person.account_id,)) == [(0,)]
@@ -188,46 +205,48 @@ def test_cloud_audio_reserves_configured_ceiling_and_settles_reported_cost(tmp_p
     person = h.account()
     _enroll(person, h)
     with db.transaction(h.config.database_path) as conn:
-        assert admit_job(conn, h.config, person.account_id, 'cloud-one', 10_000, h.clock.now_ms(),
+        scope = hosted_delete.storage_account(conn, person.account_id, now_ms=h.clock.now_ms())
+    with db.transaction(h.config.database_path) as conn:
+        assert admit_job(conn, h.config, scope, 'cloud-one', 10_000, h.clock.now_ms(),
                          cloud=True) == 0
     assert h.rows("SELECT state FROM hosted_usage_reservation WHERE operation_id='cloud-one'") == [('received',)]
     assert h.rows('SELECT ceiling_microusd,cost_microusd FROM hosted_spend_reservation '
                   "WHERE operation_id='cloud-one'") == [(200_000, None)]
     assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(0, 200_000)]
     with db.transaction(h.config.database_path) as conn:
-        settle_job_cost(conn, person.account_id, 'cloud-one', 0, None)
+        settle_job_cost(conn, scope, 'cloud-one', 0, None)
     assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(0, 200_000)]
     with db.transaction(h.config.database_path) as conn:
-        settle_job_cost(conn, person.account_id, 'cloud-one', 0, 100)
-        settle_job_cost(conn, person.account_id, 'cloud-one', 0, 999)
+        settle_job_cost(conn, scope, 'cloud-one', 0, 100)
+        settle_job_cost(conn, scope, 'cloud-one', 0, 999)
     assert h.rows("SELECT cost_microusd FROM hosted_spend_reservation WHERE operation_id='cloud-one'") == [(100,)]
     assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(100, 0)]
 
     # Quiet audio is billed at the full dispatched span duration, not just measured sound.
     with db.transaction(h.config.database_path) as conn:
-        assert admit_job(conn, h.config, person.account_id, 'cloud-quiet', 1, h.clock.now_ms(),
+        assert admit_job(conn, h.config, scope, 'cloud-quiet', 1, h.clock.now_ms(),
                          cloud=True, dispatched_ms=15_000) == 0
     assert h.rows('SELECT ceiling_microusd,cost_microusd FROM hosted_spend_reservation '
                   "WHERE operation_id='cloud-quiet'") == [(300_000, None)]
     with db.transaction(h.config.database_path) as conn:
-        settle_job_cost(conn, person.account_id, 'cloud-quiet', 0, 0)
+        settle_job_cost(conn, scope, 'cloud-quiet', 0, 0)
 
     # A retried cloud call checks operator stops and reserves a fresh spending part.
     with db.transaction(h.config.database_path) as conn:
         conn.execute('UPDATE hosted_spend_total SET spent_microusd=1000000 WHERE one=1')
     with db.transaction(h.config.database_path) as conn:
-        assert admit_job(conn, h.config, person.account_id, 'cloud-one', 10_000, h.clock.now_ms(),
+        assert admit_job(conn, h.config, scope, 'cloud-one', 10_000, h.clock.now_ms(),
                          cloud=True, dispatched_ms=5_000) == {'error': 'spending-paused', 'reset_at_ms': None}
     with db.transaction(h.config.database_path) as conn:
         conn.execute('UPDATE hosted_spend_total SET spent_microusd=100 WHERE one=1')
     with db.transaction(h.config.database_path) as conn:
-        assert admit_job(conn, h.config, person.account_id, 'cloud-one', 10_000, h.clock.now_ms(),
+        assert admit_job(conn, h.config, scope, 'cloud-one', 10_000, h.clock.now_ms(),
                          cloud=True, dispatched_ms=5_000) == 1
     assert h.rows('SELECT ceiling_microusd,cost_microusd FROM hosted_spend_reservation '
                   "WHERE operation_id='cloud-one' ORDER BY part") == [(200_000, 100), (100_000, None)]
     assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(100, 100_000)]
     with db.transaction(h.config.database_path) as conn:
-        settle_job_cost(conn, person.account_id, 'cloud-one', 1, 150)
+        settle_job_cost(conn, scope, 'cloud-one', 1, 150)
     assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(250, 0)]
     assert h.rows("SELECT count(*) FROM hosted_usage_reservation WHERE operation_id='cloud-one'") == [(1,)]
 
@@ -237,7 +256,8 @@ def test_cloud_audio_reserves_configured_ceiling_and_settles_reported_cost(tmp_p
     other = bare.account()
     _enroll(other, bare)
     with db.transaction(bare.config.database_path) as conn:
-        assert admit_job(conn, bare.config, other.account_id, 'cloud-no-rate', 10_000,
+        other_scope = hosted_delete.storage_account(conn, other.account_id, now_ms=bare.clock.now_ms())
+        assert admit_job(conn, bare.config, other_scope, 'cloud-no-rate', 10_000,
                          bare.clock.now_ms(), cloud=True) == {'error': 'spending-paused', 'reset_at_ms': None}
     assert bare.rows('SELECT count(*) FROM hosted_usage_reservation') == [(0,)]
 
@@ -288,14 +308,15 @@ def test_hosted_audio_never_reaches_cloud_asr_but_ordinary_cloud_speech_is_uncha
         assert h.rows('SELECT coalesce(sum(ceiling_microusd), 0), coalesce(sum(cost_microusd), 0) '
                       'FROM hosted_spend_reservation') == [(0, 0)]
 
-        ordinary = h.account()
-        ordinary_segment, ordinary_data, ordinary_job = _capture_job(world, ordinary)
+        ordinary = person  # Enrollment must not change the same identity's unmarked worker path.
+        ordinary_segment, ordinary_data, ordinary_job = _capture_job(world, ordinary, hosted=False)
         assert run_with_cloud_enabled(world, ordinary, provider, local) == 'done'
-        assert world.feed(ordinary)[ordinary_job]['state'] == 'done'
+        assert world.feed(ordinary, hosted=False)[ordinary_job]['state'] == 'done'
         assert provider.sent, 'ordinary account cloud speech is unchanged'
         assert world.audio(ordinary.account_id, ordinary_segment) == ordinary_data
-        body = world.get(ordinary, f'/jobs/{ordinary_job}/result').json()
+        body = world.get(ordinary, f'/jobs/{ordinary_job}/result', hosted=False).json()
         assert body['stt']['model'] == cloud_asr.DEFAULT_MODEL
+        assert h.rows('SELECT units FROM hosted_usage_reservation WHERE operation_id=?', (ordinary_job,)) == []
 
     unpriced = tmp_path / 'unpriced'
     unpriced.mkdir()
@@ -394,7 +415,7 @@ def test_hosted_processing_wake_routes_to_sign_in_account(tmp_path):
     person = h.account()
     _enroll(person, h)
     with db.transaction(h.config.database_path) as conn:
-        scope = hosted_delete.processing_account(conn, person.account_id, now_ms=h.clock.now_ms())
+        scope = hosted_delete.storage_account(conn, person.account_id, now_ms=h.clock.now_ms())
         assert wake.enqueue(conn, scope, h.clock.now_ms())
     sent = []
     ctx = h.app.state.context
@@ -407,7 +428,7 @@ def test_hosted_processing_wake_routes_to_sign_in_account(tmp_path):
     assert counts['sent'] == 1 and sent == [person.account_id]
     assert h.rows('SELECT count(*) FROM processing_wake WHERE account_id=? AND sent>0', (scope,)) == [(1,)]
 
-def test_hosted_processing_scope_preserves_job_feed_cursor(tmp_path):
+def test_hosted_feed_cursor_starts_independently_of_ordinary(tmp_path):
     with _world(tmp_path) as world:
         h = world.h
         person = h.account()
@@ -417,19 +438,20 @@ def test_hosted_processing_scope_preserves_job_feed_cursor(tmp_path):
         _enroll(person, h)
         segment, data, job = _capture_job(world, person)
         run_job(world)
-        assert world.feed(person, after=50)[job]['state'] == 'done'
+        assert world.feed(person, after=50) == {}
+        assert world.feed(person)[job]['state'] == 'done'
         assert world.audio(_storage(h, person), segment) == data
 
+
 def test_hosted_scope_keeps_forgets_mirror_audio_and_search_policy_connected(tmp_path):
-    from processing_helpers import headers
     from recap_server import semantic_search, server_audio
 
     with _world(tmp_path) as world:
         h = world.h
         person = h.account()
-        ordinary_segment, _ordinary_data, ordinary_job = _capture_job(world, person)
+        ordinary_segment, _ordinary_data, ordinary_job = _capture_job(world, person, hosted=False)
         run_job(world)
-        assert world.feed(person)[ordinary_job]['state'] == 'done'
+        assert world.feed(person, hosted=False)[ordinary_job]['state'] == 'done'
         _enroll(person, h)
         hosted_segment, _hosted_data, hosted_job = _capture_job(world, person)
         run_job(world)
@@ -462,22 +484,22 @@ def test_pre_enrollment_processing_jobs_stay_reachable_after_enrollment(tmp_path
     with _world(tmp_path, hosted_audio_limit_ms=60_000) as world:
         h = world.h
         person = h.account()
-        segment, data, job = _capture_job(world, person)
+        segment, data, job = _capture_job(world, person, hosted=False)
         _enroll(person, h)
-        assert job in world.feed(person)
+        assert job in world.feed(person, hosted=False)
         run_job(world)
-        answer = world.get(person, f'/jobs/{job}/result')
+        answer = world.get(person, f'/jobs/{job}/result', hosted=False)
         assert answer.status_code == 200, answer.text
         assert answer.json()['segment_uid'] == segment
         assert world.audio(person.account_id, segment) == data
 
 
-def test_hosted_deletion_keeps_original_feed_after_hosted_cursor(tmp_path):
+def test_hosted_deletion_does_not_change_ordinary_feed_cursor(tmp_path):
     with _world(tmp_path, hosted_audio_limit_ms=60_000) as world:
         h = world.h
         person = h.account()
         _enroll(person, h)
-        _segment, _data, hosted_job = _capture_job(world, person)
+        _segment, _data, _job = _capture_job(world, person)
         run_job(world)
         scope = _storage(h, person)
         hosted_cursor = h.rows('SELECT max(seq) FROM processing_job_event WHERE account_id=?', (scope,))[0][0]
@@ -486,19 +508,19 @@ def test_hosted_deletion_keeps_original_feed_after_hosted_cursor(tmp_path):
             from recap_server import hosted_delete
             hosted_delete._accept(conn, person.session_id, person.account_id, receipt, now_ms=h.clock.now_ms())
         assert h.rows("SELECT count(*) FROM processing_job_event WHERE account_id=? AND seq=? AND state='boundary'",
-                      (person.account_id, hosted_cursor)) == [(1,)]
-        _segment2, _data2, ordinary_job = _capture_job(world, person)
+                      (person.account_id, hosted_cursor)) == [(0,)]
+        _segment2, _data2, ordinary_job = _capture_job(world, person, hosted=False)
         run_job(world)
-        assert world.feed(person, after=hosted_cursor)[ordinary_job]['state'] == 'done'
+        assert world.feed(person, hosted=False)[ordinary_job]['state'] == 'done'
 
 
 def test_existing_forget_tombstone_blocks_stale_upload_after_enrollment(tmp_path):
-    from processing_helpers import begin, headers, manifest
+    from processing_helpers import begin, manifest
 
     with _world(tmp_path, hosted_audio_limit_ms=60_000) as world:
         h = world.h
         person = h.account()
-        segment, data, _job = _capture_job(world, person)
+        segment, data, _job = _capture_job(world, person, hosted=False)
         forgotten = world.client.post('/v1/processing/forgets', headers=headers(person), json={'forgets': [
             {'forget_id': 'fr-before', 'segment_uid': segment,
              'start_ms': T_START, 'end_ms': T_START + FRAMES * 20}]})
@@ -508,8 +530,7 @@ def test_existing_forget_tombstone_blocks_stale_upload_after_enrollment(tmp_path
         stale = begin(world.client, person, segment, manifest(data, end_ms=T_START + FRAMES * 20))
         assert stale.status_code == 409 and stale.json() == {'error': 'segment-deleted'}
 
-def test_voice_profile_deletes_and_footnote_matching_span_pre_enrollment_and_hosted_scopes(tmp_path):
-    from processing_helpers import headers
+def test_voice_profile_deletion_is_scoped_while_footnote_matches_the_user_library(tmp_path):
     from recap_server import footnote_voices
     from recap_server.processing import store as stores
     from test_processing_voices import document, enrollment, pcm, put, put_audio, sample, span, vector
@@ -517,7 +538,7 @@ def test_voice_profile_deletes_and_footnote_matching_span_pre_enrollment_and_hos
     with _world(tmp_path, hosted_audio_limit_ms=60_000) as world:
         h = world.h
         person = h.account()
-        segment, _data, _job = _capture_job(world, person)
+        segment, _data, _job = _capture_job(world, person, hosted=False)
         run_job(world)
         old_doc = document([sample('1', vector(0), turn=span(segment, T_START, T_START + 1000))], revision=1)
         assert put(world.client, person, '12', old_doc).status_code == 200
@@ -529,7 +550,7 @@ def test_voice_profile_deletes_and_footnote_matching_span_pre_enrollment_and_hos
         scope = _storage(h, person)
         new_doc = document([sample('2', vector(1), turn=span(hosted_segment, T_START, T_START + 1000))],
                            revision=1, person='13')
-        assert put(world.client, person, '13', new_doc).status_code == 200
+        assert put(world.client, person, '13', new_doc, **MARK).status_code == 200
         assert h.rows('SELECT count(*) FROM processing_voice_profile WHERE account_id=?', (scope,)) == [(1,)]
 
         vault = stores.vault(h.config)
@@ -542,14 +563,14 @@ def test_voice_profile_deletes_and_footnote_matching_span_pre_enrollment_and_hos
         assert ('person', '12') in identities and ('person', '13') in identities
 
         audio = pcm(seed=5)
-        assert put_audio(world.client, person, 'e1', audio).status_code == 200
+        assert put_audio(world.client, person, 'e1', audio, **MARK).status_code == 200
         assert h.rows('SELECT count(*) FROM processing_enrollment WHERE account_id=? AND enrollment_id=?',
                       (scope, 'e1')) == [(1,)]
         updated = document([
             sample('1', vector(2), turn=span(segment, T_START, T_START + 1000)),
             sample('2', vector(3), enrollment=enrollment('e1', audio)),
         ], revision=2, person='12')
-        assert put(world.client, person, '12', updated).status_code == 200
+        assert put(world.client, person, '12', updated, **MARK).status_code == 200
         assert h.rows('SELECT revision FROM processing_voice_profile WHERE account_id=? AND profile_key=?',
                       (scope, '12')) == [(2,)]
         with db.transaction(h.config.database_path) as conn:
@@ -560,19 +581,18 @@ def test_voice_profile_deletes_and_footnote_matching_span_pre_enrollment_and_hos
 
         response = world.client.delete('/v1/processing/voices/profiles/12', headers=headers(person))
         assert response.status_code == 200 and response.json()['deleted'] is True
-        assert h.rows("SELECT count(*) FROM processing_voice_profile WHERE profile_key='12'") == [(0,)]
+        assert h.rows("SELECT account_id FROM processing_voice_profile WHERE profile_key='12'") == [(scope,)]
 
 
-def test_voice_library_replacement_clears_both_owned_storage_scopes(tmp_path):
+def test_voice_library_replacement_clears_only_its_scope(tmp_path):
     import json
     import uuid
-    from processing_helpers import headers
     from test_processing_voices import document, put, sample, span, vector
 
     with _world(tmp_path, hosted_audio_limit_ms=60_000) as world:
         h = world.h
         person = h.account()
-        segment, _data, _job = _capture_job(world, person)
+        segment, _data, _job = _capture_job(world, person, hosted=False)
         run_job(world)
         old_doc = document([sample('1', vector(0), turn=span(segment, T_START, T_START + 1000))], revision=1)
         assert put(world.client, person, '12', old_doc).status_code == 200
@@ -582,25 +602,21 @@ def test_voice_library_replacement_clears_both_owned_storage_scopes(tmp_path):
         scope = _storage(h, person)
         assert put(world.client, person, '13', document(
             [sample('2', vector(1), turn=span(hosted_segment, T_START, T_START + 1000))],
-            revision=1, person='13')).status_code == 200
-        assert h.rows('SELECT count(*) FROM processing_voice_profile WHERE account_id=?', (scope,)) == [(1,)]
-
+            revision=1, person='13'), **MARK).status_code == 200
         fresh = str(uuid.uuid4())
         replaced = document([sample('1', vector(4))], revision=1, person='14', library=fresh)
         response = world.client.put('/v1/processing/voices/profiles/14', content=json.dumps(replaced),
                                     headers=headers(person, **{'X-Recap-Library-Replace': '1'}))
         assert response.status_code == 200, response.text
-        assert h.rows('SELECT count(*) FROM processing_voice_profile WHERE account_id=?',
-                      (person.account_id,)) == [(0,)]
         assert h.rows('SELECT profile_key,library_id FROM processing_voice_profile WHERE account_id=?',
-                      (scope,)) == [('14', fresh)]
+                      (person.account_id,)) == [('14', fresh)]
+        assert h.rows('SELECT profile_key FROM processing_voice_profile WHERE account_id=?', (scope,)) == [('13',)]
         listing = world.client.get('/v1/processing/voices', headers=headers(person)).json()
         assert listing['library_id'] == fresh
         assert listing['profiles'] == [{'profile_key': '14', 'revision': 1}]
 
 
 def test_new_hosted_enrollment_audio_is_allocated_in_hosted_scope(tmp_path):
-    from processing_helpers import headers
     from test_processing_voices import document, enrollment, pcm, put, put_audio, sample, vector
 
     with _world(tmp_path) as world:
@@ -609,7 +625,7 @@ def test_new_hosted_enrollment_audio_is_allocated_in_hosted_scope(tmp_path):
         _enroll(person, h)
         assert h.rows('SELECT count(*) FROM hosted_enrollment WHERE storage_account_id IS NOT NULL') == [(0,)]
         data = pcm()
-        assert put_audio(world.client, person, 'e1', data).status_code == 200
+        assert put_audio(world.client, person, 'e1', data, **MARK).status_code == 200
         scope = _storage(h, person)
         assert scope != person.account_id
         assert h.rows('SELECT count(*) FROM processing_enrollment WHERE account_id=? AND enrollment_id=?',
@@ -617,14 +633,14 @@ def test_new_hosted_enrollment_audio_is_allocated_in_hosted_scope(tmp_path):
         assert h.rows('SELECT count(*) FROM processing_enrollment WHERE account_id=?',
                       (person.account_id,)) == [(0,)]
         doc = document([sample('1', vector(0), enrollment=enrollment('e1', data))])
-        assert put(world.client, person, '7', doc).status_code == 200
-        listing = world.client.get('/v1/processing/voices', headers=headers(person))
+        assert put(world.client, person, '7', doc, **MARK).status_code == 200
+        listing = world.client.get('/v1/processing/voices', headers=mheaders(person))
         assert listing.status_code == 200
         body = listing.json()
         assert body['profiles'] == [{'profile_key': '7', 'revision': 1}]
         assert body['unrebuildable'] == 0
 
-def test_hosted_scope_copies_processing_settings(tmp_path):
+def test_hosted_scope_does_not_copy_ordinary_processing_settings(tmp_path):
     with _world(tmp_path) as world:
         h = world.h
         person = h.account()
@@ -635,11 +651,11 @@ def test_hosted_scope_copies_processing_settings(tmp_path):
         world.feed(person)
         scope = _storage(h, person)
         assert scope != person.account_id
-        assert h.rows('SELECT mode FROM processing_settings WHERE account_id=?', (scope,)) == [('server_only',)]
+        assert h.rows('SELECT mode FROM processing_settings WHERE account_id=?', (scope,)) == []
 
 
 def test_private_only_spans_do_not_require_cloud_audio_pricing(tmp_path):
-    from processing_helpers import T_START, uid, upload
+    from processing_helpers import T_START, uid
     from test_processing_end_to_end import FRAMES, capture
 
     with _world(tmp_path) as world:
@@ -649,7 +665,7 @@ def test_private_only_spans_do_not_require_cloud_audio_pricing(tmp_path):
         segment = uid()
         data = capture()
         end = T_START + FRAMES * 20
-        job = upload(world.client, person, segment, data, end_ms=end, private=[
+        job = marked_upload(world.client, person, segment, data, end_ms=end, private=[
             {'start_ms': T_START, 'end_ms': end, 'level': 'noCloudAI'}])['job']['job_id']
         run_job(world, cloud_asr=True, hosted_speech_loader=world.models.speech())
         assert world.feed(person)[job]['state'] == 'done'
@@ -692,7 +708,7 @@ def test_pre_enrollment_private_update_merges_and_replaces_open_jobs(tmp_path):
         assert len(open_jobs) == 1 and open_jobs[0]['job_id'] != old_job and open_jobs[0]['kind'] == 'process'
 
 
-def test_rebuild_reads_cross_scope_enrollment_audio_from_its_storage_owner(tmp_path):
+def test_rebuild_does_not_read_ordinary_enrollment_for_hosted_voiceprint(tmp_path):
     from test_processing_voices import document, enrollment, pcm, put, put_audio, sample, vector
     from recap_server.processing import store as stores, voices
 
@@ -708,12 +724,15 @@ def test_rebuild_reads_cross_scope_enrollment_audio_from_its_storage_owner(tmp_p
         assert h.rows('SELECT count(*) FROM processing_enrollment WHERE account_id=? AND enrollment_id=?',
                       (person.account_id, 'e0')) == [(1,)]
         doc = document([sample('1', vector(0), enrollment=enrollment('e0', data))], revision=1)
-        assert put(world.client, person, '7', doc).status_code == 200
+        assert put(world.client, person, '7', doc, **MARK).status_code == 200
         assert h.rows('SELECT count(*) FROM processing_voice_profile WHERE account_id=?', (scope,)) == [(1,)]
+        def must_not_embed(_pcm):
+            raise AssertionError('received enrollment audio from the ordinary scope')
+
         counts = voices.rebuild(
             h.config.database_path, scope, vault=stores.vault(h.config),
-            embed=lambda _pcm: [1.0] + [0.0] * 255, turn_audio=lambda *_args: None, embedding_model=None)
-        assert counts == {'rebuilt': 1, 'unrebuildable': 0, 'skipped': 0}
+            embed=must_not_embed, turn_audio=lambda *_args: None, embedding_model=None)
+        assert counts == {'rebuilt': 1, 'unrebuildable': 1, 'skipped': 0}
 
 
 def test_local_retry_rechecks_operator_stops(tmp_path):
@@ -725,17 +744,18 @@ def test_local_retry_rechecks_operator_stops(tmp_path):
     person = h.account()
     _enroll(person, h)
     with db.transaction(h.config.database_path) as conn:
-        assert admit_job(conn, h.config, person.account_id, 'local-retry', 1_000, h.clock.now_ms()) is None
+        scope = hosted_delete.storage_account(conn, person.account_id, now_ms=h.clock.now_ms())
     with db.transaction(h.config.database_path) as conn:
-        assert admit_job(conn, replace(h.config, hosted_enabled=False), person.account_id, 'local-retry',
+        assert admit_job(conn, h.config, scope, 'local-retry', 1_000, h.clock.now_ms()) is None
+    with db.transaction(h.config.database_path) as conn:
+        assert admit_job(conn, replace(h.config, hosted_enabled=False), scope, 'local-retry',
                          1_000, h.clock.now_ms()) == {'error': 'hosted-disabled', 'reset_at_ms': None}
-        assert admit_job(conn, replace(h.config, hosted_budget_microusd=0), person.account_id, 'local-retry',
+        assert admit_job(conn, replace(h.config, hosted_budget_microusd=0), scope, 'local-retry',
                          1_000, h.clock.now_ms()) == {'error': 'spending-paused', 'reset_at_ms': None}
     assert h.rows("SELECT state FROM hosted_usage_reservation WHERE operation_id='local-retry'") == [('received',)]
 
 
-def test_enrollment_audio_shared_across_scopes_survives_other_profile_delete(tmp_path):
-    from processing_helpers import headers
+def test_same_enrollment_id_in_both_scopes_survives_other_profile_delete(tmp_path):
     from test_processing_voices import document, enrollment, pcm, put, put_audio, sample, vector
 
     with _world(tmp_path) as world:
@@ -748,15 +768,16 @@ def test_enrollment_audio_shared_across_scopes_survives_other_profile_delete(tmp
         _enroll(person, h)
         world.feed(person)
         scope = _storage(h, person)
+        assert put_audio(world.client, person, 'shared', data, **MARK).status_code == 200
         assert put(world.client, person, '13', document([
-            sample('2', vector(1), enrollment=enrollment('shared', data))], person='13')).status_code == 200
+            sample('2', vector(1), enrollment=enrollment('shared', data))], person='13'), **MARK).status_code == 200
         assert h.rows('SELECT count(*) FROM processing_voice_profile WHERE account_id=?', (scope,)) == [(1,)]
 
         assert world.client.delete('/v1/processing/voices/profiles/12', headers=headers(person)).json()['deleted'] is True
         assert h.rows("SELECT count(*) FROM processing_voice_profile WHERE profile_key='12'") == [(0,)]
         assert h.rows("SELECT count(*) FROM processing_enrollment WHERE enrollment_id='shared'") == [(1,)]
-        listing = world.client.get('/v1/processing/voices', headers=headers(person)).json()
+        listing = world.client.get('/v1/processing/voices', headers=mheaders(person)).json()
         assert listing['unrebuildable'] == 0
 
-        assert world.client.delete('/v1/processing/voices/profiles/13', headers=headers(person)).json()['deleted'] is True
+        assert world.client.delete('/v1/processing/voices/profiles/13', headers=mheaders(person)).json()['deleted'] is True
         assert h.rows("SELECT count(*) FROM processing_enrollment WHERE enrollment_id='shared'") == [(0,)]

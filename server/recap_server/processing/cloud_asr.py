@@ -425,6 +425,11 @@ class CloudSpeech:
                 from . import relay as relay_module
                 self._client = relay_module.Chain(relay, self._client, clock=clock)
 
+    def bind(self, binding):
+        """Bind this job's relay requests to its hosted processing job (None clears it)."""
+        if self._client is not None and hasattr(self._client, 'bind'):
+            self._client.bind(binding)
+
     @property
     def stamp(self) -> SttStamp:
         if self.counts['provider'] or self.counts['aligned']:

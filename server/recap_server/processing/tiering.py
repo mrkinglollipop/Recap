@@ -35,7 +35,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
-from .. import db
+from .. import db, hosted_invites
 
 LOG = logging.getLogger(__name__)
 logging.getLogger('httpx').setLevel(logging.WARNING)
@@ -245,15 +245,18 @@ def due_segments(conn, now, limit):
         "j.account_id = processing_segment.account_id AND j.segment_uid = processing_segment.segment_uid AND "
         "j.state IN ('queued', 'running', 'retry_wait')) AND NOT EXISTS (SELECT 1 FROM processing_forget f WHERE "
         "f.account_id = processing_segment.account_id AND f.segment_uid = processing_segment.segment_uid AND "
-        "f.state = 'pending') ORDER BY start_ms, account_id, segment_uid LIMIT ?",
+        "f.state = 'pending') AND NOT EXISTS (SELECT 1 FROM hosted_enrollment h WHERE "
+        "h.storage_account_id = processing_segment.account_id) "
+        'ORDER BY start_ms, account_id, segment_uid LIMIT ?',
         (now - AGE_MS, limit)).fetchall()
 
 
 def due_enrollments(conn, now, limit):
     return conn.execute(
         "SELECT account_id, enrollment_id FROM processing_enrollment "
-        "WHERE location IN ('local', 'moving') AND created_at <= ? ORDER BY created_at, account_id, enrollment_id "
-        'LIMIT ?',
+        "WHERE location IN ('local', 'moving') AND created_at <= ? AND NOT EXISTS (SELECT 1 FROM hosted_enrollment h "
+        "WHERE h.storage_account_id = processing_enrollment.account_id) "
+        'ORDER BY created_at, account_id, enrollment_id LIMIT ?',
         (now - ENROLLMENT_AGE_MS, limit)).fetchall()
 
 
@@ -285,6 +288,8 @@ def _object_matches(store, account_id, file, size, digest) -> bool:
 def move_segment(db_path, root: Path, store, clock, account_id, segment_uid, generation) -> bool:
     """Moves one segment's current generation. True when it is now remote."""
     with db.transaction(db_path) as conn:
+        if hosted_invites.owner_for_storage(conn, account_id) is not None:
+            return False
         # A segment brought back from the bucket still has its objects (`remote_at` set): checked, not uploaded again.
         retained = conn.execute('SELECT remote_at IS NOT NULL FROM processing_segment WHERE account_id = ? AND '
                                 'segment_uid = ?', (account_id, segment_uid)).fetchone()
@@ -347,6 +352,8 @@ def move_enrollment(db_path, root: Path, store, clock, account_id, enrollment_id
     """Marks the enrollment `moving` before its upload (so a deletion committing meanwhile queues the object's purge
     too), uploads and verifies it, then marks it `remote` and queues the local file for purge."""
     with db.transaction(db_path) as conn:
+        if hosted_invites.owner_for_storage(conn, account_id) is not None:
+            return False
         row = conn.execute("SELECT file FROM processing_enrollment WHERE account_id = ? AND enrollment_id = ? "
                            "AND location IN ('local', 'moving')", (account_id, enrollment_id)).fetchone()
         if row is not None:
