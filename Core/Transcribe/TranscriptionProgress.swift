@@ -138,8 +138,9 @@ actor TranscriptionProgressReader {
     private var counts: [String: Count] = [:]
     /// The database file whose counts are loaded; nil until the first read.
     private var loadedFor: String?
-    /// While recording, the open file grows between reads: its count is saved at most once a minute (a missed save only
-    /// means that one file is counted again after a relaunch).
+    /// A growing capture can resume from the last saved count after a relaunch. Don't rewrite the
+    /// whole library just to move that count forward; save the final count when the file closes.
+    private var deferredOpenCounts: Set<String> = []
     private var unsaved = false
     private var lastSave: Date?
     private var estimates: [Int64: TranscriptionTimeEstimate] = [:]
@@ -173,6 +174,9 @@ actor TranscriptionProgressReader {
         if loadedFor != repository.database.filePath ?? "" {
             loadedFor = repository.database.filePath ?? ""
             counts = store.flatMap { try? Data(contentsOf: $0) }.flatMap { try? PropertyListDecoder().decode([String: Count].self, from: $0) } ?? [:]
+            deferredOpenCounts = []
+            unsaved = false
+            lastSave = nil
         }
         let before = counts.count
         var counted = false
@@ -208,7 +212,8 @@ actor TranscriptionProgressReader {
                 total = count; spans = index
                 counts[path] = Count(size: size, modified: modified, frames: total, spans: spans,
                                      resume: Resume(bytes: reader.completeByteCount, headerStart: reader.startUnixMilliseconds, clock: clock.tail))
-                counted = true
+                if resumed != nil, CaptureStore.isOpen(url) { deferredOpenCounts.insert(path) }
+                else { counted = true }
             }
             let sealed: Bool = row["sealed"], rank: Int = row["rank"], id: Int64 = row["id"]
             let done: Int = row["frames"]
@@ -243,9 +248,12 @@ actor TranscriptionProgressReader {
                                 failures: pass != nil ? failures[id] ?? [] : [], blocked: blocked))
         }
         counts = counts.filter { retained.contains($0.key) }
-        unsaved = unsaved || counted || counts.count != before
+        let stillOpen = deferredOpenCounts.filter { retained.contains($0) && CaptureStore.isOpen(repository.audioURL(path: $0)) }
+        unsaved = unsaved || counted || counts.count != before || stillOpen != deferredOpenCounts
+        deferredOpenCounts = stillOpen
         if let store, unsaved, lastSave.map({ at.timeIntervalSince($0) >= 60 }) ?? true {
             save(store); lastSave = at; unsaved = false
+            deferredOpenCounts = []
         }
         return result
     }

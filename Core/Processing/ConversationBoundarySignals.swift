@@ -115,18 +115,37 @@ enum ConversationBoundarySignals {
 
 /// Reads pendant PCM through the existing decoder, without changing transcription or persisting
 /// speech/identity data. Cache invalidates on file size and modification time (including rewrites).
-/// WD1: inside `ConversationBuilder.drain()` a recording not cached is decoded outside the write
-/// transaction (`DrainAudio`). A file that only grew since is taken as decoded: activity beyond the
-/// transcribed chunks cannot change a gap between chunks that already exist.
+/// Inside one drain, `DrainAudio` moves any decode outside the writer and lets retries reuse it.
+/// Across drains, an open capture's saved decoder state lets the next pass read just its new records.
 final class ConversationAudioSignals {
     private struct Cached { let size: Int; let modified: Date?; let activity: [ConversationBoundarySignals.Activity] }
+    private struct FileIdentity: Equatable {
+        let device: UInt64
+        let inode: UInt64
+        init?(_ url: URL) {
+            guard CaptureStore.isOpen(url),
+                  let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let device = attributes[.systemNumber] as? NSNumber,
+                  let inode = attributes[.systemFileNumber] as? NSNumber else { return nil }
+            self.device = device.uint64Value; self.inode = inode.uint64Value
+        }
+    }
+    private struct Continuation {
+        let path: String
+        let file: FileIdentity
+        let cached: Cached
+        let tail: SegmentAudioReader.AppendTail
+    }
     private var cache: [String: Cached] = [:]
+    /// Retain just one live decoder, never a decoder per recording in the library.
+    private var continuation: Continuation?
     /// WD1: decodes now run outside the writer too, so the cache is shared across threads.
     private let lock = NSLock()
     private let root: URL
     private let tuning: ConversationBoundarySignals.Tuning
     /// Tests: called as each recording's decode starts.
     var onDecode: (() -> Void)?
+    var onDecodeFrame: (() -> Void)?
     /// SRV-BRK: saved marks (the server's, or this phone's own earlier decode). Only for the default threshold, which is
     /// the one the server measures with; nil keeps everything in memory, as the unit-test host does.
     private let marks: BoundaryMarks?
@@ -174,6 +193,15 @@ final class ConversationAudioSignals {
     }
     private func cached(_ path: String) -> Cached? { lock.lock(); defer { lock.unlock() }; return cache[path] }
     private func save(_ path: String, _ entry: Cached?) { lock.lock(); defer { lock.unlock() }; cache[path] = entry }
+    private func takeContinuation(_ path: String, size: Int, file: FileIdentity?) -> Continuation? {
+        lock.lock(); defer { lock.unlock() }
+        guard let prior = continuation, prior.path == path else { return nil }
+        // Opus decoder state is mutable. Concurrent requests cannot both resume the same decoder.
+        continuation = nil
+        guard prior.file == file, size > prior.cached.size, UInt64(size) >= prior.tail.offset else { return nil }
+        return prior
+    }
+
     /// One recording's activity, cached by the size and modification time read before decoding.
     private func decode(_ path: String, url: URL) -> [ConversationBoundarySignals.Activity] {
         let heatCost = HeatActivity.begin(); defer { HeatActivity.end("boundary_decode", heatCost) } // CPU per step (cloud-only audit)
@@ -182,17 +210,30 @@ final class ConversationAudioSignals {
         guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]), let size = values.fileSize else { return [] }
         onDecode?()
         do {
-            var undecodable = false
-            let reader = try SegmentAudioReader(url: url, onUndecodable: { undecodable = true })
-            var parts: [ConversationBoundarySignals.Activity] = []
+            let file = FileIdentity(url)
+            let prior = takeContinuation(path, size: size, file: file)
+            let resumed = prior.flatMap { prior -> SegmentAudioReader? in
+                guard let reader = try? SegmentAudioReader.continuingAppend(url: url, tail: prior.tail, onDecode: onDecodeFrame),
+                      FileIdentity(url) == prior.file else { return nil }
+                // A capture may have closed and been rewritten between the first identity check and opening it.
+                return reader
+            }
+            let reader = try resumed ?? SegmentAudioReader(url: url, onDecode: onDecodeFrame)
+            var parts: [ConversationBoundarySignals.Activity] = resumed == nil ? [] : prior?.cached.activity ?? []
             while let group = try reader.nextGroup(), let frame = group.last {
                 let start = Int64(clamping: frame.wallMilliseconds)
                 let speech = ConversationBoundarySignals.isSpeech(frame.samples, tuning: tuning)
                 if let last = parts.last, last.end == start, last.speech == speech { parts[parts.count - 1].end = start + 20 }
                 else { parts.append(.init(start: start, end: start + 20, speech: speech)) }
             }
-            guard !undecodable else { save(path, nil); return [] }
-            save(path, Cached(size: size, modified: values.contentModificationDate, activity: parts))
+            guard !reader.hasUndecodablePackets else { save(path, nil); return [] }
+            let entry = Cached(size: size, modified: values.contentModificationDate, activity: parts)
+            lock.lock()
+            cache[path] = entry
+            if let file, let tail = reader.takeAppendTail() {
+                continuation = Continuation(path: path, file: file, cached: entry, tail: tail)
+            }
+            lock.unlock()
             marks?.save(path, size: size, modified: values.contentModificationDate, activity: parts)
             return parts
         } catch { save(path, nil); return [] } // absent or unreadable audio supplies no boundary evidence

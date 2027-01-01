@@ -82,6 +82,50 @@ final class SegmentAudioReader {
     private let decodeFromFrame: Int?
     private let onDecode: (() -> Void)?
     var completeByteCount: UInt64 { reader.completeByteCount }
+    var hasUndecodablePackets: Bool { reportedUndecodable }
+
+    /// A full pendant read can continue into an append-only file without warming a new decoder.
+    /// The tail owns the Opus state, not the file handle; the caller must not reuse it for another read.
+    struct AppendTail {
+        let offset: UInt64
+        fileprivate let headerStart: UInt64
+        fileprivate let decoder: OpusDecoder
+        fileprivate let previous: CapturedFrame?
+        fileprivate let previousWall: UInt64?
+        fileprivate let count: Int
+        fileprivate let clock: CaptureWallClock
+        fileprivate let ringMarkers: RingMarkerFilter
+    }
+
+    func takeAppendTail() -> AppendTail? {
+        guard let decoder, !reportedUndecodable, decodeFromMilliseconds == nil, decodeFromFrame == nil,
+              maskedRanges.isEmpty, pendingIndex == pending.count, isPendantAudio else { return nil }
+        self.decoder = nil
+        return AppendTail(offset: reader.completeByteCount, headerStart: reader.startUnixMilliseconds, decoder: decoder,
+                          previous: previous, previousWall: previousWall, count: count, clock: clock, ringMarkers: ringMarkers)
+    }
+
+    static func continuingAppend(url: URL, tail: AppendTail, onDecode: (() -> Void)?) throws -> SegmentAudioReader {
+        let reader = try CaptureFileReader(url: url, resumingAt: tail.offset, tolerateTruncatedFinalRecord: true)
+        guard reader.startUnixMilliseconds == tail.headerStart else { throw CaptureStoreError.invalidHeader }
+        return SegmentAudioReader(reader: reader, tail: tail, onDecode: onDecode)
+    }
+
+    private init(reader: CaptureFileReader, tail: AppendTail, onDecode: (() -> Void)?) {
+        self.reader = reader
+        self.onDecode = onDecode
+        isPendantAudio = true
+        maskedRanges = []
+        onUndecodable = nil
+        decodeFromMilliseconds = nil
+        decodeFromFrame = nil
+        decoder = tail.decoder
+        previous = tail.previous
+        previousWall = tail.previousWall
+        count = tail.count
+        clock = tail.clock
+        ringMarkers = tail.ringMarkers
+    }
     /// Frames decoded before a resume point, so the decoder's history (and any loss concealment
     /// between the resume frame and the next) is warm by the first frame a caller keeps.
     static let resumeWarmupFrames = 100
