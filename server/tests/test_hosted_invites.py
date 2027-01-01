@@ -112,3 +112,16 @@ def test_feature_off_ignores_codes_and_existing_account_can_opt_in_later(tmp_pat
         opted_in = _sign_in(client, harness, 'existing-fixture', inviteCode=invitation['code'])
         assert opted_in.status_code == 200 and opted_in.json()['created'] is False
         assert harness.rows('SELECT account_id FROM hosted_enrollment') == [(first.json()['accountId'],)]
+
+def test_invite_for_an_existing_account_cannot_be_spent_by_another_apple_identity(tmp_path, monkeypatch, capsys):
+    harness = Harness(tmp_path, hosted_enabled=True)
+    invite = _issue(harness, monkeypatch, capsys)
+    with harness.client() as client:
+        account = sign_in(client, harness, sub='fixture-original')['accountId']
+        other = _sign_in(client, harness, 'fixture-other', inviteCode=invite['code'], expectedAccountId=account)
+        assert (other.status_code, other.json()) == (409, {'error': 'different-account'})
+        assert harness.rows('SELECT redeemed_at FROM hosted_invite WHERE id=?', (invite['id'],)) == [(None,)]
+        assert harness.rows('SELECT account_id FROM hosted_enrollment') == []
+        original = _sign_in(client, harness, 'fixture-original', inviteCode=invite['code'], expectedAccountId=account)
+        assert original.status_code == 200 and original.json()['accountId'] == account
+        assert harness.rows('SELECT account_id FROM hosted_enrollment') == [(account,)]

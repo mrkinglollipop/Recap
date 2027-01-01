@@ -1,5 +1,6 @@
 """Operator-issued hosted invites and account enrollment, under the caller's write transaction."""
 import uuid
+from urllib.parse import quote, urlsplit
 
 from . import tokens
 from .errors import Failure
@@ -47,3 +48,15 @@ def owner_for_storage(conn, account_id):
 
 def enroll(conn, account_id, *, now_ms):
     conn.execute('INSERT INTO hosted_enrollment(account_id, enrolled_at) VALUES (?, ?)', (account_id, now_ms))
+
+
+def invitation_link(public_url, code):
+    """The tappable invitation page link, with the code only in the URL fragment."""
+    base = (public_url or '').strip().rstrip('/')
+    if not base:
+        return None
+    parts = urlsplit(base)
+    if (parts.scheme != 'https' or not parts.netloc or parts.path or parts.query or parts.fragment
+            or parts.username or parts.password):
+        return None
+    return f'{parts.scheme}://{parts.netloc}/cloud/invite#code={quote(code, safe="")}'

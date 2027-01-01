@@ -32,6 +32,7 @@ struct AccountSetupView: View {
         .background(WindowAnchor { anchor = $0 }.frame(width: 0, height: 0))
         .sheet(isPresented: $choosingServer) { ServerAddressSheet(account: account) }
         .sheet(item: $presentedInvitation) { $0.view }
+        .modifier(HostedInvitationLinkReceiver(model: hostedContext?.model, inSetup: true, present: present))
         .onDisappear { account.clearSignupsRefusal() }
         // A returning owner whose passkey is already on this iPhone signs in with it straight away.
         .task(id: anchor != nil && account.step == .signIn) {
@@ -467,9 +468,12 @@ struct AccountLaunchGate: ViewModifier {
 struct HostedAccountGate: ViewModifier {
     var account: AccountCoordinator? = nil
     let context: HostedCloudSettingsContext?
-    func body(content: Content) -> some View {
-        content.modifier(OptionalAccountGate(account: account))
+    @ViewBuilder func body(content: Content) -> some View {
+        let gated = content.modifier(OptionalAccountGate(account: account))
             .environment(\.hostedCloudSettings, context)
+        if let model = context?.model {
+            gated.modifier(HostedInvitationLinkRootPresenter(model: model))
+        } else { gated }
     }
 }
 

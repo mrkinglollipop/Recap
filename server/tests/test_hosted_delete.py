@@ -114,3 +114,12 @@ def test_hosted_deletion_fences_and_purges_only_the_owned_storage_scope(tmp_path
     assert h.rows('SELECT account_id FROM hosted_deletion_active') == []
     assert h.rows('SELECT account_id FROM deletion_log') == []
     assert h.rows('SELECT storage_account_id FROM hosted_deletion_receipt') == [(None,)]
+
+    # Only the original Apple account can spend the replacement code after the hosted scope is gone.
+    with restarted.client() as client:
+        wrong = _sign_in(client, restarted, 'other-fixture', inviteCode=invite['code'], expectedAccountId=person.account_id)
+        assert (wrong.status_code, wrong.json()) == (409, {'error': 'different-account'})
+        renewed = _sign_in(client, restarted, 'fixture-sub', inviteCode=invite['code'], expectedAccountId=person.account_id)
+        assert renewed.status_code == 200 and renewed.json()['accountId'] == person.account_id
+        assert renewed.json()['created'] is False
+    assert restarted.rows('SELECT account_id FROM hosted_enrollment') == [(person.account_id,)]
