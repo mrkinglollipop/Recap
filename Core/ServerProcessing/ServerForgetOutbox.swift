@@ -5,6 +5,19 @@ import GRDB
 /// are written by the `forgotten_range` triggers of `srv1-server-processing`; this sends them, 500 at a time.
 final class ServerForgetOutbox {
     static let batch = 500
+    /// Both endpoints reject a whole batch if even one recording ID is invalid. Keep old,
+    /// pathless obligations on disk until they can be repaired, not in a batch they would block.
+    static var wireUIDFunction: DatabaseFunction {
+        DatabaseFunction("recap_accepts_forget_uid", argumentCount: 1, pure: true) { values in
+            guard let uid = String.fromDatabaseValue(values[0]) else { return false }
+            if let uuid = UUID(uuidString: uid), uuid.uuidString.lowercased() == uid { return true }
+            guard uid.hasPrefix("enrollment:") else { return false }
+            let id = uid.dropFirst("enrollment:".count).utf8
+            return (1...128).contains(id.count) && id.allSatisfy {
+                (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45, 46, 95].contains($0)
+            }
+        }
+    }
     let database: RecapDatabase
     init(database: RecapDatabase) { self.database = database }
 
@@ -29,12 +42,18 @@ final class ServerForgetOutbox {
         try database.queue.read { try Self.unconfirmed($0, limit: limit) }
     }
     private static func unconfirmed(_ db: Database, limit: Int) throws -> [ServerProcessingWire.Forget] {
-        try Row.fetchAll(db, sql: "SELECT forget_id,segment_uid,start_ms,end_ms FROM server_forget_outbox WHERE sent_state<>'done' ORDER BY sent_state='pending',rowid LIMIT ?",
+        try Row.fetchAll(db, sql: """
+            SELECT forget_id,segment_uid,start_ms,end_ms FROM server_forget_outbox
+            WHERE sent_state<>'done' AND recap_accepts_forget_uid(segment_uid)
+            ORDER BY sent_state='pending',rowid LIMIT ?
+            """,
                          arguments: [limit])
             .map { ServerProcessingWire.Forget(forgetId: $0["forget_id"], segmentUid: $0["segment_uid"], startMs: $0["start_ms"], endMs: $0["end_ms"]) }
     }
     func hasUnconfirmed() throws -> Bool {
-        try database.queue.read { try Bool.fetchOne($0, sql: "SELECT EXISTS(SELECT 1 FROM server_forget_outbox WHERE sent_state<>'done')") ?? false }
+        try database.queue.read { try Bool.fetchOne($0, sql: """
+            SELECT EXISTS(SELECT 1 FROM server_forget_outbox WHERE sent_state<>'done' AND recap_accepts_forget_uid(segment_uid))
+            """) ?? false }
     }
 
     /// The next batch, read with its unsent rows marked `sending` in one write, so an Undo never withdraws a forget that

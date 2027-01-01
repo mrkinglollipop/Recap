@@ -26,6 +26,7 @@ final class RecapDatabase {
         configuration.prepareDatabase { db in
             try db.execute(sql: "PRAGMA secure_delete = ON")
             db.add(function: ServerFirstRecapPilot.function(firstRecapAdmission))
+            db.add(function: ServerForgetOutbox.wireUIDFunction)
             try Self.protectDatabaseFiles(path: path)
             if let onStatement { db.trace { onStatement($0.description) } }
         }
@@ -1345,6 +1346,10 @@ final class RecapDatabase {
         // table's CHECK constraint are untouched, and older libraries keep hosted = 0.
         migrator.registerMigration("hosted-ask-exchanges", foreignKeyChecks: .immediate) { db in
             try db.execute(sql: "ALTER TABLE ask_exchange ADD COLUMN hosted INTEGER NOT NULL DEFAULT 0")
+        }
+        // Keep foreign keys on for each repair, without rechecking unrelated historical damage at commit.
+        migrator.registerMigration(CustodyRecordingIdentity.migration, foreignKeyChecks: .immediate) {
+            try CustodyRecordingIdentity.migrate($0)
         }
         if let migration { try migrator.migrate(opened, upTo: migration) } else { try migrator.migrate(opened) }
         // R38 (P10): before anything else touches the database. Never fails the open.
