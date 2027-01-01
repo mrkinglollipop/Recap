@@ -69,7 +69,7 @@ struct CloudTopicSummaryClient: TopicSummaryClient {
         func send(_ wire: URLRequest) async throws -> (Data, HTTPURLResponse) {
             try Task.checkCancellation()
             guard !defaults.bool(forKey: "processing.onDeviceOnly") else { throw HostedSummaryError.routeChanged }
-            try authorizing()
+            try authorize()
             return try await http.send(wire)
         }
 
