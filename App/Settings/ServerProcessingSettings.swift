@@ -123,7 +123,7 @@ import GRDB
         #if DEBUG
         if let sample = RecapLaunch.sampleServerProcessing { return (true, sample) }
         #endif
-        let session = AccountConfiguration.enabled ? (try? AccountSessionStore().read()) : nil
+        let session = AccountConfiguration.enabled ? (try? AccountConfiguration.ordinarySession()) : nil
         guard let session, let database = try? RecapStorage.shared.get().database else {
             return (false, defaultPresence)
         }
@@ -133,7 +133,7 @@ import GRDB
         #if DEBUG
         if RecapLaunch.sampleServerProcessing != nil { return 6_400_000_000 }
         #endif
-        guard AccountConfiguration.enabled, let session = try? AccountSessionStore().read() else { return nil }
+        guard AccountConfiguration.enabled, let session = try? AccountConfiguration.ordinarySession() else { return nil }
         return try? await ServerProcessingClient(token: session.token).usage().audio?.bytes
     }
 

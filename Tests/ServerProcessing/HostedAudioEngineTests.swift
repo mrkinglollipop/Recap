@@ -234,6 +234,35 @@ final class HostedAudioEngineTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: f.url.path))
     }
 
+    func testExpiredUploadRetriesWithFreshIDAndCreatesOnlyOneJob() async throws {
+        let f = try makeHosted()
+        f.server.expireUploadIDs = true
+        _ = await f.engine.tick()
+        let expired = try XCTUnwrap(f.server.attemptedUploadIDs.first)
+        f.server.expireUploadIDs = false
+        f.advance(minutes: 1)
+        _ = await f.engine.tick()
+        XCTAssertEqual(f.server.attemptedUploadIDs.count, 2)
+        XCTAssertNotEqual(f.server.attemptedUploadIDs.last, expired)
+        XCTAssertEqual(f.server.jobIDs.count, 1)
+        XCTAssertEqual(f.server.stored[try f.uid()], try Data(contentsOf: f.url))
+    }
+
+    func testRepeatedUploadConflictsReturnAudioToPhoneWithoutMoreRequests() async throws {
+        let f = try makeHosted(personalCloudDraft: true)
+        f.server.expireUploadIDs = true
+        for _ in 0..<5 {
+            _ = await f.engine.tick()
+            f.advance(minutes: 5)
+        }
+        try await f.coordinator.catchUp()
+        XCTAssertEqual(f.server.attemptedUploadIDs.count, 3)
+        XCTAssertEqual(Set(f.server.attemptedUploadIDs).count, 3)
+        XCTAssertTrue(f.server.jobIDs.isEmpty)
+        XCTAssertEqual(try f.chunkEngines(), ["fake"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: f.url.path))
+    }
+
     func testIncompatibleHostedUploadReturnsAudioToThePhone() async throws {
         let f = try makeHosted()
         f.server.beginRefusal = .answer(status: 426, code: "upgrade-required")
