@@ -354,8 +354,15 @@ actor TopicGrouper {
                                         schemaName: schemaName, schema: schema)
         request.outputCap = outputCap
         request.provider = ProcessingProvider(rawValue: settings.provider)
+        let source = payload.data, local = payload.local
         if personal {
-            request.personalSummaryGate = { [database] in try database.queue.read(OwnModelSummaryRouter.privateIntervals) == intervals }
+            request.personalSummaryGate = { [database] in
+                try database.queue.read { db in
+                    guard try OwnModelSummaryRouter.privateIntervals(db) == intervals,
+                          let latest = try? input(db) else { return false }
+                    return latest.data == source && latest.local == local
+                }
+            }
         }
         request.effort = effort
         let snapshot = ProviderModel.storedSnapshot(model: model, defaults: defaults)

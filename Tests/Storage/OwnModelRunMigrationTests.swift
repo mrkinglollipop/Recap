@@ -193,6 +193,166 @@ final class OwnModelRunMigrationTests: XCTestCase {
         try reopened.queue.close()
     }
 
+    /// A .17 library with an unrelated legacy orphan (audio_offload with no segment) must
+    /// upgrade without losing rows or links, keep the orphan, and open unchanged a second time.
+    func testBuild17UpgradeToleratesUnrelatedLegacyOrphanAndKeepsRowsAndLinks() throws {
+        let root = try temporaryRoot()
+        let path = root.appendingPathComponent("build17-orphan.sqlite").path
+        let old = try RecapDatabase(path: path, stopAfter: Self.cutoff)
+        let expected = try old.queue.write { db in
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT identifier FROM grdb_migrations ORDER BY rowid DESC LIMIT 1"), Self.cutoff)
+            try seedLibrary(db, conversations: 4, linesPerConversation: 2)
+            return try dataSnapshot(db)
+        }
+        try old.queue.close()
+
+        var configuration = Configuration()
+        configuration.foreignKeysEnabled = false
+        let damaged = try DatabaseQueue(path: path, configuration: configuration)
+        try damaged.write { db in
+            try db.execute(sql: "INSERT INTO audio_offload(segment_id,audio_path,sha256,freed_at) VALUES(99999,'legacy-missing','',0)")
+        }
+        try damaged.close()
+        try assertDamagedUpgrade(path, expected: expected)
+    }
+
+    /// A real ArchiveRestore of a .17 snapshot carrying the same legacy orphan migrates the
+    /// staged copy before cutover, keeps every linked run row, and leaves the orphan in place.
+    @MainActor
+    func testBuild17ArchiveRestoreWithLegacyOrphanMigratesBeforeCutover() async throws {
+        let f = try ArchiveRestoreTests.Fixture()
+        defer { f.close() }
+        let root = try temporaryRoot()
+        let build17 = root.appendingPathComponent("build17-restore-source.sqlite").path
+        let snapshot = root.appendingPathComponent("build17-restore-snapshot.sqlite")
+        let old = try RecapDatabase(path: build17, stopAfter: Self.cutoff)
+        let before = try old.ownModelSyncWrite { db -> DataSnapshot in
+            XCTAssertEqual(try String.fetchOne(db, sql: "SELECT identifier FROM grdb_migrations ORDER BY rowid DESC LIMIT 1"), Self.cutoff)
+            try seedLibrary(db, conversations: 4, linesPerConversation: 2)
+            try db.execute(sql: """
+                INSERT INTO profile(id,uid,display_name,color,created_at,account_id,account_key_id,account_key_check,key_id,audio_store,archive_state_a4,writer_lost_at)
+                VALUES(1,?,'Mark','Cyan',0,'account',?,?,?,'icloud','old-phone-state',9)
+                """, arguments: [f.master.profileID, f.key.keyID, f.master.keyCheck, f.key.ordinal])
+            return try dataSnapshot(db)
+        }
+        var configuration = Configuration()
+        configuration.foreignKeysEnabled = false
+        let damaged = try DatabaseQueue(path: build17, configuration: configuration)
+        try damaged.ownModelSyncWrite { db in
+            try db.execute(sql: "INSERT INTO audio_offload(segment_id,audio_path,sha256,freed_at) VALUES(99999,'legacy-missing','',0)")
+        }
+        try damaged.close()
+        // The real backup writes a standalone SQLite file, not a WAL-mode copy that
+        // would need sidecars when Restore first checks it on a read-only connection.
+        try old.backup(to: snapshot)
+        try old.queue.close()
+
+        let compressed = snapshot.appendingPathExtension("lzfse")
+        try ArchiveFiles.compress(snapshot, to: compressed)
+        let name = "db/2026/11/20261112T000000Z-snapshot-schedule-a7.rcdb"
+        f.remote.objects[name] = try ArchiveCrypto.seal(Data(contentsOf: compressed), objectKey: name, masterKey: f.master)
+
+        await f.restore()
+        guard f.driver.phase == .readyToReopen, FileManager.default.fileExists(atPath: f.driver.staged.path) else {
+            return XCTFail("restore did not stage the snapshot: \(f.driver.failure ?? "unknown failure")")
+        }
+        XCTAssertEqual(try f.live.ownModelSyncRead { try Int.fetchOne($0, sql: "SELECT count(*) FROM profile") }, 0,
+                       "the snapshot must finish migrating while staged, before cutover")
+
+        var inspection = Configuration(); inspection.readonly = true
+        let staged = try DatabaseQueue(path: f.driver.staged.path, configuration: inspection)
+        try staged.ownModelSyncRead { db in try assertRestoredRunGraph(db, expected: before) }
+        try staged.close()
+
+        try f.live.queue.close()
+        XCTAssertTrue(try ArchiveRestoreCutover.apply(root: f.root, session: f.session, now: 1_800_000_000_000))
+        let restored = try RecapDatabase(path: f.root.appendingPathComponent("recap.sqlite").path)
+        defer { try? restored.queue.close() }
+        try restored.ownModelSyncRead { db in try assertRestoredRunGraph(db, expected: before) }
+    }
+
+    /// The scoped check used by own-model-run-provider tolerates violations that already existed
+    /// before its rebuild, but rejects any violation that appeared during it.
+    func testOwnModelMigrationRejectsNewForeignKeyViolationsButToleratesExistingOnes() throws {
+        let root = try temporaryRoot()
+        let path = root.appendingPathComponent("violations.sqlite").path
+        var configuration = Configuration()
+        configuration.foreignKeysEnabled = false
+        let db = try DatabaseQueue(path: path, configuration: configuration)
+        try db.write { db in
+            try db.execute(sql: """
+                CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id));
+                INSERT INTO parent(id) VALUES(1);
+                INSERT INTO child(id,parent_id) VALUES(1,999);
+                """)
+            let existing = try RecapDatabase.foreignKeyViolations(db)
+            XCTAssertEqual(existing.count, 1)
+            XCTAssertNoThrow(try RecapDatabase.checkNoNewForeignKeyViolations(db, since: existing))
+            try db.execute(sql: "INSERT INTO child(id,parent_id) VALUES(2,1000)")
+            XCTAssertThrowsError(try RecapDatabase.checkNoNewForeignKeyViolations(db, since: existing)) { error in
+                guard let error = error as? DatabaseError else { return XCTFail("Expected DatabaseError, got \(error)") }
+                XCTAssertEqual(error.resultCode, .SQLITE_CONSTRAINT)
+                XCTAssertTrue(String(describing: error).contains("child -> parent"), String(describing: error))
+            }
+        }
+        try db.close()
+    }
+
+    private func assertDamagedUpgrade(_ path: String, expected: DataSnapshot) throws {
+        var afterFirstSchema: SchemaSnapshot?
+        var afterFirstData: DataSnapshot?
+        let upgraded = try RecapDatabase(path: path)
+        try upgraded.queue.read { db in
+            try assertRestoredRunGraph(db, expected: expected)
+            afterFirstSchema = try schemaSnapshot(db)
+            afterFirstData = try dataSnapshot(db)
+        }
+        try upgraded.queue.close()
+
+        var secondStatements: [String] = []
+        let reopened = try RecapDatabase(path: path, onStatement: { secondStatements.append($0) })
+        try reopened.queue.read { db in
+            let secondSchema = try schemaSnapshot(db)
+            let firstSchema = try XCTUnwrap(afterFirstSchema)
+            XCTAssertEqual(secondSchema.tableSQL, firstSchema.tableSQL)
+            XCTAssertEqual(secondSchema.columns, firstSchema.columns)
+            XCTAssertEqual(secondSchema.foreignKeys, firstSchema.foreignKeys)
+            XCTAssertEqual(secondSchema.indexes, firstSchema.indexes)
+            XCTAssertEqual(secondSchema.triggers, firstSchema.triggers)
+            let secondData = try dataSnapshot(db)
+            let firstData = try XCTUnwrap(afterFirstData)
+            XCTAssertEqual(secondData.migrationIDs, firstData.migrationIDs)
+            for (table, columns) in firstData.columns {
+                XCTAssertEqual(try dumpRows(db, table, columns: columns), firstData.rows[table], table)
+            }
+            let violations = try Row.fetchAll(db, sql: "PRAGMA foreign_key_check")
+            XCTAssertEqual(violations.count, 1)
+            let violation = try XCTUnwrap(violations.first)
+            XCTAssertEqual(violation["table"] as String, "audio_offload")
+            XCTAssertEqual(try Int.fetchAll(db, sql: "SELECT segment_id FROM audio_offload"), [99999])
+        }
+        XCTAssertEqual(secondStatements.filter { $0.uppercased().contains("INSERT INTO grdb_migrations") }.count, 0)
+        try reopened.queue.close()
+    }
+
+    private func assertRestoredRunGraph(_ db: Database, expected: DataSnapshot) throws {
+        let schema = try schemaSnapshot(db)
+        XCTAssertTrue(schema.tableSQL["run"]?.contains("'own_model'") == true)
+        let after = try dataSnapshot(db)
+        for table in Self.expectedRunTables.union(["run"]) {
+            let columns = try XCTUnwrap(expected.columns[table])
+            XCTAssertEqual(after.columns[table], columns, table)
+            XCTAssertEqual(try dumpRows(db, table, columns: columns), expected.rows[table], "restore changed \(table)")
+        }
+        let violations = try Row.fetchAll(db, sql: "PRAGMA foreign_key_check")
+        XCTAssertEqual(violations.count, 1)
+        let violation = try XCTUnwrap(violations.first)
+        XCTAssertEqual(violation["table"] as String, "audio_offload")
+        XCTAssertEqual(violation["parent"] as String, "segment")
+        XCTAssertEqual(try Int.fetchAll(db, sql: "SELECT segment_id FROM audio_offload"), [99999])
+    }
+
     /// One-time large synthetic proof. Fixture creation is timed separately from the
     /// first migration open so the migration cost is visible on its own.
     func testBuild17LargeSyntheticLibraryMigrationOpenTiming() throws {
@@ -390,4 +550,14 @@ final class OwnModelRunMigrationTests: XCTestCase {
             FROM nums
             """)
     }
+}
+
+private extension RecapDatabase {
+    func ownModelSyncRead<T>(_ body: (Database) throws -> T) throws -> T { try queue.read(body) }
+    func ownModelSyncWrite<T>(_ body: (Database) throws -> T) throws -> T { try queue.write(body) }
+}
+
+private extension DatabaseQueue {
+    func ownModelSyncRead<T>(_ body: (Database) throws -> T) throws -> T { try read(body) }
+    func ownModelSyncWrite<T>(_ body: (Database) throws -> T) throws -> T { try write(body) }
 }

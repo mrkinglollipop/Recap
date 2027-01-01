@@ -139,6 +139,58 @@ final class OwnModelClientTests: XCTestCase {
         }
     }
 
+    func testLocalProbeRechecksGateBeforeSendingModelContent() async throws {
+        let endpoint = try OwnModelEndpoint("https://192.168.1.20:1234")
+        let gate = Flag(); gate.value = true
+        let sent = Box<[URLRequest]>([])
+        let sender: OwnModelHTTP.Sender = { request in
+            sent.value.append(request)
+            let data = Data(#"{"choices":[{"finish_reason":"stop","message":{"content":"{\"summary\":\"ok\"}"}}]}"#.utf8)
+            return (data, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        let probe: OwnModelHTTP.Probe = { _, _ in
+            gate.value = false
+            return "192.168.1.20"
+        }
+        let client = OwnModelClient.withTransport { request, endpoint, purpose, recheck in
+            try await OwnModelHTTP.transmit(request, endpoint, purpose, recheck: recheck, probe: probe, sender: sender)
+        }.gated { gate.value }
+        do {
+            _ = try await client.recap(endpoint, key: nil, model: "fixture", context: 8192, system: "Summarize",
+                                       input: "Private fixture words", schema: #"{"type":"object"}"#, outputCap: 256)
+            XCTFail("The closed gate must stop the request after the probe")
+        } catch is CancellationError {}
+        XCTAssertTrue(sent.value.isEmpty, "No model content may be sent after the gate closes during the local probe")
+    }
+
+    func testCancellationDuringLocalProbeStopsRequestBeforeSending() async throws {
+        let endpoint = try OwnModelEndpoint("https://192.168.1.20:1234")
+        let sent = Box(0)
+        let (signals, continuation) = AsyncStream<Void>.makeStream()
+        let probe: OwnModelHTTP.Probe = { _, _ in
+            continuation.yield(())
+            try? await Task.sleep(for: .seconds(5))
+            return "192.168.1.20"
+        }
+        let sender: OwnModelHTTP.Sender = { request in
+            sent.value += 1
+            let data = Data(#"{"object":"list","data":[{"id":"model-a"}]}"#.utf8)
+            return (data, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        let client = OwnModelClient.withTransport { request, endpoint, purpose, recheck in
+            try await OwnModelHTTP.transmit(request, endpoint, purpose, recheck: recheck, probe: probe, sender: sender)
+        }.gated { true }
+        let task = Task { try await client.check(endpoint, key: nil) }
+        var iterator = signals.makeAsyncIterator()
+        _ = await iterator.next()
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("Cancellation during the probe must stop the request")
+        } catch is CancellationError {}
+        XCTAssertEqual(sent.value, 0, "The sender must not run after cancellation during the probe")
+    }
+
     private final class Revocation: @unchecked Sendable {
         private let lock = NSLock()
         private var closed = false
