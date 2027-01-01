@@ -1,0 +1,265 @@
+import GRDB
+import XCTest
+@testable import Recap
+
+final class OwnModelAskEvidenceTests: XCTestCase {
+    private let utc = TimeZone(secondsFromGMT: 0)!
+    private let fixtureLine = "Dan: deck banana plans"
+    private let fixtureAnchor = AskStore.Anchor(
+        segmentID: 1, startTime: 1_793_718_900_000, endTime: 1_793_718_905_000, quote: "Dan: deck banana plans")
+
+    private func addLine(_ f: AskToolFixture, segment: Int64, startMilliseconds: Int64, endMilliseconds: Int64, text: String) throws {
+        try f.write { db in
+            try db.execute(sql: """
+                INSERT INTO transcript_chunk(segment_id,start_time,end_time,text,engine) VALUES(?,?,?,?,'fixture')
+                """, arguments: [segment, Double(startMilliseconds) / 1000, Double(endMilliseconds) / 1000, text])
+        }
+    }
+
+    private func retrieve(_ f: AskToolFixture, _ question: String, scope: AskStore.Scope = .everything,
+                          previousQuestion: String? = nil, previousAnswer: String? = nil,
+                          previousSources: [AskStore.Anchor] = [], timeZone: TimeZone? = nil) throws -> [OwnModelAskEvidence.Passage] {
+        let evidence = OwnModelAskEvidence(database: f.database)
+        return try f.read { db in
+            try evidence.retrieve(db, question: question, scope: scope, previousQuestion: previousQuestion,
+                                  previousAnswer: previousAnswer, previousSources: previousSources,
+                                  timeZone: timeZone ?? utc)
+        }
+    }
+
+    /// Question words are matched with OR, not as one exact long phrase, and a real whole line comes back.
+    func testQuestionWordsRetrieveARealWholeLineWithoutAnExactPhrase() throws {
+        let f = try AskToolFixture()
+        let passages = try retrieve(f, "Can you tell me where the banana plans were discussed?")
+        XCTAssertEqual(passages.map(\.anchor), [fixtureAnchor])
+        XCTAssertEqual(passages.first?.anchor.quote, fixtureLine)
+        XCTAssertEqual(passages.first?.anchor.segmentID, 1)
+        XCTAssertEqual(passages.first?.anchor.startTime, 1_793_718_900_000)
+        XCTAssertEqual(passages.first?.anchor.endTime, 1_793_718_905_000)
+        XCTAssertFalse(passages.first?.label.contains("Deck planning") ?? true, "summary titles are not label text")
+        XCTAssertTrue(passages.first?.label.contains("2026-11-03") ?? false)
+    }
+
+    func testConversationPersonAndTopicScopesStayNarrow() throws {
+        let f = try AskToolFixture()
+        let second = "Me: banana plans for footings"
+        try addLine(f, segment: 2, startMilliseconds: MadeFixture.t2, endMilliseconds: MadeFixture.t2 + 5_000, text: second)
+
+        let firstConversation = try retrieve(f, "banana plans", scope: .conversation(
+            start: MadeFixture.t1 - 60_000, end: MadeFixture.t1 + 1_200_000))
+        XCTAssertEqual(firstConversation.map(\.anchor.quote), [fixtureLine])
+
+        let secondConversation = try retrieve(f, "banana plans", scope: .conversation(
+            start: MadeFixture.t2 - 60_000, end: MadeFixture.t2 + 600_000))
+        XCTAssertEqual(secondConversation.map(\.anchor.quote), [second])
+
+        let person = try retrieve(f, "banana plans", scope: .person(id: 2))
+        XCTAssertEqual(person.map(\.anchor.quote), [fixtureLine])
+        let topic = try retrieve(f, "banana plans", scope: .topic(id: 2))
+        XCTAssertEqual(topic.map(\.anchor.quote), [fixtureLine])
+        XCTAssertTrue(try retrieve(f, "banana plans", scope: .person(id: 999)).isEmpty)
+        XCTAssertTrue(try retrieve(f, "banana plans", scope: .topic(id: 999)).isEmpty)
+        XCTAssertTrue(try retrieve(f, "banana plans", scope: .conversation(start: 1, end: 2)).isEmpty)
+    }
+
+    func testDatesAndPeopleHelpNarrowAndRankWhenTheyMatchTheLibrary() throws {
+        let f = try AskToolFixture()
+        let later = "Dan: banana notes for tomorrow"
+        try addLine(f, segment: 2, startMilliseconds: MadeFixture.t2, endMilliseconds: MadeFixture.t2 + 5_000, text: later)
+
+        let third = try retrieve(f, "What did Dan say about banana on November 3?")
+        XCTAssertEqual(third.map(\.anchor.quote), [fixtureLine])
+        let fourth = try retrieve(f, "What did Dan say about banana on November 4?")
+        XCTAssertEqual(fourth.map(\.anchor.quote), [later])
+        let iso = try retrieve(f, "What did Dan say about banana on 2026-11-04?")
+        XCTAssertEqual(iso.map(\.anchor.quote), [later])
+
+        // A known person mentioned in the question prefers that person's conversations.
+        let grapeInOne = "Me: grape plan ready"
+        try addLine(f, segment: 1, startMilliseconds: MadeFixture.t1 + 60_000, endMilliseconds: MadeFixture.t1 + 65_000, text: grapeInOne)
+        try addLine(f, segment: 2, startMilliseconds: MadeFixture.t2 + 60_000, endMilliseconds: MadeFixture.t2 + 65_000, text: grapeInOne)
+        try f.write { db in
+            try db.execute(sql: "INSERT INTO person(id,name) VALUES(3,'Maya'); INSERT INTO conversation_person(conversation_id,person_id,run_id) VALUES(2,3,1)")
+        }
+        let ranked = try retrieve(f, "Where did Maya mention the grape plan?")
+        XCTAssertEqual(ranked.first?.anchor.segmentID, 2)
+        XCTAssertEqual(ranked.first?.anchor.quote, grapeInOne)
+    }
+
+    func testFollowUpUsesPreviousQuestionAnswerAndStillCurrentPriorSource() throws {
+        let f = try AskToolFixture()
+        let followUp = try retrieve(f, "And who said that?", previousQuestion: "What did Dan say about banana plans?",
+                                    previousAnswer: "He mentioned the deck.")
+        XCTAssertEqual(followUp.map(\.anchor), [fixtureAnchor])
+
+        let withPrior = try retrieve(f, "What about the schedule?", previousSources: [fixtureAnchor])
+        XCTAssertEqual(withPrior.map(\.anchor), [fixtureAnchor])
+        XCTAssertEqual(withPrior.first?.label, OwnModelAskEvidence.earlierCitedLabel)
+
+        let stale = AskStore.Anchor(segmentID: 1, startTime: fixtureAnchor.startTime, endTime: fixtureAnchor.endTime,
+                                    quote: "Dan: stale banana plans")
+        let stalePrior = try retrieve(f, "What about the schedule?", previousSources: [stale])
+        XCTAssertTrue(stalePrior.isEmpty)
+    }
+
+    func testNoMatchingTermsReturnNoFillerEvidence() throws {
+        let f = try AskToolFixture()
+        XCTAssertTrue(try retrieve(f, "Where is the chronometer from the Antarctic expedition?").isEmpty)
+        XCTAssertTrue(try retrieve(f, "   ?!! ").isEmpty)
+        let matched = try retrieve(f, "What did Dan say about banana plans?", previousQuestion: "Nothing matched yet")
+        XCTAssertEqual(matched.map(\.anchor.quote), [fixtureLine])
+    }
+
+    func testCheckPassagesAndEligibleAnchorsRecheckScopeLabelsAndBatch() throws {
+        let f = try AskToolFixture()
+        let second = "Me: banana plans for footings"
+        try addLine(f, segment: 2, startMilliseconds: MadeFixture.t2, endMilliseconds: MadeFixture.t2 + 5_000, text: second)
+        let evidence = OwnModelAskEvidence(database: f.database)
+        let conversation1 = AskStore.Scope.conversation(start: MadeFixture.t1 - 60_000, end: MadeFixture.t1 + 1_200_000)
+        let conversation2 = AskStore.Scope.conversation(start: MadeFixture.t2 - 60_000, end: MadeFixture.t2 + 600_000)
+        let passages = try retrieve(f, "banana plans", scope: conversation1)
+        XCTAssertEqual(passages.map(\.anchor.quote), [fixtureLine])
+
+        try f.read { db in
+            let kept = try AskKeptPrivate(db)
+            XCTAssertTrue(try evidence.checkPassages(db, passages: passages, scope: conversation1, kept: kept, timeZone: utc))
+            XCTAssertFalse(try evidence.checkPassages(db, passages: passages, scope: conversation2, kept: kept, timeZone: utc))
+            var tampered = passages
+            tampered[0] = .init(anchor: passages[0].anchor, label: "Tampered title")
+            XCTAssertFalse(try evidence.checkPassages(db, passages: tampered, scope: conversation1, kept: kept, timeZone: utc))
+            let prior = OwnModelAskEvidence.Passage(anchor: passages[0].anchor, label: OwnModelAskEvidence.earlierCitedLabel)
+            XCTAssertTrue(try evidence.checkPassages(db, passages: [prior], scope: conversation1, kept: kept, timeZone: utc))
+
+            let spans = [AnchorKey(passages[0].anchor)]
+            let resolved = try evidence.eligibleAnchors(db, spans: spans, scope: conversation1, kept: kept)
+            XCTAssertEqual(resolved?.count, 1)
+            XCTAssertEqual(resolved?.first, passages[0].anchor)
+            XCTAssertNil(try evidence.eligibleAnchors(db, spans: spans, scope: conversation2, kept: kept))
+            let missing = AnchorKey(segmentID: 1, start: passages[0].anchor.startTime + 1, end: passages[0].anchor.endTime)
+            XCTAssertNil(try evidence.eligibleAnchors(db, spans: spans + [missing], scope: conversation1, kept: kept))
+        }
+
+        let topicPassages = try retrieve(f, "banana plans", scope: .topic(id: 2))
+        XCTAssertEqual(topicPassages.map(\.anchor.quote), [fixtureLine])
+        try f.write { db in try db.execute(sql: "DELETE FROM conversation_thread WHERE thread_id=2") }
+        try f.read { db in
+            let kept = try AskKeptPrivate(db)
+            XCTAssertTrue(try evidence.isEligible(db, anchor: fixtureAnchor, kept: kept))
+            XCTAssertFalse(try evidence.checkPassages(db, passages: topicPassages, scope: .topic(id: 2), kept: kept, timeZone: utc))
+            XCTAssertNil(try evidence.eligibleAnchors(db, spans: [AnchorKey(fixtureAnchor)], scope: .topic(id: 2), kept: kept))
+        }
+    }
+
+    func testKeptPrivateAndForgottenLinesAreNotEvidenceOrEligible() throws {
+        let f = try AskToolFixture()
+        let secret = "Me: banana secret plans"
+        try addLine(f, segment: 2, startMilliseconds: MadeFixture.t2, endMilliseconds: MadeFixture.t2 + 5_000, text: secret)
+        let secretAnchor = AskStore.Anchor(segmentID: 2, startTime: MadeFixture.t2, endTime: MadeFixture.t2 + 5_000, quote: secret)
+        XCTAssertEqual(Set(try retrieve(f, "banana plans").map(\.anchor.quote)), [fixtureLine, secret])
+
+        try f.write { db in
+            try db.execute(sql: """
+                INSERT INTO rule_processing_interval(rule_id,start_time,end_time,private_level,priority)
+                VALUES('private',?,?,'noCloudAI',0)
+                """, arguments: [MadeFixture.t2 - 60_000, MadeFixture.t2 + 600_000])
+        }
+        XCTAssertEqual(try retrieve(f, "banana plans").map(\.anchor.quote), [fixtureLine])
+        let evidence = OwnModelAskEvidence(database: f.database)
+        try f.read { db in
+            let kept = try AskKeptPrivate(db)
+            XCTAssertFalse(try evidence.isEligible(db, anchor: secretAnchor, kept: kept))
+            XCTAssertNil(try evidence.eligibleAnchor(db, segment: 2, start: secretAnchor.startTime, end: secretAnchor.endTime, kept: kept))
+            XCTAssertTrue(try evidence.isEligible(db, anchor: fixtureAnchor, kept: kept))
+        }
+
+        try f.write { db in
+            try db.execute(sql: "DELETE FROM rule_processing_interval")
+            try db.execute(sql: "INSERT INTO forgotten_range(segment_id,start_time,end_time,local_audio) VALUES(2,?,?,'none')",
+                           arguments: [secretAnchor.startTime, secretAnchor.endTime])
+        }
+        XCTAssertEqual(try retrieve(f, "banana plans").map(\.anchor.quote), [fixtureLine])
+        try f.read { db in
+            let kept = try AskKeptPrivate(db)
+            XCTAssertFalse(try evidence.isEligible(db, anchor: secretAnchor, kept: kept))
+        }
+
+        try f.write { db in
+            try db.execute(sql: "DELETE FROM forgotten_range")
+            try db.execute(sql: "DELETE FROM transcript_chunk WHERE segment_id=2")
+        }
+        XCTAssertEqual(try retrieve(f, "banana plans").map(\.anchor.quote), [fixtureLine])
+        try f.read { db in
+            let kept = try AskKeptPrivate(db)
+            XCTAssertFalse(try evidence.isEligible(db, anchor: secretAnchor, kept: kept))
+        }
+    }
+
+    func testHiddenRecordingsAreLeftOutButImportsStayShownAndReady() throws {
+        let f = try AskToolFixture()
+        let hidden = "Me: banana hidden line"
+        let imported = "Pasted: banana imported line"
+        try addLine(f, segment: 2, startMilliseconds: MadeFixture.t2, endMilliseconds: MadeFixture.t2 + 5_000, text: hidden)
+        try addLine(f, segment: 3, startMilliseconds: MadeFixture.t3, endMilliseconds: MadeFixture.t3 + 5_000, text: imported)
+        try f.write { db in
+            try db.execute(sql: "UPDATE conversation SET ambient=1,hidden_reason='media' WHERE id IN (2,3)")
+        }
+        let passages = try retrieve(f, "banana")
+        XCTAssertTrue(passages.contains { $0.anchor.quote == fixtureLine })
+        XCTAssertTrue(passages.contains { $0.anchor.quote == imported })
+        XCTAssertFalse(passages.contains { $0.anchor.quote == hidden })
+
+        let importAnchor = AskStore.Anchor(segmentID: 3, startTime: MadeFixture.t3, endTime: MadeFixture.t3 + 5_000, quote: imported)
+        let evidence = OwnModelAskEvidence(database: f.database)
+        try f.read { db in
+            let kept = try AskKeptPrivate(db)
+            XCTAssertTrue(try evidence.isEligible(db, anchor: importAnchor, kept: kept))
+            XCTAssertEqual(try evidence.eligibleAnchor(db, segment: 3, start: importAnchor.startTime, end: importAnchor.endTime, kept: kept),
+                           importAnchor)
+        }
+        try f.write { db in try db.execute(sql: "UPDATE outside_import SET state='failed' WHERE id=1") }
+        try f.read { db in
+            let kept = try AskKeptPrivate(db)
+            XCTAssertFalse(try evidence.isEligible(db, anchor: importAnchor, kept: kept))
+            XCTAssertNil(try evidence.eligibleAnchor(db, segment: 3, start: importAnchor.startTime, end: importAnchor.endTime, kept: kept))
+        }
+        XCTAssertFalse(try retrieve(f, "banana").contains { $0.anchor.quote == imported })
+    }
+
+    func testAnchorsAreWholeCurrentLinesAndShiftedOrEditedLinesInvalidateOldOnes() throws {
+        let f = try AskToolFixture()
+        let longText = "Me: " + String(repeating: "banana ", count: 20) + "final plans"
+        try addLine(f, segment: 2, startMilliseconds: MadeFixture.t2, endMilliseconds: MadeFixture.t2 + 5_000, text: longText)
+        let passages = try retrieve(f, "banana")
+        let long = try XCTUnwrap(passages.first { $0.anchor.segmentID == 2 })
+        XCTAssertEqual(long.anchor.quote, longText)
+        XCTAssertEqual(long.anchor.startTime, MadeFixture.t2)
+        XCTAssertEqual(long.anchor.endTime, MadeFixture.t2 + 5_000)
+
+        let evidence = OwnModelAskEvidence(database: f.database)
+        try f.write { db in
+            try db.execute(sql: "UPDATE transcript_chunk SET start_time=start_time+10,end_time=end_time+10 WHERE segment_id=2")
+        }
+        try f.read { db in
+            let kept = try AskKeptPrivate(db)
+            XCTAssertFalse(try evidence.isEligible(db, anchor: long.anchor, kept: kept))
+        }
+        let shifted = try retrieve(f, "banana")
+        let shiftedLine = try XCTUnwrap(shifted.first { $0.anchor.segmentID == 2 })
+        XCTAssertEqual(shiftedLine.anchor.startTime, MadeFixture.t2 + 10_000)
+        XCTAssertEqual(shiftedLine.anchor.endTime, MadeFixture.t2 + 15_000)
+        XCTAssertEqual(shiftedLine.anchor.quote, longText)
+
+        let editedText = "Me: edited banana plans"
+        try f.write { db in
+            try db.execute(sql: "UPDATE transcript_chunk SET text=? WHERE segment_id=2", arguments: [editedText])
+        }
+        try f.read { db in
+            let kept = try AskKeptPrivate(db)
+            XCTAssertFalse(try evidence.isEligible(db, anchor: shiftedLine.anchor, kept: kept))
+        }
+        let edited = try retrieve(f, "banana")
+        let editedLine = try XCTUnwrap(edited.first { $0.anchor.segmentID == 2 })
+        XCTAssertEqual(editedLine.anchor.quote, editedText)
+        XCTAssertEqual(editedLine.anchor.startTime, MadeFixture.t2 + 10_000)
+    }
+}
