@@ -113,6 +113,7 @@ enum HostedAudioStorage {
     struct RestoreRecords: Sendable {
         let copies: [(origin: String, account: String, uid: String)]
         let forgets: [(origin: String, account: String, id: String, uid: String, start: Int64, end: Int64, pending: Int)]
+        let pendingJournal: [String]
 
         init(_ source: Database) throws {
             copies = try source.tableExists("hosted_audio_copy")
@@ -124,16 +125,16 @@ enum HostedAudioStorage {
                     (origin: $0["origin"], account: $0["account"], id: $0["forget_id"], uid: $0["segment_uid"],
                      start: $0["start_ms"], end: $0["end_ms"], pending: $0["pending"])
                 } : []
+            pendingJournal = try source.tableExists("owner_action") ? HostedAudioStorage.pendingJournal(in: source) : []
         }
     }
 
-    static func carryForRestore(_ records: RestoreRecords, to destination: Database) throws {
-        guard !records.copies.isEmpty || !records.forgets.isEmpty else { return }
-        for copy in records.copies {
+    static func carryForRestore(_ records: RestoreRecords?, to destination: Database) throws {
+        for copy in records?.copies ?? [] {
             try destination.execute(sql: "INSERT OR IGNORE INTO hosted_audio_copy VALUES(?,?,?)",
                                     arguments: [copy.origin, copy.account, copy.uid])
         }
-        for forget in records.forgets {
+        for forget in records?.forgets ?? [] {
             let arguments: StatementArguments = [forget.origin, forget.account, forget.id, forget.uid,
                                                  forget.start, forget.end, forget.pending]
             try destination.execute(sql: """
@@ -141,6 +142,7 @@ enum HostedAudioStorage {
                 ON CONFLICT(origin,account,forget_id) DO UPDATE SET pending=max(pending,excluded.pending)
                 """, arguments: arguments)
         }
+        guard try Bool.fetchOne(destination, sql: "SELECT EXISTS(SELECT 1 FROM hosted_audio_copy)") == true else { return }
         // A journal applied during staging could not enqueue a Forget for a copy missing from
         // that snapshot. Rebuild those obligations now, with the very same IDs as the live trigger.
         try destination.execute(sql: """
@@ -151,7 +153,8 @@ enum HostedAudioStorage {
             """)
         // A staged Forget can also be waiting for a recording missing from the snapshot. The
         // known hosted copy still needs that Forget even if no local segment ever comes back.
-        for payload in try String.fetchAll(destination, sql: "SELECT payload FROM owner_action WHERE kind='forget' AND replayed_at IS NULL") {
+        let journal = try pendingJournal(in: destination) + (records?.pendingJournal ?? [])
+        for payload in journal {
             for range in OwnerJournal.ranges(payload) where range.end > range.start {
                 try destination.execute(sql: """
                     INSERT OR IGNORE INTO hosted_audio_forget(origin,account,forget_id,segment_uid,start_ms,end_ms)
@@ -159,6 +162,10 @@ enum HostedAudioStorage {
                     """, arguments: ["hosted-\(range.segmentUID)-\(range.start)-\(range.end)", range.start, range.end, range.segmentUID])
             }
         }
+    }
+
+    private static func pendingJournal(in db: Database) throws -> [String] {
+        try String.fetchAll(db, sql: "SELECT payload FROM owner_action WHERE kind='forget' AND replayed_at IS NULL")
     }
 
     static func hasRestoreObligations(_ db: Database) throws -> Bool {
