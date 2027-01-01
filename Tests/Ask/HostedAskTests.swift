@@ -116,7 +116,7 @@ final class HostedAskTests: XCTestCase {
     func testToolRoundsUseOneExchangeIdAndKeepPhoneToolsSourcesAndConfirmations() async throws {
         let fixture = try AskToolFixture(), server = HostedAskFakeServer()
         let store = try joined()
-        server.rounds = [try toolRound("read", try AskTools.json(AskToolFixture.read)), try textResult("Read fixture [s1]")]
+        server.rounds = [try toolRound("read", try AskTools.json(AskToolFixture.read)), try textResult("Read fixture [s1].")]
         let service = makeService(fixture, server, try route(store))
         let exchange = try service.start(question: "What did the fixture say?", scope: .everything, label: "Everything")
         guard case .answered = await service.run(exchange, question: "What did the fixture say?", scope: .everything) else {
@@ -508,9 +508,8 @@ final class HostedAskFakeServer: AskHTTP, @unchecked Sendable {
         putPaths.append(path)
         let body = (try? JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]) ?? [:]
         putBodies.append(body)
-        let roundIndex = putPaths.count - 1
-        guard rounds.indices.contains(roundIndex) else { throw URLError(.badServerResponse) }
-        let round = rounds[roundIndex]
+        guard !rounds.isEmpty else { throw URLError(.badServerResponse) }
+        let round = rounds.removeFirst()
         if let error = round.throwError {
             round.after?(); throw error
         }
