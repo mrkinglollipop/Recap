@@ -808,8 +808,10 @@ struct RecapView: View {
             // footnote row under it; a recap being written again keeps its title.
             Text(Self.title(conversation)).font(.title2.bold()).foregroundStyle(conversation.hasFinalRecap ? Color.primary : Color.recapQuiet)
                 .fixedSize(horizontal: false, vertical: true).accessibilityAddTraits(.isHeader)
-            if let failure = recapFailure,
-               (detail.deviceUpdateFailed || wandFixture == "failure" || wandFixture == "server-failure" || !conversation.hasFinalRecap),
+            if detail.waitingOnOwnModel && !ProviderSettings.shared.onDeviceOnly {
+                OwnModelRecapWaitNotice()
+            } else if let failure = recapFailure,
+               (detail.ownModelFailed || detail.deviceUpdateFailed || wandFixture == "failure" || wandFixture == "server-failure" || !conversation.hasFinalRecap),
                !conversation.isUpdating {
                 // No other model takes over automatically. The line says why writing stopped, and the wand (with its dot) retries.
                 Text(failure).font(.footnote).foregroundStyle(.recapQuiet)
@@ -821,6 +823,11 @@ struct RecapView: View {
                 } else if let next = recapFailureNextStep {
                     Text(next).font(.footnote).foregroundStyle(.recapQuiet)
                         .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("recap.failure.next")
+                    if detail.ownModelFailed {
+                        NavigationLink("Choose Another Model") {
+                            OwnModelSetupScreen(provider: .shared, selection: OwnModelSelection(defaults: ProviderSettings.shared.defaults))
+                        }.buttonStyle(.borderless)
+                    }
                 }
             } else if let state = Self.writingState(conversation, waitingOnRecapServer: detailLoaded ? (detail.waitingOnRecapServer || wandFixture == "server-waiting") : nil) {
                 HStack(spacing: RecapSpacing.small) {
@@ -1462,7 +1469,7 @@ extension RecapView {
     /// B2: show the paragraph skeleton only while loading. For a failed recap or a waiting or stopped transcript,
     /// the status lines above say what happens next instead.
     private var summaryStopped: Bool {
-        if recapFailure != nil && !conversation.isUpdating { return true }
+        if detail.waitingOnOwnModel || (recapFailure != nil && !conversation.isUpdating) { return true }
         guard conversation.draftSpans.isEmpty else { return false }
         if currentTranscriptionProgress != nil { return (transcriptionWaitReason ?? transcription.transcriptionWaitReason) != nil }
         return transcription.transcriptionProgress.blockedReason(for: conversation) != nil
@@ -1488,7 +1495,7 @@ extension RecapView {
     }
 
     /// Improve With (AI settings): the wand lists it first, and the ⋯ shortcut uses it.
-    private var improveModel: String { AIPreferences.model(ProviderSettings.shared.defaults) }
+    private var improveModel: String { ConversationBuilder.JobSettings.current(defaults: ProviderSettings.shared.defaults).model }
     /// The ⋯ menu's "Improve With <model>": only when another model wrote the recap.
     private var improveShortcutModel: String? {
         guard detail.gist != nil, !detail.keptPrivate, let writer = detail.writerModel, writer != improveModel else { return nil }
@@ -1512,7 +1519,11 @@ extension RecapView {
     }
     /// Every model currently available to the owner (all of them in the tour fixture).
     private var sendableModels: [String] {
-        wandFixture == nil ? AIModels.usable(defaults: ProviderSettings.shared.defaults, keys: ProviderSettings.shared.keys) : AIModels.all
+        guard wandFixture == nil else { return AIModels.all }
+        let provider = ProviderSettings.shared
+        let existing = AIModels.usable(defaults: provider.defaults, keys: provider.keys)
+        guard let current = OwnModelSelection(defaults: provider.defaults).id else { return existing }
+        return [OwnModelSelection.modelID(current)] + existing
     }
     /// REDO2: the model the wand's top row rewrites with, the one that wrote this recap; nil hides the row.
     private var sameModel: String? {
@@ -1525,7 +1536,8 @@ extension RecapView {
         let usable: [String]
         if wandFixture == nil {
             // Only the owner's favorites, after the Improve With model; the rest are in Settings › AI.
-            usable = AIModels.wand(sendableModels, improve: improveModel, defaults: ProviderSettings.shared.defaults)
+            let models = AIModels.wand(sendableModels, improve: improveModel, defaults: ProviderSettings.shared.defaults)
+            usable = OwnModelSelection.isModelID(improveModel) && !models.contains(improveModel) ? [improveModel] + models : models
         } else {
             usable = AIModels.all
         }
@@ -1885,5 +1897,20 @@ private struct RecapReadyKey: Equatable {
     /// True only when the same conversation, already loaded, goes from no recap to a written one.
     static func justWritten(_ old: RecapReadyKey, _ new: RecapReadyKey) -> Bool {
         old.id == new.id && old.loaded && !old.written && new.written
+    }
+}
+
+
+struct OwnModelRecapWaitNotice: View {
+    var body: some View {
+        Label {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Waiting for your computer").fontWeight(.semibold)
+                Text("Recap will write this when your computer answers.")
+                Text("Your model receives text, not recordings. No paid key is used.")
+            }
+        } icon: { Image(systemName: "clock").accessibilityHidden(true) }
+        .font(.footnote).foregroundStyle(.recapQuiet)
+        .accessibilityElement(children: .combine).accessibilityIdentifier("recap.ownModel.waiting")
     }
 }

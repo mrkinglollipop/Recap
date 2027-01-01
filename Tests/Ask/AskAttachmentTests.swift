@@ -50,8 +50,10 @@ final class AskAttachmentTests: XCTestCase {
         let rows = try old.queue.read { try Row.fetchAll($0, sql: "SELECT * FROM ask_exchange") }
         try old.queue.close()
         let db = try RecapDatabase(path: path), store = AskStore(database: db)
+        let oldColumns = rows[0].columnNames.map { "\"\($0)\"" }.joined(separator: ",")
         try db.queue.read { connection in
-            XCTAssertEqual(try Row.fetchAll(connection, sql: "SELECT * FROM ask_exchange"), rows)
+            XCTAssertEqual(try Row.fetchAll(connection, sql: "SELECT \(oldColumns) FROM ask_exchange"), rows)
+            XCTAssertEqual(try Int.fetchAll(connection, sql: "SELECT hosted FROM ask_exchange"), [0])
             try MigrationTestOrder.assertTail(String.fetchAll(connection, sql: "SELECT identifier FROM grdb_migrations ORDER BY rowid"), from: "ask-agent")
             XCTAssertEqual(try connection.columns(in: "ask_attachment").map(\.name), ["exchange_id", "position", "uid", "name", "mime_type", "bytes"])
         }

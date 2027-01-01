@@ -191,14 +191,15 @@ enum Improve {
             } else if let rollupKey = try rollupNeeded(db, key: key, settings: settings, timeZone: context.timeZone) { rollups.append(key); keys.append(rollupKey) }
         }
         let held = try heldTargets(db, scope: scope, inScope: inScope).count
-        let route = conversations.count >= ImprovePlan.batchAt ? "batch" : "live"
+        let personal = settings.provider == ProcessingProvider.ownModel.rawValue
+        let route = !personal && conversations.count >= ImprovePlan.batchAt ? "batch" : "live"
         var estimate: Int64?
         if !conversations.isEmpty {
             let batchPrice = route == "batch" && context.batchUsable
             estimate = try SpendEstimate.perJob(db, provider: settings.provider, model: settings.model, batch: batchPrice, price: context.price)
                 .map { $0 * Int64(conversations.count) }
         }
-        let over = try SpendLedger.over(db, now: stamp, timeZone: context.timeZone, threshold: context.threshold)
+        let over = try !personal && SpendLedger.over(db, now: stamp, timeZone: context.timeZone, threshold: context.threshold)
         return ImprovePlan(scope: scope, conversations: conversations, rollups: rollups, held: held, route: route, estimateMicroUSD: estimate,
                            needsConfirmation: scope == .everything && (!conversations.isEmpty || !rollups.isEmpty),
                            needsExtraConfirmation: scope == .everything && over, settings: settings, keys: keys)

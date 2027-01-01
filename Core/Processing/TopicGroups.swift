@@ -274,10 +274,12 @@ actor TopicGrouper {
         for row in try eligibleTopics(db) {
             let id: Int64 = row["id"]
             if let hosted {
-                // Automatic topic names and cached summaries do not have a reliable source history.
+                // Automatic topic names and cached summaries do not have a reliable source history. A title the
+                // owner kept is accepted, but only when it still has a linked member conversation and every
+                // linked member is eligible now (none from before joining, private or forgotten).
                 guard row["owner_named"] as Bool else { continue }
                 let members = try Int64.fetchAll(db, sql: "SELECT conversation_id FROM conversation_thread WHERE thread_id=?", arguments: [id])
-                guard try members.allSatisfy({ try hosted.includes(db, conversation: $0) }) else { continue }
+                guard !members.isEmpty, try members.allSatisfy({ try hosted.includes(db, conversation: $0) }) else { continue }
             }
             topics.append(id)
             var entry = Self.entry(row)
@@ -318,8 +320,9 @@ actor TopicGrouper {
     ) async throws -> Proposal {
         guard !defaults.bool(forKey: "processing.onDeviceOnly") else { throw Failure.disabled }
         // AI › Other Uses › Ideas: defaults to Sonnet on Claude unless the owner selects another model.
-        let settings = ConversationBuilder.JobSettings.forUse(.ideas, defaults: defaults)
+        let settings = ConversationBuilder.JobSettings.forUse(.ideas, defaults: defaults, includeOwnModel: schemaName != "topic_tidy")
         let model = settings.model
+        let personal = settings.provider == ProcessingProvider.ownModel.rawValue
         let stamp = now(), threshold = SpendThreshold(defaults: defaults).microUSD
         let route = client.claimSummaryRoute(schemaName: schemaName)
         let prepared: Prepared<Context, Proposal> = try await database.queue.write { db in
@@ -335,21 +338,25 @@ actor TopicGrouper {
                let cache = try? JSONDecoder().decode(Cache<Proposal>.self, from: data), cache.fingerprint == fingerprint {
                 return .cached(cache.proposal)
             }
-            if !route.usesHostedAllowance, try SpendLedger.over(db, now: stamp, timeZone: .current, threshold: threshold,
+            if !route.usesHostedAllowance, !personal, try SpendLedger.over(db, now: stamp, timeZone: .current, threshold: threshold,
                                              reserved: SpendHolds.inFlight(db)) { throw Failure.allowance }
             // Counted with the other small organizing calls (template ideas, Suggest Sections) under Summaries.
             try db.execute(sql: "INSERT INTO template_result_attempt(started_at,model,provider) VALUES(?,?,?)", arguments: [stamp, model, settings.provider])
-            return .send(payload, fingerprint, db.lastInsertedRowID)
+            return .send(payload, fingerprint, db.lastInsertedRowID,
+                         personal ? try OwnModelSummaryRouter.privateIntervals(db) : [])
         }
-        let payload: Context, fingerprint: String, attempt: Int64
+        let payload: Context, fingerprint: String, attempt: Int64, intervals: [String]
         switch prepared {
         case .cached(let proposal): return proposal
-        case .send(let value, let hash, let id): payload = value; fingerprint = hash; attempt = id
+        case .send(let value, let hash, let id, let scope): payload = value; fingerprint = hash; attempt = id; intervals = scope
         }
         var request = StructuredRequest(model: model, system: system, input: String(decoding: payload.data, as: UTF8.self),
                                         schemaName: schemaName, schema: schema)
         request.outputCap = outputCap
         request.provider = ProcessingProvider(rawValue: settings.provider)
+        if personal {
+            request.personalSummaryGate = { [database] in try database.queue.read(OwnModelSummaryRouter.privateIntervals) == intervals }
+        }
         request.effort = effort
         let snapshot = ProviderModel.storedSnapshot(model: model, defaults: defaults)
         request.supportedParameters = snapshot?.supportedParameters ?? []
@@ -367,7 +374,8 @@ actor TopicGrouper {
         do { reply = try await client.summarize(request, route: route) } catch { failure = error }
         let paid = failure as? ProviderFailure
         let offline = (failure as? URLError).map { ProcessingTransport.classify($0, cancelled: false) == .offline } ?? false
-        let unsent = reply == nil && ((paid?.error ?? failure as? ProviderError) == .authentication || failure.map(HostedSummaryError.releaseWriterClaim) == true || offline)
+        let unsent = reply == nil && ((paid?.error ?? failure as? ProviderError) == .authentication || failure.map(HostedSummaryError.releaseWriterClaim) == true
+            || (personal && failure.map(OwnModelSummaryRouter.didNotComplete) == true) || offline)
         let proposal = reply.flatMap { $0.outcome == .completed ? validate($0.json, payload) : nil }
         let ended = now()
         let committed: Void? = try? await database.queue.write { db in
@@ -375,7 +383,7 @@ actor TopicGrouper {
                 try db.execute(sql: "DELETE FROM template_result_attempt WHERE id=?", arguments: [attempt])
                 return
             }
-            let cost = reply?.cost ?? paid?.cost ?? .unknown, usage = reply?.usage ?? paid?.usage ?? ProviderUsage()
+            let cost = reply?.cost ?? paid?.cost ?? (personal ? OwnModelSummaryRouter.free : .unknown), usage = reply?.usage ?? paid?.usage ?? ProviderUsage()
             try db.execute(sql: "UPDATE template_result_attempt SET ended_at=?,cost_microusd=?,cost_source=?,input_tokens=?,cached_tokens=?,output_tokens=?,reasoning_tokens=?,response_id=? WHERE id=?",
                            arguments: [ended, cost.microUSD, cost.source.rawValue, usage.inputTokens, usage.cachedTokens, usage.outputTokens,
                                        usage.reasoningTokens, reply?.responseID ?? paid?.responseID, attempt])
@@ -392,7 +400,7 @@ actor TopicGrouper {
 
     private enum Prepared<Context, Proposal> {
         case cached(Proposal)
-        case send(Context, String, Int64)
+        case send(Context, String, Int64, [String])
     }
     private struct Cache<Proposal: Codable>: Codable {
         let fingerprint: String

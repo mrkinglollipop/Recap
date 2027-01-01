@@ -54,7 +54,7 @@ struct AskToolLoop {
         let cost: ProviderCost
         let responseID: String?
     }
-    enum State { case answered, incomplete, cancelled, failed(ProviderError), hostedFailed(HostedAskFailure), exchangeGone }
+    enum State { case answered, incomplete, cancelled, failed(ProviderError), hostedFailed(HostedAskFailure), ownModelFailed(OwnModelError), exchangeGone }
     struct Outcome {
         let state: State
         let text: String
@@ -62,6 +62,10 @@ struct AskToolLoop {
         let finalAttempt: Receipt?
         /// Set for a Recap Cloud exchange so its receipt can be acknowledged after the phone saves the answer.
         var hostedExchangeID: UUID? = nil
+        /// Inherited hosted history anchors carried by this request, kept for privacy checks without visible citations.
+        var historySources: [AskStore.Anchor] = []
+        var historyScopes = HostedAskScopes()
+        var hadHostedAttachments = false
     }
     struct Progress { let phrase: String; let costMicroUSD: Int64; let hasUnknownCost: Bool; var steps: [AskActivity.Step] = []; var isStreaming = false }
     let database: RecapDatabase

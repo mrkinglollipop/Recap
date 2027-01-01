@@ -303,6 +303,7 @@ actor TemplateResultService {
         }
         static func from(_ error: Error) -> Failure {
             if let failure = error as? Failure { return failure }
+            if let personal = error as? OwnModelError { return .provider(personal.errorDescription ?? "Couldn’t write this recap.") }
             if let hosted = error as? HostedSummaryError { return .provider(hosted.message) }
             if error is URLError { return .network }
             let provider = (error as? ProviderFailure)?.error ?? (error as? ProviderError)
@@ -328,6 +329,12 @@ actor TemplateResultService {
         let fingerprint: String
         let purchaseFingerprint: String
         let lines: [String: ExtractionSource]
+        init(text: String, fingerprint: String, purchaseFingerprint: String, lines: [String: ExtractionSource]) {
+            self.text = text
+            self.fingerprint = fingerprint
+            self.purchaseFingerprint = purchaseFingerprint
+            self.lines = lines
+        }
     }
 
     let database: RecapDatabase
@@ -360,22 +367,15 @@ actor TemplateResultService {
                 throw HostedSummaryError(message: HostedConversationEligibility.privateNotice, unsent: true)
             }
         }
-        let lines: [ProcessingStore.TranscriptLine]
-        if hosted != nil {
-            // Saved speaker names may have come from earlier conversations.
-            lines = transcript.lines.map { line in
-                var clean = line
-                clean.speaker = nil
-                return clean
-            }
-        } else { lines = transcript.lines }
         let built = try LocalExtractionInput.build(startTime: row["start_time"], endTime: row["end_time"], timeZone: timeZone,
-                                                   lines: lines, template: outline)
+                                                   lines: transcript.lines, template: outline)
         if hosted != nil {
-            // The supplied outline is formatting; don't include cached recaps, extracted items, or saved names.
-            return Input(text: built.text, fingerprint: RefreshInputs.hash(built.text),
-                         purchaseFingerprint: RefreshInputs.hash(built.text + "\ntemplate-prompt-v\(TemplateResults.promptVersion)"),
-                         lines: built.sourceMap)
+            // The supplied outline is formatting, and current speaker names on the eligible lines are allowed.
+            // Don't include cached recaps, extracted items, or saved person data.
+            let input = Input(text: built.text, fingerprint: RefreshInputs.hash(built.text),
+                              purchaseFingerprint: RefreshInputs.hash(built.text + "\ntemplate-prompt-v\(TemplateResults.promptVersion)"),
+                              lines: built.sourceMap)
+            return input
         }
         func field(_ value: String) -> String {
             value.replacingOccurrences(of: "\\", with: "\\\\")
@@ -439,6 +439,7 @@ actor TemplateResultService {
         // Use the First Recap model, not Improve With.
         let stamp = now(), settings = ConversationBuilder.JobSettings.current(defaults: defaults).firstRecapSettings
         let model = settings.model
+        let personal = settings.provider == ProcessingProvider.ownModel.rawValue
         let item = "template:\(conversationID):\(template.uid)"
         let route = client.claimSummaryRoute(schemaName: "template_result")
         let hosted: HostedConversationEligibility?
@@ -449,12 +450,9 @@ actor TemplateResultService {
             guard let input = try Self.input(db, database: database, conversationID: conversationID, outline: template.outline, hosted: hosted) else { throw Failure.noTranscript }
             if !force, let saved = try TemplateResults.load(db, conversationID: conversationID, templateUID: template.uid),
                saved.fingerprint == input.fingerprint { return .saved(saved) }
-            // A saved custom outline can contain text from a pre-join template suggestion. Until
-            // its origin is recorded, do not forward it as context even for an eligible recording.
-            if hosted != nil, !RecapTemplate.Role.allCases.map(RecapTemplates.builtIn).contains(template.outline) {
-                throw HostedSummaryError.unverifiableSource
-            }
-            if !route.usesHostedAllowance, try SpendLedger.over(db, now: stamp, timeZone: .current, threshold: SpendThreshold(defaults: defaults).microUSD,
+            // An owner's own outline is formatting text and may be sent for an eligible conversation.
+            // The hosted source check and Privacy rechecks still validate the conversation before sending.
+            if !route.usesHostedAllowance, !personal, try SpendLedger.over(db, now: stamp, timeZone: .current, threshold: SpendThreshold(defaults: defaults).microUSD,
                                              reserved: SpendHolds.inFlight(db)) { throw Failure.allowance }
             guard try RefreshInputs.purchase(db, item: item, fingerprint: input.purchaseFingerprint, now: stamp) else { throw Failure.repeated }
             try db.execute(sql: "INSERT INTO template_result_attempt(started_at,model,provider) VALUES(?,?,?)", arguments: [stamp, model, settings.provider])
@@ -477,6 +475,11 @@ actor TemplateResultService {
         request.hostedSummaryValidation = { TemplateResults.validate($0, headings: template.headings, lines: input.lines, tier: tier) != nil }
         request.outputCap = TemplateResults.outputCap(for: tier)
         request.provider = ProcessingProvider(rawValue: settings.provider)
+        if personal {
+            request.personalSummaryGate = { [database] in
+                try database.queue.read { try !RuleProcessingIntervals.conversation($0, id: conversationID).isKeptPrivate }
+            }
+        }
         let accountEffort = ProcessingEffort(rawValue: settings.effort)
         request.effort = tier == .detailed && (accountEffort.flatMap { ProcessingEffort.allCases.firstIndex(of: $0) } ?? 0)
             < (ProcessingEffort.allCases.firstIndex(of: .high) ?? 0) ? .high : accountEffort
@@ -500,6 +503,7 @@ actor TemplateResultService {
                                               outline: template.outline, fingerprint: input.fingerprint, body: body,
                                               model: model, costMicroUSD: reply.cost.microUSD, createdAt: now())
             try write { db in
+                if personal, try RuleProcessingIntervals.conversation(db, id: conversationID).isKeptPrivate { throw Failure.keptPrivate }
                 try Self.finish(db, attempt: attempt, at: now(), cost: reply.cost, usage: reply.usage, responseID: reply.responseID)
                 // A conversation deleted or forgotten during the call keeps nothing.
                 guard try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM conversation WHERE id=?)", arguments: [conversationID]) == true,
@@ -515,6 +519,7 @@ actor TemplateResultService {
             // charged the request, so it stays a counted attempt with unknown cost, as in ProfileLearning.
             let unsent = (paid?.error ?? error as? ProviderError) == .authentication
                 || HostedSummaryError.releaseWriterClaim(error)
+                || (personal && OwnModelSummaryRouter.didNotComplete(error))
                 || (error is URLError && ProcessingTransport.classify(error, cancelled: false) == .offline)
             try? write { db in
                 if unsent && result == nil {
@@ -523,7 +528,7 @@ actor TemplateResultService {
                     try RefreshInputs.unsent(db, item: item, fingerprint: input.purchaseFingerprint)
                 } else {
                     let billed = result.flatMap { first in paid.map { Self.combined(first, usage: $0.usage, cost: $0.cost, responseID: $0.responseID) } }
-                    try Self.finish(db, attempt: attempt, at: now(), cost: billed?.cost ?? result?.cost ?? paid?.cost ?? .unknown,
+                    try Self.finish(db, attempt: attempt, at: now(), cost: billed?.cost ?? result?.cost ?? paid?.cost ?? (personal ? OwnModelSummaryRouter.free : .unknown),
                                     usage: billed?.usage ?? result?.usage ?? paid?.usage ?? ProviderUsage(),
                                     responseID: billed?.responseID ?? result?.responseID ?? paid?.responseID)
                 }

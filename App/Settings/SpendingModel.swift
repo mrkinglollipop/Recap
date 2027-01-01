@@ -86,6 +86,9 @@ import GRDB
         if case .conversation = improveScope { return progress.blocksOtherWrites }
         return progress.running
     }
+    func canImprove(_ plan: ImprovePlan) -> Bool {
+        plan.settings.provider == ProcessingProvider.ownModel.rawValue || settings.improveKeySaved
+    }
     func beginImprove() {
         refresh()
         guard let plan, !busy, !improveBlocked else { return }
@@ -153,6 +156,7 @@ import GRDB
         case .google: return month.googleMicroUSD
         case .xai: return month.xaiMicroUSD
         case .openrouter: return month.openRouterMicroUSD
+        case .ownModel: return 0
         }
     }
 }

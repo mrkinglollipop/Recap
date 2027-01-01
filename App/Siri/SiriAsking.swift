@@ -52,6 +52,7 @@ final class SiriQuestionRun {
             }
             switch state {
             case .failed(let error): failure = error.errorDescription
+            case .ownModelFailed(let error): failure = error.errorDescription
             case .hostedFailed(let hosted): failure = hosted.message
             default: break
             }

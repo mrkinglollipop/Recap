@@ -274,6 +274,19 @@ final class OutsideAudioPlacement {
             // if anything remains that this delete cannot clean safely.
             if try ImportLanes.privateFileBlocksDelete(db, importID: id) { throw ImportLaneError.privateMadeFile }
             let entities = try ImportLanes.entityCandidates(db, importID: id)
+            let hostedGenerations = try String.fetchAll(db, sql: """
+                SELECT j.generation FROM job j WHERE j.kind='extract' AND j.target IN
+                  (SELECT CAST(id AS TEXT) FROM conversation WHERE import_id=:id)
+                  AND (EXISTS(SELECT 1 FROM setting WHERE key='hosted.current.' || j.generation)
+                    OR EXISTS(SELECT 1 FROM setting WHERE key>='hosted.id.' AND key<'hosted.id/' AND value=j.generation))
+                UNION
+                SELECT j.generation FROM job j JOIN job_input i ON i.job_id=j.id
+                  JOIN segment s ON s.id=i.segment_id WHERE s.import_id=:id
+                  AND (EXISTS(SELECT 1 FROM setting WHERE key='hosted.current.' || j.generation)
+                    OR EXISTS(SELECT 1 FROM setting WHERE key>='hosted.id.' AND key<'hosted.id/' AND value=j.generation))
+                """, arguments: ["id": id])
+            let stamp = Int64(Date().timeIntervalSince1970 * 1000)
+            for generation in hostedGenerations { try ForgetSteps.cancelGeneration(db, generation: generation, at: stamp) }
             try prepareRows(db)
             if try ImportLanes.blocksDelete(db, importID: id) { throw ImportLaneError.derivedRowsExist }
             let version = try String.fetchOne(db, sql: "SELECT sqlite_version()")!.split(separator: ".").compactMap { Int($0) }

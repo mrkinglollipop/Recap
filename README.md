@@ -24,7 +24,7 @@ Recap is developed here on the `main` branch and shared under the [GNU Affero Ge
 
 You need an iPhone on iOS 27 or later. You can install a build through the [public TestFlight beta](https://testflight.apple.com/join/2aWsVdPR) (places are limited; see [Route B](docs/SETUP.md#route-b-someones-testflight-build)), or build the app yourself with a Mac, Xcode 27.3 or later, XcodeGen and an Apple Developer Program membership to sign it. You can [try the simulator](docs/SETUP.md#try-the-simulator-without-a-signing-account) without a signing account. With a supported on-device language model you can try a first recap without a server, subscription or API key. You can import a transcript or audio file without a pendant.
 
-Follow the [iPhone-first quickstart](docs/SETUP.md#iphone-first-quickstart) to install the app and make your first recap. If you get stuck, see [First recap troubleshooting](docs/FIRST-RECAP-HELP.md).
+Follow the [iPhone-first quickstart](docs/SETUP.md#iphone-first-quickstart) to install the app and make your first recap. You can also [use an OpenAI-compatible model on your computer](docs/SETUP.md#optional-use-a-model-on-your-computer). If you get stuck, see [First recap troubleshooting](docs/FIRST-RECAP-HELP.md).
 
 ## Run the server (optional)
 

@@ -164,8 +164,9 @@ final class BatchClientTests: XCTestCase {
         try database.queue.read { db in
             let applied = try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations ORDER BY rowid")
             try MigrationTestOrder.assertTail(applied, from: "imports-lanes")
-            let recent = ["scan1-rollup-touch", "fn1-footnote-links", "ast1-person-assistant",
-                          "server-first-recap-incomplete-repair", "connector-recording-evidence", "pendant-rest-tail", "hosted-ask-exchanges", "ring-custody-recording-uid"]
+            let recent = [
+                          "scan1-rollup-touch", "fn1-footnote-links", "ast1-person-assistant",
+                          "server-first-recap-incomplete-repair", "connector-recording-evidence", "pendant-rest-tail", "hosted-ask-exchanges", "ring-custody-recording-uid", "own-model-run-provider", "own-model-ask-exchanges"]
             XCTAssertEqual(Array(applied.suffix(recent.count)), recent)
             XCTAssertEqual(try db.columns(in: "batch_member").map(\.name), ["submission_id", "job_id", "attempt_id", "custom_id", "result_at", "body_sha", "dropped_at"])
             let batchTail = ["error", "missed_at", "creates", "last_create_at", "reconcile_until", "reconciled_at",

@@ -48,7 +48,8 @@ final class HostedSummaryTests: XCTestCase {
         let personal = RecordingSummaryClient()
         let router: HostedSummaryRouter
         init(info: [String: Any], active: Bool = true, joinedAt: Int64 = 0, now: @escaping () -> Int64 = { 1_800_000_000_000 },
-             onDeviceOnly: @escaping @Sendable () -> Bool = { false }) throws {
+             onDeviceOnly: @escaping @Sendable () -> Bool = { false },
+             transport: ((FakeHostedServer) -> AccountHTTPTransport)? = nil) throws {
             config = try XCTUnwrap(HostedCloudConfiguration(info: info))
             store = HostedCloudMembershipStore(items: items)
             try store.save(HostedCloudMembership(origin: config.origin,
@@ -56,7 +57,8 @@ final class HostedSummaryTests: XCTestCase {
                 joinedAt: joinedAt, active: active))
             root = FileManager.default.temporaryDirectory.appendingPathComponent("hosted-summary-\(UUID().uuidString)", isDirectory: true)
             jobs = HostedJobStore(root: root)
-            let executor = HostedSummaryExecutor(configuration: config, membershipStore: store, jobStore: jobs, http: server,
+            let executor = HostedSummaryExecutor(configuration: config, membershipStore: store, jobStore: jobs,
+                                                 http: transport?(server) ?? server,
                                                  now: now, onDeviceOnly: onDeviceOnly, pollInterval: .milliseconds(5), timeout: .seconds(2))
             router = HostedSummaryRouter(personal: personal, hosted: executor, configuration: config, membershipStore: store,
                                          onDeviceOnly: onDeviceOnly)
@@ -111,11 +113,12 @@ final class HostedSummaryTests: XCTestCase {
         let defaults = try AccountSettings(database: fixture.database)
         let plain = RecordingSummaryClient()
         let ordinary = HostedSummaryRouter.wrap(plain, database: fixture.database, defaults: defaults, info: [:])
-        XCTAssertTrue(ordinary is RecordingSummaryClient)
+        XCTAssertTrue(ordinary is OwnModelSummaryRouter)
         let root = try XCTUnwrap(fixture.database.storageRoot)
         defer { try? FileManager.default.removeItem(at: root.appendingPathComponent("hosted-summary-jobs", isDirectory: true)) }
         let hosted = HostedSummaryRouter.wrap(plain, database: fixture.database, defaults: defaults, info: configInfo)
-        XCTAssertTrue(hosted is HostedSummaryRouter)
+        XCTAssertTrue(hosted is OwnModelSummaryRouter)
+        XCTAssertTrue((hosted as? OwnModelSummaryRouter)?.next is HostedSummaryRouter)
     }
 
     func testHostedTopicClaimDoesNotFallBackToPersonalAfterLeaving() async throws {
@@ -149,6 +152,29 @@ final class HostedSummaryTests: XCTestCase {
         XCTAssertTrue(h.server.putRequests.isEmpty)
         XCTAssertTrue(h.personal.requests.isEmpty)
     }
+    func testSelectingOwnModelDuringHostedSummaryStopsTheNextHostedCall() async throws {
+        let fixture = try QueueFixture()
+        let defaults = try AccountSettings(database: fixture.database)
+        let selection = OwnModelSelection(defaults: defaults, items: FakeArchiveSecItems())
+        let h = try Harness(info: configInfo, transport: { server in
+            HostedSummaryHook(server: server) {
+                _ = try selection.activate(endpoint: OwnModelEndpoint("https://desk.example.com"),
+                                           model: .init(id: "fixture"), key: nil)
+            }
+        })
+        let router = OwnModelSummaryRouter(next: h.router, selection: selection, onDeviceOnly: { false })
+        do {
+            _ = try await router.summarize(request())
+            XCTFail("Selecting a personal model during a hosted job must stop the next hosted call")
+        } catch let error as HostedSummaryError {
+            XCTAssertEqual(error, .routeChanged)
+        }
+        XCTAssertEqual(h.server.putKinds, ["summary"])
+        XCTAssertEqual(h.server.putIDs.count, 1)
+        XCTAssertEqual(h.server.requests.compactMap { $0.httpMethod }, ["GET", "PUT"], "No lookup or result call after the selection changes")
+        XCTAssertTrue(h.personal.requests.isEmpty)
+    }
+
     // MARK: - Limits
 
     func testPausedSummaryAllowanceUsesExistingWordingAndSendsNothing() async throws {
@@ -346,29 +372,182 @@ final class HostedSummaryTests: XCTestCase {
         XCTAssertEqual(try topics.topic(topic)?.summary,
                        "Summary of the newer recording. Conversations from before you joined Recap Cloud aren’t included.")
     }
-    func testHostedTemplateDoesNotSendAnOutlineWithUnknownProvenance() async throws {
+    func testHostedTemplateSendsTheOwnersOutlineAndStillRechecksPrivacy() async throws {
         let fixture = try QueueFixture()
         let conversation = try fixture.conversation([("New recording fixture", t0, t0 + 10_000)])
         let h = try Harness(info: configInfo, now: { fixture.now })
+        h.server.dayResult = #"{"intro":"Fixture intro.","sections":[],"visuals":[]}"#
         let service = TemplateResultService(database: fixture.database, defaults: try AccountSettings(database: fixture.database),
                                             client: h.router, now: { fixture.now })
         let template = RecapTemplate(uid: "template-fixture", name: "Fixture template",
-                                     outline: "Unproven historical detail", role: nil)
+                                     outline: "Synthetic heading · Follow-ups", role: nil)
+        let record = try await service.generate(conversationID: conversation, template: template)
+        XCTAssertEqual(record.outline, template.outline)
+        XCTAssertEqual(h.server.putKinds, ["summary"])
+        let wire = String(decoding: try XCTUnwrap(h.server.putRequests.first?.httpBody), as: UTF8.self)
+        XCTAssertTrue(wire.contains("Synthetic heading"), wire)
+        XCTAssertTrue(h.personal.requests.isEmpty)
+
+        let privateFixture = try QueueFixture()
+        let privateConversation = try privateFixture.conversation([("Forgotten recording fixture", t0, t0 + 10_000)])
+        try privateFixture.write { db in
+            try db.execute(sql: "INSERT INTO forgotten_range(segment_id,start_time,end_time) VALUES(1,?,?)",
+                           arguments: [t0, t0 + 10_000])
+        }
+        let h2 = try Harness(info: configInfo, now: { privateFixture.now })
+        let service2 = TemplateResultService(database: privateFixture.database, defaults: try AccountSettings(database: privateFixture.database),
+                                             client: h2.router, now: { privateFixture.now })
         do {
-            _ = try await service.generate(conversationID: conversation, template: template)
-            XCTFail("Expected the unproven outline to stay on this phone")
+            _ = try await service2.generate(conversationID: privateConversation, template: template)
+            XCTFail("Expected the private conversation to stay on this phone")
         } catch let error as HostedSummaryError {
             XCTAssertTrue(error.unsent)
         }
-        XCTAssertTrue(h.server.putRequests.isEmpty)
-        XCTAssertTrue(h.personal.requests.isEmpty)
+        XCTAssertTrue(h2.server.putRequests.isEmpty)
+        XCTAssertTrue(h2.personal.requests.isEmpty)
+    }
+
+    func testHostedTemplateIncludesCurrentSpeakerNamesOnEligibleLines() throws {
+        let fixture = try QueueFixture()
+        let conversation = try fixture.conversation([("Synthetic cinnamon note.", t0, t0 + 5_000)])
+        try fixture.write { db in
+            try db.execute(sql: "INSERT INTO person(name,owner_named) VALUES('Avery',1)")
+            let id = db.lastInsertedRowID
+            try db.execute(sql: "INSERT INTO speaker_turn(segment_id,start_time,end_time,batch_start,batch_label,person_id,assignment,confidence) VALUES(1,?,?,?,'S1',?,'owner',1)",
+                           arguments: [t0, t0 + 5_000, t0, id])
+        }
+        let eligibility = HostedConversationEligibility(joinedAt: t0 - 1)
+        let hosted = try fixture.database.queue.read { db in
+            try XCTUnwrap(TemplateResultService.input(db, database: fixture.database, conversationID: conversation,
+                                                      outline: "Fixture headings", hosted: eligibility))
+        }
+        XCTAssertTrue(hosted.text.contains("Avery: Synthetic cinnamon note."), hosted.text)
+        XCTAssertFalse(hosted.text.contains("RECAP:"), "Hosted template input carries no cached recap or historical facts")
+        let own = try fixture.database.queue.read { db in
+            try XCTUnwrap(TemplateResultService.input(db, database: fixture.database, conversationID: conversation, outline: "Fixture headings"))
+        }
+        XCTAssertTrue(own.text.contains("SPEAKERS:") && own.text.contains("Avery"), own.text)
+        XCTAssertTrue(own.text.contains("Avery: Synthetic cinnamon note."), own.text)
+    }
+
+    func testHostedTemplateRechecksPrivacyBeforeBuildingInput() throws {
+        let fixture = try QueueFixture()
+        let conversation = try fixture.conversation([("Synthetic private line.", t0, t0 + 5_000)])
+        try fixture.write { db in
+            try db.execute(sql: "INSERT INTO rule_processing_interval(rule_id,start_time,end_time,private_level,priority) VALUES('fixture-private',?,?,'noCloudAI',0)",
+                           arguments: [t0 - 1, t0 + 6_000])
+        }
+        let eligibility = HostedConversationEligibility(joinedAt: t0 - 86_400_000)
+        XCTAssertThrowsError(try fixture.database.queue.read { db in
+            try TemplateResultService.input(db, database: fixture.database, conversationID: conversation,
+                                            outline: "Fixture headings", hosted: eligibility)
+        }) { error in
+            XCTAssertEqual((error as? HostedSummaryError)?.unsent, true)
+        }
+    }
+
+    func testHostedProfileLearningKeepsCurrentSpeakerNamesWithEligibleLines() throws {
+        let fixture = try QueueFixture()
+        let conversation = try fixture.conversation([("I always add cinnamon to my morning oats.", t0, t0 + 5_000)])
+        try fixture.write { db in
+            try db.execute(sql: "INSERT INTO person(name,owner_named) VALUES('Avery',1)")
+            let id = db.lastInsertedRowID
+            try db.execute(sql: "INSERT INTO speaker_turn(segment_id,start_time,end_time,batch_start,batch_label,person_id,assignment,confidence) VALUES(1,?,?,?,'S1',?,'owner',1)",
+                           arguments: [t0, t0 + 5_000, t0, id])
+        }
+        let eligibility = HostedConversationEligibility(joinedAt: t0 - 1)
+        let hosted = try fixture.database.queue.read { db in
+            try XCTUnwrap(ProfileLearning.input(db, database: fixture.database, conversationID: conversation,
+                                                timeZone: TimeZone(secondsFromGMT: 0)!, hosted: eligibility))
+        }
+        XCTAssertTrue(hosted.text.contains("[c1] Avery: I always add cinnamon"), hosted.text)
+        XCTAssertTrue(hosted.candidates.contains { $0.name == "Avery" }, "The current speaker name may identify a candidate even when unspoken")
+    }
+
+    func testHostedOrganizeSendsOnlyOwnerTopicsWithEligibleMembers() throws {
+        let fixture = try QueueFixture()
+        let day: Int64 = 86_400_000
+        let old = try fixture.conversation([("Synthetic old line.", t0 - day, t0 - day + 5_000)])
+        let eligible = try fixture.conversation([("Synthetic eligible line.", t0, t0 + 5_000)])
+        let privateConversation = try fixture.conversation([("Synthetic private line.", t0 + day, t0 + day + 5_000)])
+        let forgotten = try fixture.conversation([("Synthetic forgotten line.", t0 + 2 * day, t0 + 2 * day + 5_000)])
+        try fixture.write { db in
+            try db.execute(sql: "INSERT INTO rule_processing_interval(rule_id,start_time,end_time,private_level,priority) VALUES('fixture-private',?,?,'noCloudAI',0)",
+                           arguments: [t0 + day - 1, t0 + day + 6_000])
+            try db.execute(sql: "INSERT INTO forgotten_range(segment_id,start_time,end_time) VALUES(1,?,?)",
+                           arguments: [t0 + 2 * day, t0 + 2 * day + 5_000])
+        }
+        let store = PeopleTopicsStore(database: fixture.database, now: { fixture.now })
+        _ = try store.createTopic(title: "Zero member fixture")
+        let eligibleTopic = try store.createTopic(title: "Eligible member fixture")
+        try store.add(conversation: eligible, toTopic: eligibleTopic)
+        let kept = try store.createTopic(title: "Kept title fixture")
+        try store.add(conversation: old, toTopic: kept)
+        _ = try store.remove(conversation: old, fromTopic: kept)
+        try store.add(conversation: eligible, toTopic: kept)
+        let oldOnly = try store.createTopic(title: "Old only fixture")
+        try store.add(conversation: old, toTopic: oldOnly)
+        let privateOnly = try store.createTopic(title: "Private only fixture")
+        try store.add(conversation: privateConversation, toTopic: privateOnly)
+        let forgottenOnly = try store.createTopic(title: "Forgotten only fixture")
+        try store.add(conversation: forgotten, toTopic: forgottenOnly)
+        let mixed = try store.createTopic(title: "Mixed member fixture")
+        try store.add(conversation: eligible, toTopic: mixed)
+        try store.add(conversation: old, toTopic: mixed)
+
+        let input = try fixture.database.queue.read { db in
+            try TopicGrouper.input(db, hosted: HostedConversationEligibility(joinedAt: t0 - 1))
+        }
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: input.data) as? [String: Any])
+        let rows = try XCTUnwrap(object["topics"] as? [[String: Any]])
+        let titles = Set(rows.compactMap { $0["title"] as? String })
+        XCTAssertEqual(titles, Set(["Eligible member fixture", "Kept title fixture"]))
+        XCTAssertTrue(rows.allSatisfy { $0["summary"] == nil })
+    }
+
+    func testHostedOrganizeRechecksMemberEligibilityBeforeTransmit() async throws {
+        let fixture = try QueueFixture()
+        let day: Int64 = 86_400_000
+        let first = try fixture.conversation([("Synthetic first line.", t0, t0 + 5_000)])
+        let rest = try fixture.conversation([("Synthetic other line.", t0 + day, t0 + day + 5_000)])
+        let store = PeopleTopicsStore(database: fixture.database, now: { fixture.now })
+        let membership = HostedCloudMembership(origin: URL(string: "https://cloud.example.com")!,
+            session: AccountSession(token: "fixture-token", accountID: "fixture-account", appleUser: "fixture-user", created: true),
+            joinedAt: t0 - 1, active: true)
+        let fake = HostedOrganizeClient(membership: membership)
+        let firstTopic = try store.createTopic(title: "Fixture first topic")
+        try store.add(conversation: first, toTopic: firstTopic)
+        for index in 0..<8 {
+            let topic = try store.createTopic(title: "Fixture topic \(index)")
+            try store.add(conversation: rest, toTopic: topic)
+        }
+        fake.beforeCheck = {
+            try fixture.write { db in
+                try db.execute(sql: "INSERT INTO rule_processing_interval(rule_id,start_time,end_time,private_level,priority) VALUES('fixture-private',?,?,'noCloudAI',0)",
+                               arguments: [t0 - 1, t0 + 6_000])
+            }
+        }
+        let grouper = TopicGrouper(database: fixture.database, defaults: try AccountSettings(database: fixture.database),
+                                   client: fake, now: { fixture.now })
+        do {
+            _ = try await grouper.proposal()
+            XCTFail("Expected the transmit-time recheck to refuse changed sources")
+        } catch let error as HostedSummaryError {
+            XCTAssertTrue(error.unsent)
+            XCTAssertEqual(error.message, HostedSummaryError.unverifiableSource.message)
+        }
+        XCTAssertEqual(fake.requests.count, 1)
     }
     func testTopicGrouperOrganizeRoutesToHostedSummary() async throws {
         let fixture = try QueueFixture()
+        let conversation = try fixture.conversation([("Synthetic organize fixture line.", t0, t0 + 5_000)])
         let store = PeopleTopicsStore(database: fixture.database, now: { fixture.now })
         let titles = ["Seed starting", "Herb garden", "Planter boxes", "Orion charging", "Orion dashboard", "Model P roof rack", "Pottery class", "Glaze mixing", "Credit card payoff"]
         var ids: [String: Int64] = [:]
-        for title in titles { ids[title] = try store.createTopic(title: title) }
+        for title in titles {
+            ids[title] = try store.createTopic(title: title)
+            try store.add(conversation: conversation, toTopic: ids[title]!)
+        }
         let topics = titles.compactMap { ids[$0] }.map { String($0) }
         let carTitles = ["Orion charging", "Orion dashboard", "Model P roof rack"]
         let carTopics = carTitles.compactMap { ids[$0] }.map { String($0) }
@@ -382,6 +561,44 @@ final class HostedSummaryTests: XCTestCase {
         XCTAssertEqual(h.server.putKinds, ["summary"])
         XCTAssertEqual(Set(proposal.groups.flatMap(\.topics)), Set(topics.compactMap { Int64($0) }))
         XCTAssertTrue(h.personal.requests.isEmpty)
+    }
+}
+
+private final class HostedOrganizeClient: TopicSummaryClient, @unchecked Sendable {
+    let membership: HostedCloudMembership
+    var beforeCheck: () throws -> Void = {}
+    var requests: [StructuredRequest] = []
+    init(membership: HostedCloudMembership) { self.membership = membership }
+    func claimSummaryRoute(schemaName: String) -> SummaryRoute { .hosted(membership) }
+    func summarize(_ request: StructuredRequest, route: SummaryRoute) async throws -> StructuredResult {
+        try await summarize(request)
+    }
+    func summarize(_ request: StructuredRequest) async throws -> StructuredResult {
+        requests.append(request)
+        try beforeCheck()
+        try request.hostedSourceCheck?(HostedConversationEligibility(joinedAt: membership.joinedAt))
+        return StructuredResult(json: .object(["groups": .array([]), "merge": .array([])]), usage: ProviderUsage(),
+                                cost: ProviderCost(microUSD: 0, source: .priceTable), responseID: "fixture", outcome: .completed)
+    }
+}
+
+private final class HostedSummaryHook: AccountHTTPTransport, @unchecked Sendable {
+    private let server: FakeHostedServer
+    private let activate: () throws -> Void
+    private var activated = false
+
+    init(server: FakeHostedServer, activate: @escaping () throws -> Void) {
+        self.server = server
+        self.activate = activate
+    }
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        let result = try await server.data(for: request)
+        if request.httpMethod == "PUT", !activated {
+            activated = true
+            try activate()
+        }
+        return result
     }
 }
 

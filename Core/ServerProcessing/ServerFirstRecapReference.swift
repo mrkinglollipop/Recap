@@ -57,7 +57,7 @@ struct ServerFirstRecapReference: Codable, Equatable {
     }
 
     static func isEligible(_ db: Database, job: ProcessingQueue.Job) throws -> Bool {
-        guard job.kind == "extract", job.desired, !["ask", "improve", "owner_update"].contains(job.reason),
+        guard job.kind == "extract", job.provider != ProcessingProvider.ownModel.rawValue, job.desired, !["ask", "improve", "owner_update"].contains(job.reason),
               let id = Int64(job.target) else { return false }
         return try Bool.fetchOne(db, sql: """
                 SELECT EXISTS(SELECT 1 FROM conversation c JOIN job j ON j.id=? AND j.desired=1 AND j.input_rev=c.transcript_rev

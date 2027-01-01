@@ -64,74 +64,217 @@ struct AskPrompt {
     /// questions asked before joining or in a chat begun with a personal key never travel to the hosted relay.
     func request(question: String, scope: AskStore.Scope, threadID: Int64?, excluding exchangeID: Int64? = nil,
                  model: String = "x-ai/grok-4.7", screenHint: String = "", timeZone: TimeZone = .autoupdatingCurrent,
-                 hostedAfter: Int64? = nil) throws -> AskWireRequest {
+                 hostedAfter: Int64? = nil, ownModelSelection: UUID? = nil) throws -> AskWireRequest {
+        try buildRequest(question: question, scope: scope, threadID: threadID, excluding: exchangeID, model: model,
+                         screenHint: screenHint, timeZone: timeZone, hostedAfter: hostedAfter,
+                         ownModelSelection: ownModelSelection).request
+    }
+
+    /// The hosted request plus every prior answer source it includes, so the loop can recheck them before sending.
+    func hostedRequest(question: String, scope: AskStore.Scope, threadID: Int64?, excluding exchangeID: Int64? = nil,
+                       model: String = "x-ai/grok-4.7", screenHint: String = "", timeZone: TimeZone = .autoupdatingCurrent,
+                       joinedAt: Int64) throws -> HostedAskRequest {
+        try buildRequest(question: question, scope: scope, threadID: threadID, excluding: exchangeID, model: model,
+                         screenHint: screenHint, timeZone: timeZone, hostedAfter: joinedAt)
+    }
+
+    /// Every anchor evidence an earlier hosted answer carried: its visible sources plus inherited history spans.
+    /// Returns nil when the answer has no visible source, any span is no longer eligible, or captured inputs went missing.
+    private func hostedHistoryEvidence(_ db: Database, exchangeID: Int64, exchangeUID: String,
+                                       eligibility: HostedConversationEligibility) throws -> (anchors: [AskStore.Anchor], scopes: HostedAskScopes)? {
+        let visible = try Row.fetchAll(db, sql: "SELECT segment_id,start_time,end_time,quote FROM ask_exchange_source WHERE exchange_id=? ORDER BY start_time,end_time,segment_id,ref", arguments: [exchangeID])
+        guard !visible.isEmpty else { return nil }
+        var anchors: [AskStore.Anchor] = []
+        var seen = Set<AnchorKey>()
+        for source in visible {
+            let start: Int64 = source["start_time"], end: Int64 = source["end_time"], segment: Int64 = source["segment_id"]
+            guard try eligibility.safeSpan(db, start: start, end: end, segment: segment) else { return nil }
+            let anchor = AskStore.Anchor(segmentID: segment, startTime: start, endTime: end, quote: source["quote"])
+            if seen.insert(AnchorKey(anchor)).inserted { anchors.append(anchor) }
+        }
+        let inherited = try Row.fetchAll(db, sql: "SELECT segment_id,start_time,end_time FROM ask_exchange_input WHERE exchange_id=? AND kind='context' AND segment_id IS NOT NULL ORDER BY start_time,end_time,segment_id", arguments: [exchangeID])
+        let scopes: HostedAskScopes
+        if let stored = try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key=?", arguments: [HostedAskProvenance.key(exchangeUID)]) {
+            // Import deletion removes segment-linked rows. A mismatch means a source is missing.
+            guard let provenance = try? JSONDecoder().decode(HostedAskProvenance.self, from: Data(stored.utf8)),
+                  provenance.visibleCount == visible.count, provenance.inputCount == inherited.count,
+                  !provenance.hadAttachments,
+                  try provenance.scopes.eligible(db, eligibility) else { return nil }
+            scopes = provenance.scopes
+        } else {
+            guard inherited.isEmpty, try AskStore(database: database).attachments(db, exchangeID: exchangeID).isEmpty else { return nil }
+            scopes = .init()
+        }
+        for source in inherited {
+            let start: Int64 = source["start_time"], end: Int64 = source["end_time"], segment: Int64 = source["segment_id"]
+            guard try eligibility.safeSpan(db, start: start, end: end, segment: segment) else { return nil }
+            let anchor = AskStore.Anchor(segmentID: segment, startTime: start, endTime: end, quote: "")
+            if seen.insert(AnchorKey(anchor)).inserted { anchors.append(anchor) }
+        }
+        return (anchors, scopes)
+    }
+
+    private func buildRequest(question: String, scope: AskStore.Scope, threadID: Int64?, excluding exchangeID: Int64?,
+                              model: String, screenHint: String, timeZone: TimeZone,
+                              hostedAfter: Int64?, ownModelSelection: UUID? = nil) throws -> HostedAskRequest {
         try database.queue.read { db in
+            let hosted = hostedAfter.map { HostedConversationEligibility(joinedAt: $0) }
             // Only what the sql tool can read: no hidden-only tables and no coordinates (Audit 2 #19).
-            let schema = try AskSQLSandbox.schema(db)
-            let glossary = """
-            Times are wall-clock milliseconds, except capture segment and transcript_chunk times, which
-            are seconds and must be multiplied by 1000. thread holds topics. summary.scope='conversation'
-            belongs to conversation.id through scope_key (text). summary.body is JSON with title and gist
-            and, for rollups, the full day/week line. item.kind is promise, decision or fact; promise is a
-            spoken commitment (who said they would do what; Recap keeps no open or done state). A key detail is a
-            decision or fact the recap marked worth finding again: json_extract(summary.layout,
-            '$.notes."'||item.uid||'".key')=1. To make to-dos, create reminders from them. conversation_person links people; conversation_thread links topics. Imports
-            link segment.import_id and conversation.import_id to outside_import.id. made_item holds files.
-            conversation.ambient=1 with import_id null and a hidden_reason marks a recording Recap hid as not a
-            conversation (TV, background, a brief exchange, alone); an import is always shown. Count and list only
-            the rest unless asked.
-            sql reads only these tables; their CREATE statements are in sqlite_master.
-            """
+            let databaseSection: String
+            if hosted == nil {
+                let schema = try AskSQLSandbox.schema(db)
+                let glossary = """
+                Times are wall-clock milliseconds, except capture segment and transcript_chunk times, which
+                are seconds and must be multiplied by 1000. thread holds topics. summary.scope='conversation'
+                belongs to conversation.id through scope_key (text). summary.body is JSON with title and gist
+                and, for rollups, the full day/week line. item.kind is promise, decision or fact; promise is a
+                spoken commitment (who said they would do what; Recap keeps no open or done state). A key detail is a
+                decision or fact the recap marked worth finding again: json_extract(summary.layout,
+                '$.notes."'||item.uid||'".key')=1. To make to-dos, create reminders from them. conversation_person links people; conversation_thread links topics. Imports
+                link segment.import_id and conversation.import_id to outside_import.id. made_item holds files.
+                conversation.ambient=1 with import_id null and a hidden_reason marks a recording Recap hid as not a
+                conversation (TV, background, a brief exchange, alone); an import is always shown. Count and list only
+                the rest unless asked.
+                sql reads only these tables; their CREATE statements are in sqlite_master.
+                """
+                databaseSection = "\nDATABASE:\n" + schema.joined(separator: "\n") + "\n" + glossary
+            } else { databaseSection = "" }
             var history = ""
             var attachments: [AskAttachment] = []
+            var historySources: [AskStore.Anchor] = []
+            var historyScopes = HostedAskScopes()
             let store = AskStore(database: database)
             if let threadID {
-                let historySQL = "SELECT id,question,answer FROM ask_exchange WHERE thread_id=?"
-                    + (hostedAfter == nil ? "" : " AND asked_at > ? AND hosted=1") + " ORDER BY asked_at,id"
-                let historyArguments: StatementArguments = hostedAfter.map { [threadID, $0] } ?? [threadID]
+                // A personal endpoint can see follow-ups only for its own selection. Changing
+                // the endpoint creates a new UUID; cloud and device history never carry it.
+                let routeFilter: String
+                let historyArguments: StatementArguments
+                if let ownModelSelection {
+                    routeFilter = " AND e.own_model_selection=?"
+                    historyArguments = [threadID, ownModelSelection.uuidString]
+                } else if let hostedAfter {
+                    routeFilter = " AND e.asked_at > ? AND e.hosted=1 AND e.own_model_selection IS NULL"
+                    historyArguments = [threadID, hostedAfter]
+                } else {
+                    routeFilter = " AND e.own_model_selection IS NULL"
+                    historyArguments = [threadID]
+                }
+                let kept = try ownModelSelection.map { _ in try AskKeptPrivate(db) }
+                var included = Set<Int64>()
+                let historySQL = "SELECT e.* FROM ask_exchange e WHERE e.thread_id=?" + routeFilter + " ORDER BY e.asked_at,e.id"
                 for row in try Row.fetchAll(db, sql: historySQL, arguments: historyArguments) {
                     let id: Int64 = row["id"]
                     if let exchangeID, id > exchangeID { continue }
-                    // Previously shared artifacts do not prove their source is still eligible.
-                    if hostedAfter != nil, id != exchangeID { continue }
-                    let files = try store.attachments(db, exchangeID: id)
+                    if id != exchangeID, let kept, try Self.isPrivateHistory(db, row: row, kept: kept) { continue }
+                    included.insert(id)
+                    // Hosted prompts carry only the current exchange's attachments; older pasted text is not replayed.
+                    let files = hosted == nil || id == exchangeID ? try store.attachments(db, exchangeID: id) : []
                     attachments += files
                     let names = files.map { $0.name + " (attachment_id: " + $0.id + ")" }
                     if !names.isEmpty { history += "\nAttachments: " + names.joined(separator: ", ") }
                     if id == exchangeID { continue }
-                    history += "\nOwner: \(AskCitations.strip(row["question"]))\nAssistant: \(AskCitations.strip(row["answer"]))\n"
-                    for action in try AskAction.fetchAll(db, sql: "SELECT * FROM ask_action WHERE exchange_id=? ORDER BY rowid", arguments: [row["id"] as Int64]) {
-                        history += "\n\(action.kind) '\(action.title)': \(action.state)" + (action.detail.isEmpty ? "" : " · " + action.detail) + "\n"
+                    let questionText = AskCitations.strip(row["question"])
+                    let answerText = AskCitations.strip(row["answer"])
+                    if let hosted {
+                        // Questions are replayable; an answer or partial text only with every persisted source still safe.
+                        history += "\nOwner: \(questionText)\n"
+                        let rawAnswer: String = row["answer"]
+                        let state: String = row["state"]
+                        if !rawAnswer.isEmpty, (state == "answered" || state == "incomplete"),
+                           let evidence = try hostedHistoryEvidence(db, exchangeID: id, exchangeUID: row["uid"], eligibility: hosted) {
+                            history += "\nAssistant: \(answerText)\n"
+                            historySources += evidence.anchors
+                            historyScopes.formUnion(evidence.scopes)
+                        }
+                    } else {
+                        history += "\nOwner: \(questionText)\nAssistant: \(answerText)\n"
+                        for action in try AskAction.fetchAll(db, sql: "SELECT * FROM ask_action WHERE exchange_id=? ORDER BY rowid", arguments: [row["id"] as Int64]) {
+                            history += "\n\(action.kind) '\(action.title)': \(action.state)" + (action.detail.isEmpty ? "" : " · " + action.detail) + "\n"
+                        }
                     }
                 }
-                let filesSQL = "SELECT m.uid,m.title,m.kind FROM made_item m JOIN ask_exchange e ON e.id=m.exchange_id WHERE e.thread_id=? AND m.retained_until IS NULL"
-                    + (hostedAfter == nil ? "" : " AND e.asked_at > ? AND e.hosted=1") + " ORDER BY m.created_at,m.id"
-                let filesArguments: StatementArguments = hostedAfter.map { [threadID, $0] } ?? [threadID]
-                for row in try hostedAfter == nil ? Row.fetchAll(db, sql: filesSQL, arguments: filesArguments) : [] {
+                let filesSQL = "SELECT m.uid,m.title,m.kind,e.id AS owner_id FROM made_item m JOIN ask_exchange e ON e.id=m.exchange_id WHERE e.thread_id=? AND m.retained_until IS NULL"
+                    + routeFilter + " ORDER BY m.created_at,m.id"
+                for row in try hosted == nil ? Row.fetchAll(db, sql: filesSQL, arguments: historyArguments) : [] {
+                    if ownModelSelection != nil, !included.contains(row["owner_id"]) { continue }
                     history += "\nFile: \(row["uid"] as String) · \(row["title"] as String) · \(row["kind"] as String)"
                 }
             }
             var hint: String
             // ASK-6: a kept-private conversation or topic on screen is named as such, without its ids, recap or title;
             // the screen's own label (its title) is left out too. Ask's tools leave its contents out.
-            var screenHint = hostedAfter == nil ? screenHint : ""
+            var screenHint = hosted == nil ? screenHint : ""
             switch scope {
             case .everything: hint = "Everything"
             case .conversation(let start, let end):
-                let ids = try Int64.fetchAll(db, sql: "SELECT id FROM conversation WHERE start_time=? AND end_time=?", arguments: [start, end])
-                let summary = try hostedAfter == nil ? String.fetchAll(db, sql: "SELECT body FROM summary WHERE scope='conversation' AND CAST(scope_key AS INTEGER) IN (SELECT id FROM conversation WHERE start_time=? AND end_time=?)", arguments: [start, end]).joined(separator: "\n") : ""
+                let scopeSQL = "SELECT id FROM conversation WHERE start_time=? AND end_time=?" + (hosted == nil ? "" : " AND state!='merged'")
+                let ids = try Int64.fetchAll(db, sql: scopeSQL, arguments: [start, end])
+                if hosted != nil { historyScopes.conversations.formUnion(ids) }
+                let summary = try hosted == nil ? String.fetchAll(db, sql: "SELECT body FROM summary WHERE scope='conversation' AND CAST(scope_key AS INTEGER) IN (SELECT id FROM conversation WHERE start_time=? AND end_time=?)", arguments: [start, end]).joined(separator: "\n") : ""
                 hint = "The owner is looking at conversation ids \(ids), span \(start)..\(end). \(summary)"
                 if try RuleProcessingIntervals.policy(db, start: start, end: end).isKeptPrivate { hint = "The owner is looking at a kept-private conversation."; screenHint = "" }
             case .topic(let id):
-                if hostedAfter != nil { hint = "The owner is looking at a topic."; break }
+                if hosted != nil { hint = "The owner is looking at a topic."; break }
                 hint = "The owner is looking at topic \(id): \(try String.fetchOne(db, sql: "SELECT title FROM thread WHERE id=?", arguments: [id]) ?? "")."
                 if try RuleProcessingIntervals.topicIsPrivate(db, id: id) { hint = "The owner is looking at a kept-private topic."; screenHint = "" }
             case .person(let id):
-                if hostedAfter != nil { hint = "The owner is looking at a person."; break }
+                if hosted != nil { hint = "The owner is looking at a person."; break }
                 hint = "The owner is looking at person \(id): \(try String.fetchOne(db, sql: "SELECT name FROM person WHERE id=?", arguments: [id]) ?? "")."
             }
-            return AskWireRequest(model: model, instructions: Self.instructions + "\nTime zone: \(timeZone.identifier)\nDATABASE:\n" + schema.joined(separator: "\n") + "\n" + glossary,
-                                  input: "Current date and time: \(Date().formatted(.iso8601))\nScreen hint: \(hint) \(screenHint)\nTHREAD:\n\(history)\nOwner: \(question)", attachments: attachments)
+            let request = AskWireRequest(model: model, instructions: Self.instructions + "\nTime zone: \(timeZone.identifier)" + databaseSection,
+                                         input: "Current date and time: \(Date().formatted(.iso8601))\nScreen hint: \(hint) \(screenHint)\nTHREAD:\n\(history)\nOwner: \(question)", attachments: attachments)
+            return .init(request: request, historySources: historySources, historyScopes: historyScopes)
         }
     }
+
+    private static func isPrivateHistory(_ db: Database, row: Row, kept: AskKeptPrivate) throws -> Bool {
+        guard !kept.intervals.isEmpty else { return false }
+        func privateSpan(_ start: Int64, _ end: Int64) -> Bool {
+            kept.intervals.contains { $0.start <= end && ($0.end.map { $0 > start } ?? true) }
+                || kept.conversations.contains { $0.start <= end && $0.end >= start }
+        }
+        if let start: Int64 = row["scope_start"], let end: Int64 = row["scope_end"], privateSpan(start, end) { return true }
+        if let topic: Int64 = row["scope_topic_id"], kept.topicIDs.contains(topic) { return true }
+        let id: Int64 = row["id"]
+        for input in try Row.fetchAll(db, sql: """
+            SELECT start_time,end_time,topic_id FROM ask_exchange_input WHERE exchange_id=?
+            UNION ALL SELECT start_time,end_time,NULL AS topic_id FROM ask_exchange_source WHERE exchange_id=?
+            """, arguments: [id, id]) {
+            if let start: Int64 = input["start_time"], let end: Int64 = input["end_time"], privateSpan(start, end) { return true }
+            if let topic: Int64 = input["topic_id"], kept.topicIDs.contains(topic) { return true }
+        }
+        return false
+    }
+}
+
+struct HostedAskRequest {
+    var request: AskWireRequest
+    var historySources: [AskStore.Anchor] = []
+    var historyScopes = HostedAskScopes()
+    var hadAttachments = false
+}
+
+struct HostedAskScopes: Codable {
+    var conversations: Set<Int64> = []
+    var summaryRuns: Set<Int64> = []
+
+    mutating func formUnion(_ other: Self) {
+        conversations.formUnion(other.conversations)
+        summaryRuns.formUnion(other.summaryRuns)
+    }
+
+    func eligible(_ db: Database, _ eligibility: HostedConversationEligibility) throws -> Bool {
+        for id in conversations where try !eligibility.includes(db, conversation: id) { return false }
+        for run in summaryRuns where try !eligibility.includes(db, ProcessingQueue.recordedInputs(db, run: run)) { return false }
+        return true
+    }
+}
+
+struct HostedAskProvenance: Codable {
+    let visibleCount: Int
+    let inputCount: Int
+    let scopes: HostedAskScopes
+    let hadAttachments: Bool
+
+    static func key(_ exchangeUID: String) -> String { "hosted.ask.sources." + exchangeUID }
 }

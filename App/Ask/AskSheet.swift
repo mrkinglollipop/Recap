@@ -11,6 +11,7 @@ struct AskSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var importing = false
+    @State private var choosingOwnModel = false
     @State private var pickingPhotos = false
     @State private var takingPhoto = false
     @State private var photos: [PhotosPickerItem] = []
@@ -87,7 +88,12 @@ struct AskSheet: View {
                                         Button(exchange.state == "incomplete" ? "Continue" : "Ask Again") { model.submit(exchange.state == "incomplete" ? "Continue" : exchange.question) }.disabled(model.running)
                                     }.accessibilityIdentifier("ask.kept")
                                 } else if exchange.state == "failed" && !model.running {
-                                    if let notice = model.hostedNotice, exchange.uid == model.exchanges.last?.uid {
+                                    if let reason = exchange.ownModelFailureReason {
+                                        OwnModelAskFailureView(reason: reason, message: exchange.plainError) {
+                                            if reason == "tools" { choosingOwnModel = true }
+                                            else { model.submit(exchange.question) }
+                                        }
+                                    } else if let notice = model.hostedNotice, exchange.uid == model.exchanges.last?.uid {
                                         VStack(alignment: .leading, spacing: 8) {
                                             HostedCloudLimitNotice(notice: notice)
                                             Button("Retry") { model.submit(exchange.question) }
@@ -193,6 +199,16 @@ struct AskSheet: View {
                     }
                 }
             case .failure: model.attachmentError()
+            }
+        }
+        .sheet(isPresented: $choosingOwnModel) {
+            NavigationStack {
+                OwnModelSetupScreen(provider: .shared, selection: OwnModelSelection(defaults: ProviderSettings.shared.defaults))
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Done") { choosingOwnModel = false }
+                        }
+                    }
             }
         }
         .sheet(item: $model.screenAction) { AskScreenDestination(action: $0, model: model) }
@@ -591,5 +607,31 @@ struct AskDeletionDestination: View {
                 }.padding()
             }.background(Color.recapBackground).navigationTitle("Files")
         }
+    }
+}
+
+
+struct OwnModelAskFailureView: View {
+    let reason: String
+    let message: String?
+    let action: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: RecapSpacing.small) {
+            if reason == "tools" {
+                Text("This model can’t answer this question").font(.headline)
+                Text("Your question is still here. Choose another model.")
+            } else if reason == "offline" {
+                Text("Can’t reach your computer").font(.headline)
+                Text("Wake your computer, then try again. Your question is still here.")
+            } else {
+                Text(message ?? "Could not finish the answer. Your question is still here.")
+            }
+            Button(reason == "tools" ? "Choose Another Model" : "Try Again", action: action)
+                .buttonStyle(.borderedProminent)
+        }
+        .font(.footnote)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityIdentifier("ask.failed")
     }
 }

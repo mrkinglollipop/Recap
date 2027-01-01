@@ -114,6 +114,9 @@ final class ServerProcessingRenderTests: XCTestCase {
         // The live reading follows the account's own On-Device Only switch and First Recap model.
         let settings = try AccountSettings(database: RecapDatabase(path: ":memory:"))
         XCTAssertFalse(ServerProcessingWording.recaps(settings).contains("this iPhone"))
+        try OwnModelSelection(defaults: settings, items: FakeArchiveSecItems())
+            .activate(endpoint: OwnModelEndpoint("desk.local:1234"), model: .init(id: "fixture"), key: nil)
+        XCTAssertEqual(ServerProcessingWording.recaps(settings), "Your first recap is written on your computer using text, not audio.")
         settings.set(true, forKey: "processing.onDeviceOnly")
         XCTAssertEqual(ServerProcessingWording.recaps(settings), "Recaps are written on this iPhone.")
     }

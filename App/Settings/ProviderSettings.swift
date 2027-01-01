@@ -39,6 +39,7 @@ import GRDB
     nonisolated static func newcomerDefaultApplies(database: RecapDatabase, root: URL, defaults: AccountSettings, keys: KeyStore,
                                                    items: any ArchiveSecItemAccess) -> Bool {
         !defaults.bool(forKey: ServerProcessingMode.onDeviceOnlyKey) && RecapStorage.hasNewcomerMarker(root)
+            && OwnModelSelection(defaults: defaults, items: items).id == nil
             && (try? keys.allAIKeysAbsent()) == true
             && (try? AccountSessionStore(items: items).read() == nil && RecapServerChoiceStore(items: items).read() == nil) == true
             && ["archive/restore/pending", "archive/transfer-a8a"].allSatisfy({ RecapStorage.isAbsent(root.appendingPathComponent($0)) })

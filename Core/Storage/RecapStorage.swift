@@ -92,6 +92,8 @@ final class RecapStorage {
         if fresh { try? ArchiveFiles.write(Data(), to: Self.newcomerMarker(root)) }
         // P10 (decision 9): a forget killed between its commit and its cleanup left the marker.
         ProcessingForget.finishInterrupted(root: root, database: database, temporaryDirectory: temporaryDirectory)
+        HostedSummaryOutbox.finishInterrupted(in: root)
+        _ = HostedSummaryOutbox.scrubRecaps(in: root, database: database)
         // F3: made files whose item is gone, stale names and .tmp leftovers, and the share copies (launch only).
         MadeSweep.sweep(root: root, temporaryDirectory: temporaryDirectory, database: database)
     }

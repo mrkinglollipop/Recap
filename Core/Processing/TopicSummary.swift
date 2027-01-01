@@ -19,7 +19,8 @@ protocol TopicSummaryClient {
     func summarize(_ request: StructuredRequest) async throws -> StructuredResult
     func claimSummaryRoute(schemaName: String) -> SummaryRoute
     func summarize(_ request: StructuredRequest, route: SummaryRoute) async throws -> StructuredResult
-    func summarize(_ request: StructuredRequest, authorizing: () throws -> Void) async throws -> StructuredResult
+    func summarize(_ request: StructuredRequest, route: SummaryRoute, authorizing authorize: @escaping () throws -> Void) async throws -> StructuredResult
+    func summarize(_ request: StructuredRequest, authorizing authorize: @escaping () throws -> Void) async throws -> StructuredResult
 }
 
 extension TopicSummaryClient {
@@ -32,8 +33,13 @@ extension TopicSummaryClient {
         return try await summarize(request)
     }
 
-    func summarize(_ request: StructuredRequest, authorizing: () throws -> Void) async throws -> StructuredResult {
-        try authorizing()
+    func summarize(_ request: StructuredRequest, route: SummaryRoute, authorizing authorize: @escaping () throws -> Void) async throws -> StructuredResult {
+        try authorize()
+        return try await summarize(request, route: route)
+    }
+
+    func summarize(_ request: StructuredRequest, authorizing authorize: @escaping () throws -> Void) async throws -> StructuredResult {
+        try authorize()
         return try await summarize(request)
     }
 }
@@ -54,11 +60,16 @@ struct CloudTopicSummaryClient: TopicSummaryClient {
         try await summarize(request, authorizing: {})
     }
 
-    func summarize(_ request: StructuredRequest, authorizing: () throws -> Void) async throws -> StructuredResult {
+    func summarize(_ request: StructuredRequest, route: SummaryRoute, authorizing authorize: @escaping () throws -> Void) async throws -> StructuredResult {
+        guard route == .personal else { throw HostedSummaryError.routeChanged }
+        return try await summarize(request, authorizing: authorize)
+    }
+
+    func summarize(_ request: StructuredRequest, authorizing authorize: @escaping () throws -> Void) async throws -> StructuredResult {
         func send(_ wire: URLRequest) async throws -> (Data, HTTPURLResponse) {
             try Task.checkCancellation()
             guard !defaults.bool(forKey: "processing.onDeviceOnly") else { throw HostedSummaryError.routeChanged }
-            try authorizing()
+            try authorize()
             return try await http.send(wire)
         }
 
@@ -144,6 +155,7 @@ actor TopicSummaryService {
         guard !defaults.bool(forKey: "processing.onDeviceOnly") else { throw Failure.disabled }
         try Task.checkCancellation()
         let stamp = now(), settings = ConversationBuilder.JobSettings.forUse(.topics, defaults: defaults)
+        let personal = settings.provider == ProcessingProvider.ownModel.rawValue
         let claim = UUID().uuidString
         let route = client.claimSummaryRoute(schemaName: "topic_summary")
         let hostedMembership: HostedCloudMembership?
@@ -194,7 +206,7 @@ actor TopicSummaryService {
             if automatic, let last: Int64 = row["summary_attempted_at"], stamp - last < Self.throttle { return nil }
             let attempts = (row["summary_attempt_fingerprint"] as String?) == fingerprint ? (row["summary_attempts"] as Int) : 0
             guard !automatic || attempts < ProcessingQueue.maxAttempts else { return nil }
-            if !route.usesHostedAllowance, try SpendLedger.over(db, now: stamp, timeZone: .current, threshold: SpendThreshold(defaults: defaults).microUSD,
+            if !route.usesHostedAllowance, !personal, try SpendLedger.over(db, now: stamp, timeZone: .current, threshold: SpendThreshold(defaults: defaults).microUSD,
                                              reserved: SpendHolds.inFlight(db)) { throw Failure.allowance }
             guard try RefreshInputs.purchase(db, item: "topic:\(topic)", fingerprint: fingerprint, now: stamp) else { return nil }
             try db.execute(sql: "UPDATE thread SET summary_claim=?,summary_started_at=?,summary_attempted_at=?,summary_attempt_fingerprint=?,summary_attempts=? WHERE id=?",
@@ -221,6 +233,9 @@ actor TopicSummaryService {
         request.outputCap = 256 // OpenRouter wire doubles this: at most 512 tokens for one or two sentences.
         request.provider = ProcessingProvider(rawValue: settings.provider)
         request.effort = ProcessingEffort(rawValue: settings.effort)
+        if personal {
+            request.personalSummaryGate = { [database] in try database.queue.read { try !RuleProcessingIntervals.topicIsPrivate($0, id: topic) } }
+        }
         let snapshot = ProviderModel.storedSnapshot(model: settings.model, defaults: defaults)
         request.supportedParameters = snapshot?.supportedParameters ?? []
         request.reasoning = snapshot?.reasoning
@@ -242,6 +257,7 @@ actor TopicSummaryService {
             // A reply that arrived has been paid for, so save it even if expiration cancelled the task.
             guard !defaults.bool(forKey: "processing.onDeviceOnly") else { throw Failure.disabled }
             try write { db in
+                if personal, try RuleProcessingIntervals.topicIsPrivate(db, id: topic) { throw Failure.disabled }
                 try Self.finish(db, attempt: attempt, at: now(), cost: reply.cost, usage: reply.usage, responseID: reply.responseID)
                 // A move during the request leaves dirty set; the next pass rebuilds from current membership.
                 try db.execute(sql: "UPDATE thread SET topic_summary=?,summary_dirty=CASE WHEN summary_revision=? THEN 0 ELSE 1 END,summary_fingerprint=?,summary_attempts=0,summary_claim=NULL,summary_started_at=NULL WHERE id=? AND summary_claim=?",
@@ -257,6 +273,7 @@ actor TopicSummaryService {
             // rather than left as a counted call whose cost is never reported.
             let unsent = result == nil && (!sent || (paid?.error ?? error as? ProviderError) == .authentication
                 || HostedSummaryError.releaseWriterClaim(error)
+                || (personal && OwnModelSummaryRouter.didNotComplete(error))
                 || (error is URLError && ProcessingTransport.classify(error, cancelled: false) == .offline))
             try? write { db in
                 if unsent {
@@ -264,7 +281,7 @@ actor TopicSummaryService {
                     try db.execute(sql: "DELETE FROM topic_summary_attempt WHERE id=?", arguments: [attempt])
                     try RefreshInputs.unsent(db, item: "topic:\(topic)", fingerprint: fingerprint)
                 } else {
-                    try Self.finish(db, attempt: attempt, at: now(), cost: result?.cost ?? paid?.cost ?? .unknown,
+                    try Self.finish(db, attempt: attempt, at: now(), cost: result?.cost ?? paid?.cost ?? (personal ? OwnModelSummaryRouter.free : .unknown),
                                     usage: result?.usage ?? paid?.usage ?? ProviderUsage(), responseID: result?.responseID ?? paid?.responseID)
                 }
                 try db.execute(sql: "UPDATE thread SET summary_claim=NULL,summary_started_at=NULL WHERE id=? AND summary_claim=?", arguments: [topic, claim])

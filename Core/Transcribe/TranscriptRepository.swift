@@ -979,6 +979,7 @@ final class TranscriptRepository {
                     try ProcessingStore.writer(db, conversation: id, into: &written)
                     card.recapFailed = written.failure != nil
                     card.waitingOnRecapServer = written.waitingOnRecapServer
+                    card.waitingOnOwnModel = written.waitingOnOwnModel
                 }
                 if !card.isOpen { card.voices = try VoiceFill.status(db, speakers: voiceStore, conversationID: id, end: end, now: stamp) }
                 card.ongoingChain = chainOf[id]
@@ -1018,6 +1019,7 @@ final class TranscriptRepository {
             if let importID = card.importID, let row = snapshot.4.first(where: { ($0["import_id"] as Int64) == importID }) {
                 card.conversationID = row["id"]; card.bookmarked = row["bookmarked"]; card.placeName = row["place_name"]
                 card.waitingOnRecapServer = snapshot.5[importID]?.waitingOnRecapServer == true
+                card.waitingOnOwnModel = snapshot.5[importID]?.waitingOnOwnModel == true
                 card.recapFailed = snapshot.5[importID]?.failure != nil
             }
             return card
@@ -1069,6 +1071,7 @@ final class TranscriptRepository {
             }
         }
         try db.execute(sql: "DELETE FROM segment WHERE import_id=?", arguments: [id])
+        if journal { try HostedSummaryOutbox.eraseAfterTransaction(db, in: root) }
     }
 
 }

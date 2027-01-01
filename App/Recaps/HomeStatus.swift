@@ -27,6 +27,7 @@ struct RecapWait: Equatable {
               (try? AccountSessionStore(items: items).read() == nil && RecapServerChoiceStore(items: items).read() == nil) == true
         else { return RecapWait() }
         let onDeviceOnly = defaults.bool(forKey: ServerProcessingMode.onDeviceOnlyKey)
+        if !onDeviceOnly, OwnModelSelection(defaults: defaults, items: items).id != nil { return RecapWait() }
         let needsKey = HomeStatusWording.missingKey(AIPreferences.firstRecapVendor(defaults))
         // The device writer takes older ones too where Recap set the switch, or is about to; not where the owner did.
         let byHand = onDeviceOnly && !ProviderSettings.isAutomatic(defaults)
@@ -58,7 +59,9 @@ enum HomeEmptyStart {
 
     /// A saved server address without a sign-in cannot write recaps, so only a signed-in session counts as a server.
     nonisolated static func showsRecapHelp(apple: SystemLanguageModel.Availability, keys: KeyStore = KeyStore(),
-        items: any ArchiveSecItemAccess = SystemArchiveSecItems()) throws -> Bool {
+        items: any ArchiveSecItemAccess = SystemArchiveSecItems(), defaults: AccountSettings = .standard) throws -> Bool {
+        if !defaults.bool(forKey: ServerProcessingMode.onDeviceOnlyKey),
+           OwnModelSelection(defaults: defaults, items: items).id != nil { return false }
         let signedIn = try AccountSessionStore(items: items).read() != nil
         return showsRecapHelp(apple: apple, keysAbsent: try keys.allAIKeysAbsent(), signedIn: signedIn)
     }
