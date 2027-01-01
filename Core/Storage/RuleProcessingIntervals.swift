@@ -91,8 +91,10 @@ final class RuleProcessingIntervals {
         return Plan(stamp: Int64(clamping: time), enabled: Set(engine.processingRules.map { $0.id.uuidString }), rules: rules)
     }
     /// Reconcile each rule independently. Keeping overlapping rows preserves precedence after one ends.
-    static func apply(_ plan: Plan, _ db: Database) throws {
+    @discardableResult
+    static func apply(_ plan: Plan, _ db: Database) throws -> Bool {
         let stamp = plan.stamp
+        var openedPrivateInterval = false
         for row in try Row.fetchAll(db, sql: "SELECT id,rule_id FROM rule_processing_interval WHERE end_time IS NULL") where !plan.enabled.contains(row["rule_id"] as String) {
             try db.execute(sql: "UPDATE rule_processing_interval SET end_time=MAX(start_time,?) WHERE id=?", arguments: [stamp,row["id"] as Int64])
         }
@@ -105,14 +107,20 @@ final class RuleProcessingIntervals {
             }
             if rule.fires || (active != nil && changed && !rule.ends), hasPrivate || rule.transcriber != nil || rule.template != nil || rule.model != nil, active == nil || rule.ends || changed {
                 try db.execute(sql: "INSERT INTO rule_processing_interval(rule_id,start_time,private_level,transcriber,priority,until_conversation_end,template_uid,recap_model) VALUES(?,?,?,?,?,?,?,?)", arguments: [rule.key,stamp,rule.level,rule.transcriber,rule.priority,rule.untilConversationEnd,rule.template,rule.model])
+                openedPrivateInterval = openedPrivateInterval || hasPrivate
             }
         }
+        return openedPrivateInterval
     }
     /// Decides and writes at once. Tests and tools; the rule controller uses `write(_:)`.
     func evaluate(engine: RecordingRuleEngine, at time: UInt64, previous: inout [String: Bool]) throws {
         lastWritten = nil
         let plan = Self.plan(engine: engine, at: time, previous: &previous)
-        try database.queue.write { db in try Self.apply(plan, db) }
+        try database.queue.write { db in
+            if try Self.apply(plan, db), let root = database.storageRoot {
+                HostedSummaryOutbox.eraseAfterTransaction(db, in: root)
+            }
+        }
     }
     /// The decisions this object last committed and when, or nil when unknown (none yet, or the last write failed).
     private var lastWritten: (decisions: Plan.Decisions, at: Date)?
@@ -133,7 +141,13 @@ final class RuleProcessingIntervals {
         lastWritten = nil
         // A failed write is dropped, as the `try?` before it was; `lastWritten` stays nil so the next one retries.
         do {
-            try database.queue.write { db in for plan in plans { try Self.apply(plan, db) } }
+            try database.queue.write { db in
+                var openedPrivateInterval = false
+                for plan in plans { openedPrivateInterval = try Self.apply(plan, db) || openedPrivateInterval }
+                if openedPrivateInterval, let root = database.storageRoot {
+                    HostedSummaryOutbox.eraseAfterTransaction(db, in: root)
+                }
+            }
             if let decisions = plans.last?.decisions { lastWritten = (decisions, now) }
         } catch {}
     }

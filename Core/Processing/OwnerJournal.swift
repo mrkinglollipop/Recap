@@ -67,7 +67,10 @@ final class OwnerJournal {
             }
             // Step 5: steps 2 to 6 of Forget once, over what this call inserted or widened, without
             // a new journal row (the forget rows are the journal).
-            if !result.hulls.isEmpty { try steps.apply(db, hulls: result.hulls, journal: false) }
+            if !result.hulls.isEmpty {
+                try steps.apply(db, hulls: result.hulls, journal: false)
+                if let root = database.storageRoot { HostedSummaryOutbox.eraseAfterTransaction(db, in: root) }
+            }
             // Step 6: every row blanked by every forget row's ranges (decision 21: the wider of the
             // journal's hull and chosen bounds), whether or not the segment exists here.
             try ForgetSteps.blankJournal(db, anchors: try Self.journalAnchors(db), names: [], titles: [], madeItems: [])

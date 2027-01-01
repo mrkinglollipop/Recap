@@ -213,6 +213,11 @@ final class HostedSummaryExecutor: @unchecked Sendable {
     func summarize(_ request: StructuredRequest, membership: HostedCloudMembership) async throws -> StructuredResult {
         try Task.checkCancellation()
         guard !onDeviceOnly(), (try? membershipStore.read()) == membership else { throw HostedSummaryError.routeChanged }
+        let jobStore = self.jobStore
+        guard let outboxGeneration = try? jobStore.outboxGeneration() else { throw HostedSummaryError.routeChanged }
+        func authorizeOutbox() throws {
+            guard (try? jobStore.outboxGeneration()) == outboxGeneration else { throw HostedSummaryError.routeChanged }
+        }
         let eligibility = HostedConversationEligibility(joinedAt: membership.joinedAt)
         guard let check = request.hostedSourceCheck else { throw HostedSummaryError.unverifiableSource }
         try check(eligibility)
@@ -259,7 +264,14 @@ final class HostedSummaryExecutor: @unchecked Sendable {
                 throw HostedSummaryError(message: "This summary is too large for Recap Cloud.", unsent: true)
             }
             do {
-                stored = try await jobStore.prepare(scope: scope, target: target, kind: .summary, body: envelope)
+                try authorizeOutbox()
+                try check(eligibility)
+                stored = try await jobStore.prepare(scope: scope, target: target, kind: .summary, body: envelope,
+                                                    outboxGeneration: outboxGeneration)
+            } catch let error as HostedSummaryError {
+                throw error
+            } catch is HostedSummaryOutbox.Failure {
+                throw HostedSummaryError.routeChanged
             } catch {
                 throw HostedSummaryError(message: "Couldn’t prepare this summary. Try again.", unsent: true)
             }
@@ -267,6 +279,7 @@ final class HostedSummaryExecutor: @unchecked Sendable {
         let configuration = self.configuration
         let membershipStore = self.membershipStore
         let onDeviceOnly = self.onDeviceOnly
+        try authorizeOutbox()
         if stored.closed, let result = stored.summaryResult { return Self.result(result, id: stored.id) }
         if stored.outcome == nil, let nextPollAt = stored.nextPollAt, nextPollAt > now() { throw Self.stillWorking }
         var remote = HostedJobClient(configuration: configuration, http: http) { job in
@@ -274,8 +287,13 @@ final class HostedSummaryExecutor: @unchecked Sendable {
             guard let current = try membershipStore.read(), current == membership,
                   current.session.accountID == job.scope.accountID else { return nil }
             try check(eligibility)
+            try authorizeOutbox()
             guard !onDeviceOnly(), (try? membershipStore.read()) == current else { return nil }
             return current
+        }
+        remote.authorizeSubmission = { _ in
+            try authorizeOutbox()
+            return true
         }
         var retryHeader: String?
         var quotaReset: Int64?
@@ -320,6 +338,7 @@ final class HostedSummaryExecutor: @unchecked Sendable {
 
         loop: while true {
             try Task.checkCancellation()
+            try authorizeOutbox()
             let membershipNow: HostedCloudMembership?
             do { membershipNow = try membershipStore.read() } catch { membershipNow = nil }
             guard !onDeviceOnly(), membershipNow == membership else { throw HostedSummaryError.routeChanged }
@@ -337,14 +356,17 @@ final class HostedSummaryExecutor: @unchecked Sendable {
                         }
                         guard !onDeviceOnly(), (try? membershipStore.read()) == membership else { throw HostedSummaryError.routeChanged }
                         try check(eligibility)
+                        try authorizeOutbox()
                         // Persist payload and outcome atomically under the job ID before the collector can acknowledge.
                         try await self.jobStore.recordSummaryResult(json, id: job.id, scope: job.scope)
                         return .applied
                     })
             } catch {
+                try authorizeOutbox()
                 // ACK is the only remaining remote step after this save. Hand the checked reply to its
                 // writer now; the outbox retains the acknowledgement even if the writer commits and returns.
                 if let saved = try? await jobStore.read(currentID, scope: scope)?.summaryResult {
+                    try authorizeOutbox()
                     return Self.result(saved, id: currentID)
                 }
                 if let failure = error as? HostedSummaryError { throw failure }
@@ -363,9 +385,11 @@ final class HostedSummaryExecutor: @unchecked Sendable {
                 }
                 throw HostedSummaryError(message: "The connection to Recap Cloud dropped. Try again.", unsent: false)
             }
+            try authorizeOutbox()
             switch progress {
             case .closed:
                 if let saved = try await jobStore.read(currentID, scope: scope)?.summaryResult {
+                    try authorizeOutbox()
                     return Self.result(saved, id: currentID)
                 }
                 throw HostedSummaryError(message: "Recap Cloud sent an unreadable reply. Try again.", unsent: discarded)
@@ -456,7 +480,7 @@ final class HostedSummaryRouter: TopicSummaryClient, @unchecked Sendable {
                      info: [String: Any] = Bundle.main.infoDictionary ?? [:]) -> TopicSummaryClient {
         guard let configuration = HostedCloudConfiguration(info: info), let root = database.storageRoot else { return personal }
         let store = HostedCloudMembershipStore()
-        let outbox = root.appendingPathComponent("hosted-summary-jobs", isDirectory: true).standardizedFileURL
+        let outbox = HostedSummaryOutbox.directory(in: root)
         let jobStore = storesLock.withLock {
             if let existing = stores[outbox] { return existing }
             let store = HostedJobStore(root: outbox)

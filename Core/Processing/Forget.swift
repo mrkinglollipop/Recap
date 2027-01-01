@@ -1279,6 +1279,7 @@ final class ProcessingForget {
     static func cleanupFiles(root: URL, database: RecapDatabase, temporaryDirectory: URL) -> Bool {
         var ok = (try? ProcessingQueue.purgeMarked(database: database, uploads: temporaryDirectory.appendingPathComponent("processing", isDirectory: true),
                                                    below: temporaryDirectory)) != nil
+        if !HostedSummaryOutbox.erase(in: root) { ok = false }
         let manager = FileManager.default
         // Fix 3: no `fileExists` preflight. Foundation answers false both for "missing" and for
         // "cannot be determined" (an inaccessible parent), so the operation is attempted and only

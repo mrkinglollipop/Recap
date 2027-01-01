@@ -49,7 +49,9 @@ actor HostedJobStore {
     private static let maximumSubmissions = 4
     private let root: URL
 
-    init(root: URL) { self.root = root }
+    init(root: URL) { self.root = root.standardizedFileURL }
+
+    nonisolated func outboxGeneration() throws -> UInt64 { try HostedSummaryOutbox.generation(at: root) }
 
     func currentSummary(scope: HostedJobScope, target: HostedJobTarget) throws -> HostedStoredJob? {
         try first(scope: scope, matching: {
@@ -58,7 +60,8 @@ actor HostedJobStore {
     }
 
     func prepare(scope: HostedJobScope, target: HostedJobTarget, kind: HostedJobKind, body: Data,
-                 id: UUID = UUID()) throws -> HostedStoredJob {
+                 id: UUID = UUID(), outboxGeneration: UInt64? = nil) throws -> HostedStoredJob {
+        if let outboxGeneration, try self.outboxGeneration() != outboxGeneration { throw HostedSummaryOutbox.Failure.erased }
         if let existing = try first(scope: scope, matching: {
             guard $0.kind == kind, $0.target == target else { return false }
             if kind == .summary { return !$0.closed || $0.summaryResult != nil }
@@ -68,7 +71,7 @@ actor HostedJobStore {
             return existing
         }
         let job = HostedStoredJob(id: id, scope: scope, target: target, kind: kind, replacesExpiredID: nil, body: body)
-        try save(job)
+        try save(job, new: true, generation: outboxGeneration)
         return job
     }
 
@@ -185,7 +188,7 @@ actor HostedJobStore {
         let result = HostedStoredJob(id: UUID(), scope: scope, target: original.target, kind: original.kind,
                                      replacesExpiredID: id, body: newBody)
         // The successor itself is the durable claim. If killed before closing the original, it is still discoverable.
-        try save(result)
+        try save(result, new: true, predecessor: id)
         try close(id, scope: scope)
         return result
     }
@@ -208,7 +211,7 @@ actor HostedJobStore {
         }
         let result = HostedStoredJob(id: UUID(), scope: original.scope, target: original.target, kind: original.kind,
                                      replacesExpiredID: nil, retriesOutputRunawayOf: id, body: retryBody)
-        try save(result)
+        try save(result, new: true, predecessor: id)
         try close(id, scope: scope)
         return result
     }
@@ -239,8 +242,15 @@ actor HostedJobStore {
             (failure.code == NSFileReadNoSuchFileError || failure.code == NSFileNoSuchFileError)
     }
 
-    private func save(_ job: HostedStoredJob) throws {
-        try ArchiveFiles.write(JSONEncoder().encode(job), to: path(job.id))
+    private func save(_ job: HostedStoredJob, new: Bool = false, predecessor: UUID? = nil,
+                      generation: UInt64? = nil) throws {
+        try HostedSummaryOutbox.write(at: root, generation: generation) {
+            // Reads can race with synchronous privacy cleanup on a different executor. Never let
+            // a late update or an expired job's replacement bring an erased payload back.
+            if let prior = new ? predecessor : job.id,
+               !FileManager.default.fileExists(atPath: path(prior).path) { throw HostedSummaryOutbox.Failure.erased }
+            try ArchiveFiles.write(JSONEncoder().encode(job), to: path(job.id))
+        }
     }
 
     private func path(_ id: UUID) -> URL { root.appendingPathComponent(id.uuidString.lowercased()).appendingPathExtension("json") }
