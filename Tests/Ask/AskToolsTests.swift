@@ -572,7 +572,7 @@ final class AskToolsTests: XCTestCase {
         XCTAssertNotNil(try f.call("read", missingRequiredArgs, state: &state)["error"] as? String)
 
         // Confirmation-backed structured action arguments stay strict: normalization does not touch them.
-        let save = ProviderToolCall(callID: "c", name: "save_file", arguments: #"{"title":"Notes","kind":"document","content":"# Deck"}"#)
+        let save = ProviderToolCall(callID: "c", name: "save_file", arguments: ##"{"title":"Notes","kind":"document","content":"# Deck"}"##)
         XCTAssertEqual(AskTools.personalCall(save).arguments, save.arguments)
 
         // list normalizes its filters and still returns conversations; list itself returns no transcript refs.
