@@ -19,6 +19,7 @@ from .config import DAY_MS
 from .errors import apple_refused, apple_unavailable, invalid, proof_needed
 from .objects import sessions_header
 from .processing import keys as processing_keys
+from .processing import relay as processing_relay
 from .processing import store as processing_store
 from .processing import tiering as processing_tiering
 
@@ -43,6 +44,8 @@ def _delete_processing(conn, account_id, now):
     tier `moving` or `remote` (an upload may have reached the bucket before its row was marked). Objects whose rows went earlier were
     queued then. The account cascade removes every processing row; `cleanup` and the purge runner remove the files and
     objects after commit and retry hourly until done."""
+    # The relay has its own queue, outside the account cascade. Remove it before erasure can be acknowledged.
+    processing_relay.purge_tasks(conn, account_id)
     processing_store.queue_purge(conn, account_id, 'local', processing_store.WHOLE, now)
     remote = conn.execute(
         "SELECT c.file FROM processing_chunk c JOIN processing_segment s ON s.account_id = c.account_id "

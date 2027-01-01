@@ -65,7 +65,7 @@ def env(tmp_path):
     return path, tmp_path / 'processing', Fernet(Fernet.generate_key())
 
 
-def add_segment(env, *, start_ms=NOW - 31 * DAY, chunks=2, generation=0, plaintext=False):
+def add_segment(env, *, account=ACCOUNT, start_ms=NOW - 31 * DAY, chunks=2, generation=0, plaintext=False):
     path, root, fernet = env
     uid = str(uuid.uuid4())
     conn = db.connect(path)
@@ -74,18 +74,42 @@ def add_segment(env, *, start_ms=NOW - 31 * DAY, chunks=2, generation=0, plainte
         data = b'audio bytes %d' % idx * 50
         token = data if plaintext else fernet.encrypt(data)
         rel = 'audio/%s/%d/%d.rcp' % (uid, generation, idx)
-        target = root / ACCOUNT / rel
+        target = root / account / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(token)
         conn.execute('INSERT INTO processing_chunk VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                     (ACCOUNT, uid, generation, idx, 'u', rel, len(token), hashlib.sha256(token).hexdigest(), 'local'))
+                     (account, uid, generation, idx, 'u', rel, len(token), hashlib.sha256(token).hexdigest(), 'local'))
         files.append((rel, token))
     conn.execute("INSERT INTO processing_segment(account_id, segment_uid, start_ms, end_ms, codec, generation, bytes, "
                  "sha256, phone_sha256, upload_id, chunk_count, private, process, created_at, updated_at) "
                  "VALUES (?, ?, ?, ?, 21, ?, 1, 'x', 'x', 'u', ?, x'', 1, ?, ?)",
-                 (ACCOUNT, uid, start_ms, start_ms + 600_000, generation, chunks, start_ms, start_ms))
+                 (account, uid, start_ms, start_ms + 600_000, generation, chunks, start_ms, start_ms))
     conn.close()
     return uid, files
+
+
+def hosted_scope(env):
+    owner, scope = str(uuid.uuid4()), str(uuid.uuid4())
+    conn = db.connect(env[0])
+    conn.execute('INSERT INTO account(id, created_at) VALUES (?, 0)', (owner,))
+    conn.execute('INSERT INTO account(id, created_at) VALUES (?, 0)', (scope,))
+    conn.execute('INSERT INTO hosted_enrollment(account_id, enrolled_at, storage_account_id) VALUES (?, ?, ?)',
+                 (owner, NOW, scope))
+    conn.close()
+    return owner, scope
+
+
+def add_enrollment(env, account, enrollment_id='e1'):
+    rel = 'voices/enrollments/%s.rcp' % enrollment_id
+    token = env[2].encrypt(b'pcm' * 100)
+    target = env[1] / account / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(token)
+    conn = db.connect(env[0])
+    conn.execute("INSERT INTO processing_enrollment VALUES (?, ?, 'lib', ?, 'x', 'local', ?)",
+                 (account, enrollment_id, rel, NOW - 31 * DAY))
+    conn.close()
+    return rel, token
 
 
 def rows(env, sql, *args):
@@ -292,3 +316,33 @@ def test_sigv4_matches_the_aws_example():
     assert headers['authorization'].endswith(
         'SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, '
         'Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41')
+
+def test_hosted_recording_and_enrollment_stay_local_while_ordinary_audio_moves(env):
+    store = FakeObjects()
+    owner, scope = hosted_scope(env)
+    ordinary_uid, ordinary_files = add_segment(env, account=owner)
+    hosted_uid, _ = add_segment(env, account=scope)
+    add_enrollment(env, scope, 'e-hosted')
+    assert run(env, store) == {'segments': 1, 'enrollments': 0, 'failed': 0, 'more': False}
+    assert rows(env, 'SELECT tier FROM processing_segment WHERE account_id=? AND segment_uid=?',
+                owner, ordinary_uid) == [('remote',)]
+    assert rows(env, 'SELECT tier FROM processing_segment WHERE account_id=? AND segment_uid=?',
+                scope, hosted_uid) == [('hot',)]
+    assert rows(env, 'SELECT location FROM processing_chunk WHERE account_id=?', scope) == [('local',), ('local',)]
+    assert rows(env, 'SELECT location FROM processing_enrollment WHERE account_id=?', scope) == [('local',)]
+    assert set(store.objects) == {'processing-audio/%s/%s' % (owner, rel) for rel, _ in ordinary_files}
+    assert sorted(rows(env, 'SELECT account_id FROM processing_purge')) == [(owner,), (owner,)]
+
+
+def test_direct_move_rechecks_hosted_scope_before_uploading_any_audio(env):
+    store = FakeObjects()
+    _, scope = hosted_scope(env)
+    uid, _ = add_segment(env, account=scope)
+    add_enrollment(env, scope, 'e-direct')
+    assert tiering.move_segment(env[0], env[1], store, Clock(), scope, uid, 0) is False
+    assert tiering.move_enrollment(env[0], env[1], store, Clock(), scope, 'e-direct') is False
+    assert store.objects == {}
+    assert rows(env, 'SELECT tier FROM processing_segment WHERE account_id=?', scope) == [('hot',)]
+    assert rows(env, 'SELECT location FROM processing_chunk WHERE account_id=?', scope) == [('local',), ('local',)]
+    assert rows(env, 'SELECT location FROM processing_enrollment WHERE account_id=?', scope) == [('local',)]
+    assert rows(env, 'SELECT count(*) FROM processing_purge') == [(0,)]

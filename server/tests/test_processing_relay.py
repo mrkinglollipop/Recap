@@ -15,7 +15,7 @@ from test_processing_worker import Models
 from test_processing_worker import db_path  # noqa: F401  (the fixture)
 
 MIGRATIONS = [Path(relay.__file__).resolve().parents[1] / 'migrations' / name
-              for name in ('035_stt_relay.sql', '036_stt_relay_agents.sql')]
+              for name in ('035_stt_relay.sql', '036_stt_relay_agents.sql', '061_stt_relay_hosted_ownership.sql')]
 TOKEN = 'mac-a-token-' + 'a' * 40
 RELAY_MODEL = 'mlx-community/cohere-transcribe-2.0-8bit'
 RELAY_TEXT = 'We should go to dinner, Mark.'

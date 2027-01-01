@@ -33,24 +33,6 @@ def processing_scope(conn, account):
     return row[0] if row is not None and row[0] is not None else account
 
 
-def processing_account(conn, account, *, now_ms):
-    """Where this account's /v1/processing data lives: its isolated hosted scope while enrolled, else itself."""
-    if conn.execute('SELECT 1 FROM hosted_enrollment WHERE account_id=?', (account,)).fetchone() is None:
-        return account
-    scope = storage_account(conn, account, now_ms=now_ms)
-    if conn.execute('SELECT 1 FROM processing_job_event WHERE account_id=? LIMIT 1', (scope,)).fetchone() is None:
-        conn.execute('INSERT INTO processing_job_event(account_id,seq,job_id,state,at) '
-                     'SELECT ?,seq,job_id,state,at FROM processing_job_event WHERE account_id=?',
-                     (scope, account))
-        conn.execute('INSERT OR IGNORE INTO processing_forget(account_id,forget_id,segment_uid,start_ms,end_ms,whole,'
-                     'state,received_at,done_at) SELECT ?,forget_id,segment_uid,start_ms,end_ms,whole,state,'
-                     'received_at,done_at FROM processing_forget WHERE account_id=?', (scope, account))
-        conn.execute('INSERT OR IGNORE INTO processing_settings(account_id,mode,library_id,updated_at) '
-                     'SELECT ?,mode,library_id,updated_at FROM processing_settings WHERE account_id=?',
-                     (scope, account))
-    return scope
-
-
 def in_progress(conn, account):
     return conn.execute('SELECT 1 FROM hosted_deletion_active WHERE account_id=?', (account,)).fetchone() is not None
 
@@ -84,14 +66,6 @@ def _accept(conn, session, account, receipt, *, now_ms):
     scope = row[0]
     conn.execute('INSERT INTO hosted_deletion_receipt(receipt_hash,storage_account_id) VALUES (?,?)', (digest, scope))
     conn.execute('INSERT INTO hosted_deletion_active(account_id,receipt_hash) VALUES (?,?)', (account, digest))
-    if scope is not None:
-        high = conn.execute('SELECT coalesce(max(seq),0) FROM processing_job_event WHERE account_id=?',
-                            (scope,)).fetchone()[0]
-        own = conn.execute('SELECT coalesce(max(seq),0) FROM processing_job_event WHERE account_id=?',
-                           (account,)).fetchone()[0]
-        if high > own:
-            conn.execute('INSERT INTO processing_job_event(account_id,seq,job_id,state,at) VALUES (?,?,?,?,?)',
-                         (account, high, '', 'boundary', now_ms))
     hosted_jobs.release_unsent(conn, account)
     hosted_ask.release_unsent(conn, account)
     if scope is not None:
