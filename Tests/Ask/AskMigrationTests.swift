@@ -126,7 +126,7 @@ final class AskMigrationTests: XCTestCase {
             "ask_attachment": ["exchange_id", "position", "uid", "name", "mime_type", "bytes"],
             "ask_action": ["uid", "exchange_id", "kind", "title", "start", "end", "target", "state", "detail", "applied_at"],
             "ask_thread": ["id", "title", "created_at", "updated_at"],
-            "ask_exchange": ["id", "uid", "thread_id", "scope_kind", "scope_start", "scope_end", "scope_topic_id", "scope_person_id", "scope_label", "question", "answer", "state", "engine", "sent_lines", "asked_at", "answered_at"],
+            "ask_exchange": ["id", "uid", "thread_id", "scope_kind", "scope_start", "scope_end", "scope_topic_id", "scope_person_id", "scope_label", "question", "answer", "state", "engine", "sent_lines", "asked_at", "answered_at", "hosted", "own_model_selection"],
             "ask_exchange_source": ["exchange_id", "ref", "segment_id", "start_time", "end_time", "quote"],
             "ask_exchange_input": ["exchange_id", "kind", "start_time", "end_time", "person_id", "topic_id", "segment_id"],
             "made_item": ["id", "uid", "kind", "title", "spec", "spec_version", "exchange_id", "origin_topic_id", "origin_person_id", "created_at", "renamed_at", "format", "filename", "content", "retained_until"],
@@ -404,17 +404,18 @@ extension AskMigrationTests {
     func testAskActionsAppendsAfterAgentAndCascadesOnExchangeDeletion() throws {
         let path = try temporaryPath()
         let old = try RecapDatabase(path: path, stopAfter: "ask-agent")
+        let exchangeColumns = "id,uid,thread_id,scope_kind,scope_start,scope_end,scope_topic_id,scope_person_id,scope_label,question,answer,state,engine,sent_lines,asked_at,answered_at"
         var before: [Row] = []
         try old.queue.write { db in
             try referenceFixture(db)
-            before = try Row.fetchAll(db, sql: "SELECT * FROM ask_exchange ORDER BY id")
+            before = try Row.fetchAll(db, sql: "SELECT \(exchangeColumns) FROM ask_exchange ORDER BY id")
             XCTAssertFalse(try db.tableExists("ask_action"))
         }
         try old.queue.close()
         let current = try RecapDatabase(path: path)
         try current.queue.write { db in
             try MigrationTestOrder.assertTail(String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations ORDER BY rowid"), from: "ask-agent")
-            XCTAssertEqual(try Row.fetchAll(db, sql: "SELECT * FROM ask_exchange ORDER BY id"), before)
+            XCTAssertEqual(try Row.fetchAll(db, sql: "SELECT \(exchangeColumns) FROM ask_exchange ORDER BY id"), before)
             try db.execute(sql: "INSERT INTO ask_action(uid,exchange_id,kind,title,start,end,target) VALUES('reminder',1,'reminder','Buy cedar','2026-11-14T09:00','','Deck')")
             try db.execute(sql: "INSERT INTO ask_action(uid,exchange_id,kind,title,start,end) VALUES('event',1,'event','Planning','2026-11-15T10:00','2026-11-15T11:00')")
             let defaults = try XCTUnwrap(Row.fetchOne(db, sql: "SELECT state,detail FROM ask_action WHERE uid='reminder'"))
