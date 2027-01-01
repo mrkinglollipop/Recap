@@ -1,5 +1,6 @@
 import XCTest
 import GRDB
+import Combine
 @testable import Recap
 
 /// SCH. The real `RecordingRuleController` on the real `CaptureSession` and `CapturePauseStore` (a real database
@@ -101,6 +102,71 @@ final class RecordingRuleTests: XCTestCase {
         XCTAssertEqual(r.reasonText(), "Paused: Pendant charging")
         r.controller.signal(.pendantCharging, false)
         XCTAssertFalse(r.paused)
+    }
+
+    @MainActor func testStatusReasonKeepsTheRuleWordingAcrossSignalsAndClockEdges() async throws {
+        let charging = RecordingRule(trigger: RuleTrigger(thing: .pendantCharging, moment: .while), actions: [.dontRecord])
+        let rig = try RuleRig(start: RuleRig.at(2026, 11, 16, 8), rules: [charging, timeRule(.dontRecord, 540, 600)])
+        let end = RuleRig.at(2026, 11, 16, 10)
+        let initial = await rig.controller.displayReason(at: rig.clock.now)
+        XCTAssertNil(initial)
+        rig.run(to: RuleRig.at(2026, 11, 16, 9))
+        let timed = await rig.controller.displayReason(at: rig.clock.now)
+        XCTAssertEqual(timed?.reason, .until(RuleRig.date(end)))
+        XCTAssertEqual(rig.controller.scheduledDisplayBoundary(after: RuleRig.date(rig.clock.now)), RuleRig.date(end))
+        rig.controller.signal(.pendantCharging, true)
+        let docked = await rig.controller.displayReason(at: rig.clock.now)
+        XCTAssertEqual(docked?.reason, rig.reason)
+        XCTAssertNotEqual(docked, timed)
+        rig.controller.signal(.pendantCharging, false)
+        rig.sleep(to: end + 1)
+        let resumed = await rig.controller.displayReason(at: rig.clock.now)
+        XCTAssertNil(resumed)
+        XCTAssertFalse(rig.paused)
+    }
+
+    @MainActor func testStatusReasonRefreshesAtClockEdgesDuringTheSamePause() async throws {
+        let start = RuleRig.at(2026, 11, 16, 9)
+        let firstEdge = RuleRig.at(2026, 11, 16, 9, 15)
+        let secondEdge = RuleRig.at(2026, 11, 16, 9, 30)
+        let end = RuleRig.at(2026, 11, 16, 10)
+        var place = placeRule(.dontRecord, "Sample place")
+        place.conditions = [.timeRange(start: 555, end: 570)]
+        let rig = try RuleRig(start: start, rules: [place, timeRule(.dontRecord, 540, 600)])
+        XCTAssertEqual(rig.controller.scheduledDisplayBoundary(after: RuleRig.date(start)), RuleRig.date(firstEdge),
+                       "the controller seeds Home's edge on launch, without a status read")
+        rig.controller.signal(.place(place.id), true)
+        let initial = await rig.controller.displayReason(at: start)
+        let previous = try XCTUnwrap(initial)
+        XCTAssertEqual(previous.reason, .until(RuleRig.date(end)))
+
+        var publishedEdges: [Date?] = []
+        let observer = rig.controller.$revision.dropFirst().sink { _ in
+            publishedEdges.append(rig.controller.scheduledDisplayBoundary(after: RuleRig.date(rig.clock.now)))
+        }
+        defer { observer.cancel() }
+
+        // Let the rule timer run without a pendant event, a Sheet read, or any change to the pause ID.
+        rig.run(to: firstEdge)
+        XCTAssertEqual(publishedEdges.last ?? nil, RuleRig.date(secondEdge),
+                       "the timer publishes a revision with the next edge already installed")
+        let atPlace = await rig.controller.displayReason(at: rig.clock.now)
+        let placeReason = try XCTUnwrap(atPlace)
+        XCTAssertEqual(placeReason.pauseID, previous.pauseID)
+        XCTAssertEqual(placeReason.reason, .at("Sample place"))
+        XCTAssertEqual(previous.reason(for: placeReason.pauseID), previous.reason,
+                       "Home can keep this label while the new one is being computed")
+        XCTAssertNil(previous.reason(for: previous.pauseID + 1), "a replacement pause must not inherit the old label")
+        XCTAssertNil(previous.reason(for: nil), "a resumed pause must not retain its label")
+
+        rig.run(to: secondEdge)
+        XCTAssertEqual(publishedEdges.last ?? nil, RuleRig.date(end))
+        let afterPlace = await rig.controller.displayReason(at: rig.clock.now)
+        XCTAssertEqual(afterPlace, previous)
+
+        rig.edit { rig.store.save(timeRule(.dontRecord, 580, 590)) }
+        XCTAssertEqual(publishedEdges.last ?? nil, RuleRig.date(RuleRig.at(2026, 11, 16, 9, 40)),
+                       "editing the rule book replaces the timer's edge before Home sees the revision")
     }
 
     /// Release review follow-up 2 (#443 H1): only pauses the pendant-charging rule joins or opens depend on

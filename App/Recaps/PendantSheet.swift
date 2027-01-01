@@ -260,7 +260,7 @@ enum PendantRefreshDates {
     static func home(session: CaptureSession, now: Date) -> [Date] {
         let milliseconds = UInt64(max(0, now.timeIntervalSince1970 * 1000))
         return home(lastPacket: session.lastPacket, connected: session.connected,
-                    pause: session.pauseStatus(at: milliseconds, fromView: true), ruleBoundary: session.rules?.nextBoundary(after: now),
+                    pause: session.pauseStatus(at: milliseconds, fromView: true), ruleBoundary: session.rules?.scheduledDisplayBoundary(after: now),
                     recentWindow: session.recentAudioWindow, now: now)
     }
     static func sheet(lastPacket: UInt64? = nil, pause: CapturePauseStatus?, ruleBoundary: Date? = nil, now: Date) -> [Date] {
