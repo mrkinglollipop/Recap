@@ -612,8 +612,8 @@ final class PendantButtonTests: XCTestCase {
             try db.execute(sql: "UPDATE conversation SET bookmark_override=1, owner_signal='matters', state='closed', recap_speech_ms=0 WHERE id=?", arguments: [splitID])
             try db.execute(sql: "INSERT INTO run(kind,target,input_rev,provider,model,prompt_version,schema_version,effort,origin,finished_at) VALUES('extract',?,0,'xai','fixture',1,1,'low','cloud',0)", arguments: [String(splitID)])
             let runID = db.lastInsertedRowID
-            try db.execute(sql: "INSERT INTO summary(scope,scope_key,body,input_rev,run_id) VALUES('conversation',?,'{"title":"Prior recap","gist":"Old"}',0,?)",
-                           arguments: [String(splitID), runID])
+            try db.execute(sql: "INSERT INTO summary(scope,scope_key,body,input_rev,run_id) VALUES('conversation',?,?,0,?)",
+                           arguments: [String(splitID), #"{"title":"Prior recap","gist":"Old"}"#, runID])
             try db.execute(sql: "INSERT INTO collection(uid,name,created_at) VALUES('col-neighborhood','Work',0)")
             let collectionID = db.lastInsertedRowID
             try db.execute(sql: "INSERT INTO collection_item(collection_id,conversation_id,added_at) VALUES(?,?,0)", arguments: [collectionID, splitID])
