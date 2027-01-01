@@ -23,7 +23,6 @@ import AuthenticationServices
     private let newReceipt: () throws -> String
     var membershipChanged: @MainActor () -> Void
     /// While "Deleting hosted data…" is on screen, check gently so a finished deletion shows without a tap.
-    static let pollInterval: Duration = .seconds(5)
     private var busy = false
 
     init(membershipStore: HostedCloudMembershipStore = HostedCloudMembershipStore(),
@@ -45,7 +44,7 @@ import AuthenticationServices
 
     /// Re-read the stored receipt only while the screen is open and the server still reports deleting.
     /// Cancellation (leaving the screen) stops polling; receipt recovery semantics stay in `refresh()`.
-    func pollWhileDeleting(interval: Duration = HostedDeletionModel.pollInterval) async {
+    func pollWhileDeleting(interval: Duration = .seconds(5)) async {
         while !Task.isCancelled, phase == .deleting {
             do { try await Task.sleep(for: interval) } catch { return }
             guard !Task.isCancelled, phase == .deleting else { return }

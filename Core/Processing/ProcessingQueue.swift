@@ -2935,7 +2935,7 @@ final class ProcessingQueue {
                     VALUES(?,?,?,?,?,?,?,?,?,'cloud',EXISTS(SELECT 1 FROM batch_member bm WHERE bm.job_id=? AND bm.attempt_id=(SELECT MAX(id) FROM job_attempt WHERE job_id=?)),1,?)
                     """, arguments: [job.id, job.kind, job.target, job.inputRev, job.provider, job.model, job.promptVersion, job.schemaVersion, job.effort, job.id, job.id, stamp])
                 let run = db.lastInsertedRowID
-                try markHostedRunIfNeeded(db, generation: generation, run: run)
+                try Self.markHostedRunIfNeeded(db, generation: generation, run: run)
                 results.append((job, result, run))
             }
 
