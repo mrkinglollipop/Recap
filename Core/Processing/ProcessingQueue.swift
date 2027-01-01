@@ -956,45 +956,42 @@ final class ProcessingQueue {
         return true
     }
 
-    private static func hostedContextEntries(_ text: String, marker: Character) -> [String]? {
-        guard !text.isEmpty else { return [] }
-        func startsEntry(_ value: String) -> Bool {
-            guard let first = value.first, first == marker else { return false }
-            return value.dropFirst().first?.isNumber == true
+    /// Walks a serialized THREADS/PEOPLE line left to right without splitting on " | ": a title or
+    /// name may itself contain that text, even followed by something shaped like an entry. Each entry
+    /// starts at the current ID prefix and must be one complete eligible canonical entry, followed by
+    /// the end of the line or exactly one " | " separator. Fails closed on anything else.
+    private static func hostedContextLineEligible(_ text: String, marker: Character,
+                                                  candidates: (Int64) throws -> [String]) throws -> Bool {
+        if text.isEmpty { return true }
+        var rest = text[...]
+        while true {
+            guard let first = rest.first, first == marker else { return false }
+            let digits = rest.dropFirst().prefix { $0.isNumber }
+            guard !digits.isEmpty, rest.dropFirst(1 + digits.count).first == " ",
+                  let id = Int64(String(digits)) else { return false }
+            // Longest first: a person's full entry with aliases must win over its bare prefix.
+            let allowed = try candidates(id).sorted { $0.count > $1.count }
+            guard let entry = allowed.first(where: { rest.hasPrefix($0) }) else { return false }
+            rest = rest.dropFirst(entry.count)
+            if rest.isEmpty { return true }
+            guard rest.hasPrefix(" | ") else { return false }
+            rest = rest.dropFirst(3)
         }
-        var entries: [String] = []
-        for piece in text.components(separatedBy: " | ") {
-            if startsEntry(piece) { entries.append(piece) }
-            else if entries.isEmpty { return nil }
-            else { entries[entries.count - 1] += " | " + piece }
-        }
-        return entries
-    }
-
-    private static func hostedContextID(_ entry: String, marker: Character) -> Int64? {
-        guard entry.first == marker else { return nil }
-        let after = entry.dropFirst()
-        let digits = after.prefix { $0.isNumber }
-        guard !digits.isEmpty, after.dropFirst(digits.count).first == " " else { return nil }
-        return Int64(String(digits))
     }
 
     private static func hostedThreadsLineEligible(_ db: Database, rest: String, eligibility: HostedConversationEligibility) throws -> Bool {
-        guard let entries = hostedContextEntries(rest, marker: "t") else { return false }
-        for entry in entries {
-            guard let id = hostedContextID(entry, marker: "t"),
-                  let row = try Row.fetchOne(db, sql: "SELECT title,hidden FROM thread WHERE id=?", arguments: [id]),
-                  (row["hidden"] as Bool) == false else { return false }
-            let title: String = row["title"]
-            guard entry == "t\(id) \(RecapTemplates.escaped(title))" else { return false }
+        try hostedContextLineEligible(rest, marker: "t") { id in
+            guard let row = try Row.fetchOne(db, sql: "SELECT title,hidden FROM thread WHERE id=?", arguments: [id]),
+                  (row["hidden"] as Bool) == false else { return [] }
             let members = try Int64.fetchAll(db, sql: "SELECT conversation_id FROM conversation_thread WHERE thread_id=?", arguments: [id])
             var hasEligible = false
             for member in members {
                 if try eligibility.includes(db, conversation: member) { hasEligible = true; break }
             }
-            guard hasEligible else { return false }
+            guard hasEligible else { return [] }
+            let title: String = row["title"]
+            return ["t\(id) \(RecapTemplates.escaped(title))"]
         }
-        return true
     }
 
     private static func hostedPersonEntry(id: Int64, name: String, aliases: [String]) -> String {
@@ -1004,20 +1001,17 @@ final class ProcessingQueue {
     }
 
     private static func hostedPeopleLineEligible(_ db: Database, rest: String) throws -> Bool {
-        guard let entries = hostedContextEntries(rest, marker: "p") else { return false }
-        for entry in entries {
-            guard let id = hostedContextID(entry, marker: "p"),
-                  let row = try Row.fetchOne(db, sql: "SELECT name,aliases FROM person WHERE id=?", arguments: [id]) else { return false }
+        try hostedContextLineEligible(rest, marker: "p") { id in
+            guard let row = try Row.fetchOne(db, sql: "SELECT name,aliases FROM person WHERE id=?", arguments: [id]) else { return [] }
             let name: String = row["name"]
             let aliases = (try? JSONDecoder().decode([String].self, from: Data((row["aliases"] as String).utf8))) ?? []
-            var allowed: Set<String> = [hostedPersonEntry(id: id, name: name, aliases: aliases)]
+            var allowed: [String] = [hostedPersonEntry(id: id, name: name, aliases: aliases)]
             let base = ExtractionPerson(id: id, name: name, aliases: aliases, lastSeen: nil)
             if let decorated = try PersonContactLinks.decorate(db, people: [base]).first, !decorated.contactAliases.isEmpty {
-                allowed.insert(hostedPersonEntry(id: id, name: name, aliases: aliases + decorated.contactAliases))
+                allowed.append(hostedPersonEntry(id: id, name: name, aliases: aliases + decorated.contactAliases))
             }
-            guard allowed.contains(entry) else { return false }
+            return allowed
         }
-        return true
     }
 
     static func storedHostedInputsAreAfter(_ db: Database, generation: String, cutoff: Int64) throws -> Bool {

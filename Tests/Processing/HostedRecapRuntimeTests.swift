@@ -769,6 +769,7 @@ import Security
             let id = db.lastInsertedRowID
             try db.execute(sql: "INSERT INTO speaker_turn(segment_id,start_time,end_time,batch_start,batch_label,person_id,assignment,confidence) VALUES(1,?,?,?,'S1',?,'owner',1)",
                            arguments: [t0, t0 + 5_000, t0, id])
+            try db.execute(sql: "INSERT INTO person(name,aliases,owner_named) VALUES('Dana | p1x','[]',0)")
             try db.execute(sql: "INSERT INTO rule_processing_interval(rule_id,start_time,end_time,private_level,priority) VALUES('fixture-private',?,?,'noCloudAI',0)",
                            arguments: [t0 + day - 1, t0 + day + 6_000])
             try db.execute(sql: "INSERT INTO forgotten_range(segment_id,start_time,end_time) VALUES(1,?,?)",
@@ -784,6 +785,8 @@ import Security
         let topics = PeopleTopicsStore(database: fixture.database, now: { fixture.now })
         let eligibleTopic = try topics.createTopic(title: "Eligible fixture topic")
         try topics.add(conversation: eligible, toTopic: eligibleTopic)
+        let pipeTopic = try topics.createTopic(title: "Planning | t2027 roadmap")
+        try topics.add(conversation: eligible, toTopic: pipeTopic)
         let oldTopic = try topics.createTopic(title: "Old fixture topic")
         try topics.add(conversation: old, toTopic: oldTopic)
         let mixedTopic = try topics.createTopic(title: "Mixed fixture topic")
@@ -803,6 +806,8 @@ import Security
         let messages = try XCTUnwrap(requests.first?["messages"] as? [[String: Any]])
         let content = try XCTUnwrap(messages.last?["content"] as? String)
         XCTAssertTrue(content.contains("Eligible fixture topic"), content)
+        XCTAssertTrue(content.contains("Planning | t2027 roadmap"), content)
+        XCTAssertTrue(content.contains("Dana | p1x"), content)
         XCTAssertTrue(content.contains("Mixed fixture topic"), content)
         XCTAssertFalse(content.contains("Old fixture topic"), content)
         XCTAssertFalse(content.contains("Private fixture topic"), content)
