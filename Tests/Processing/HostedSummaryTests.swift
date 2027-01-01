@@ -113,11 +113,12 @@ final class HostedSummaryTests: XCTestCase {
         let defaults = try AccountSettings(database: fixture.database)
         let plain = RecordingSummaryClient()
         let ordinary = HostedSummaryRouter.wrap(plain, database: fixture.database, defaults: defaults, info: [:])
-        XCTAssertTrue(ordinary is RecordingSummaryClient)
+        XCTAssertTrue(ordinary is OwnModelSummaryRouter)
         let root = try XCTUnwrap(fixture.database.storageRoot)
         defer { try? FileManager.default.removeItem(at: root.appendingPathComponent("hosted-summary-jobs", isDirectory: true)) }
         let hosted = HostedSummaryRouter.wrap(plain, database: fixture.database, defaults: defaults, info: configInfo)
-        XCTAssertTrue(hosted is HostedSummaryRouter)
+        XCTAssertTrue(hosted is OwnModelSummaryRouter)
+        XCTAssertTrue((hosted as? OwnModelSummaryRouter)?.next is HostedSummaryRouter)
     }
 
     func testHostedTopicClaimDoesNotFallBackToPersonalAfterLeaving() async throws {

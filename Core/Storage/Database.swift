@@ -1351,8 +1351,10 @@ final class RecapDatabase {
         migrator.registerMigration(CustodyRecordingIdentity.migration, foreignKeyChecks: .immediate) {
             try CustodyRecordingIdentity.migrate($0)
         }
-        // Keep personal-model runs distinct from Apple, paid, and hosted work.
-        migrator.registerMigration("own-model-run-provider", foreignKeyChecks: .deferred) { db in
+        // Keep personal-model runs distinct from Apple, paid, and hosted work. Defer only this
+        // transaction's checks so rebuilding run does not recheck the whole library at commit.
+        migrator.registerMigration("own-model-run-provider", foreignKeyChecks: .immediate) { db in
+            try db.execute(sql: "PRAGMA defer_foreign_keys = ON")
             let objects = try String.fetchAll(db, sql: "SELECT sql FROM sqlite_master WHERE tbl_name='run' AND type IN ('index','trigger') AND sql IS NOT NULL ORDER BY type,name")
             guard let sql = try String.fetchOne(db, sql: "SELECT sql FROM sqlite_master WHERE type='table' AND name='run'"),
                   let open = sql.firstIndex(of: "(") else { throw DatabaseError(message: "Own model: run table definition not found") }
