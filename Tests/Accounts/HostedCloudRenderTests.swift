@@ -37,7 +37,7 @@ final class HostedCloudRenderTests: XCTestCase {
         _ = try await account.joinHosted(code: "Fixture-Code", anchor: UIWindow(), configuration: configuration)
         try account.saveProfile(name: "Fixture", color: "Cyan")
 
-        for (width, sizeClass, type) in [(440.0, UserInterfaceSizeClass.compact, DynamicTypeSize.large),
+        for (width, sizeClass, type) in [(440.0, UIUserInterfaceSizeClass.compact, DynamicTypeSize.large),
                                          (780.0, .regular, .accessibility5)] {
             let screen = NavigationStack { AccountBackupScreen(account: account) }.environment(\.dynamicTypeSize, type)
             try await LiveAccessibility.host(screen, size: CGSize(width: width, height: 900), sizeClass: sizeClass) { view in

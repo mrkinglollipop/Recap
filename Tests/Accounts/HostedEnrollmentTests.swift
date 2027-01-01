@@ -183,7 +183,8 @@ import XCTest
         XCTAssertEqual(f.model.step, .profileDetails)
         try f.model.saveProfile(name: "Fixture", color: "Cyan")
         XCTAssertEqual(f.model.step, .ready)
-        XCTAssertNil(try f.db.queue.read { try String.fetchOne($0, sql: "SELECT account_key_id FROM profile WHERE id=1") })
+        let archiveKey = try await f.db.queue.read { try String.fetchOne($0, sql: "SELECT account_key_id FROM profile WHERE id=1") }
+        XCTAssertNil(archiveKey)
     }
 
     func testJoiningLiftsAutomaticOnDeviceOnlyButKeepsAManualChoice() async throws {

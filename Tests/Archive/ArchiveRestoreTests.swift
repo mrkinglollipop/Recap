@@ -439,7 +439,7 @@ import Combine
             XCTAssertTrue(try ArchiveRestoreCutover.apply(root: f.root, session: f.session))
             let restored = try RecapDatabase(path: f.root.appendingPathComponent("recap.sqlite").path)
             defer { try? restored.queue.close() }
-            try restored.queue.write { db in
+            try restored.restoreWrite { db in
                 XCTAssertEqual(try String.fetchAll(db, sql: "SELECT segment_uid FROM hosted_audio_copy ORDER BY segment_uid"),
                                ["missing-from-snapshot", "segment-42", "uploaded-after-staging"])
                 XCTAssertEqual(try String.fetchAll(db, sql: "SELECT forget_id FROM hosted_audio_forget ORDER BY forget_id"),
@@ -464,7 +464,7 @@ import Combine
         XCTAssertEqual(f.driver.phase, .readyToReopen)
         let staged = try f.staged()
         defer { try? staged.queue.close() }
-        try staged.queue.read { db in
+        try staged.restoreRead { db in
             XCTAssertEqual(try String.fetchOne(db, sql: "SELECT forget_id FROM hosted_audio_forget"), "hosted-snapshot-copy-50-60")
         }
     }
@@ -493,7 +493,7 @@ import Combine
         XCTAssertEqual(try Data(contentsOf: XCTUnwrap(copies.first).appendingPathComponent("recap.sqlite")), unreadable)
         let restored = try RecapDatabase(path: old.path)
         defer { try? restored.queue.close() }
-        try restored.queue.read { db in
+        try restored.restoreRead { db in
             XCTAssertEqual(try String.fetchOne(db, sql: "SELECT segment_uid FROM hosted_audio_copy"), "only-on-previous")
             XCTAssertEqual(try String.fetchOne(db, sql: "SELECT forget_id FROM hosted_audio_forget"), "retained-id")
         }
