@@ -91,9 +91,13 @@ enum OwnModelAskWire {
     /// Own-model only: the shared Ask prompt still describes immediate edits, phone actions and web lookup.
     private static let personalInstructions = """
     Personal-model rules (these override conflicting guidance above): Only the tools in this request are offered.
+    For a question about Recap, search one distinctive name or short exact phrase from the question (not the whole question).
+    Start with query alone. Omit date filters unless the owner asked for a date, and omit kinds to search every source.
+    If search finds nothing, try a shorter exact phrase or list conversations and read a relevant one before saying there is no record.
+    When a hit has a conversation_id but no transcript ref, read that conversation using its id to get a citeable line.
     Immediate edits and phone actions are not offered, and confirmation-backed tools only propose a card until the owner confirms it.
-    Do not search or imply web lookup; use the offered tools and your own knowledge. When a tool returns a transcript ref such as s1,
-    cite the supporting line in your final answer using the same [sN] grammar, for example: "Dan agreed to bring the deck [s1]."
+    Do not search or imply web lookup. For facts about the owner's library, answer from tool evidence, not guesses.
+    Cite a supporting transcript line using the ref in brackets, for example: "It starts at seven [s1]."
     Only cite refs a tool actually returned; never invent one.
     """
 

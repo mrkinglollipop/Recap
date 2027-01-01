@@ -34,6 +34,8 @@ final class OwnModelAskWireTests: XCTestCase {
         XCTAssertTrue(system.contains("Personal-model rules"))
         XCTAssertTrue(system.contains("Do not search or imply web lookup"))
         XCTAssertTrue(system.contains("[s1]"))
+        XCTAssertTrue(system.contains("Omit date filters unless the owner asked for a date"))
+        XCTAssertTrue(system.contains("shorter exact phrase"))
         let functions = try XCTUnwrap(body["tools"] as? [[String: Any]])
         let names = Set(functions.compactMap { ($0["function"] as? [String: Any])?["name"] as? String })
         XCTAssertTrue(names.contains("read")); XCTAssertTrue(names.contains("save_file")); XCTAssertTrue(names.contains("open_files"))
@@ -42,6 +44,14 @@ final class OwnModelAskWireTests: XCTestCase {
         let parameters = try XCTUnwrap((read["function"] as? [String: Any])?["parameters"] as? [String: Any])
         XCTAssertEqual(Set(try XCTUnwrap(parameters["required"] as? [String])), ["what", "id"])
         XCTAssertEqual(parameters["additionalProperties"] as? Bool, false)
+        let search = try XCTUnwrap(functions.compactMap { $0["function"] as? [String: Any] }
+            .first { $0["name"] as? String == "search" })
+        XCTAssertTrue((search["description"] as? String)?.contains("exact words") == true)
+        let searchParameters = try XCTUnwrap(search["parameters"] as? [String: Any])
+        let properties = try XCTUnwrap(searchParameters["properties"] as? [String: [String: Any]])
+        let items = try XCTUnwrap(properties["kinds"]?["items"] as? [String: Any])
+        XCTAssertEqual(Set(try XCTUnwrap(items["enum"] as? [String])),
+                       ["transcript", "summary", "item", "person", "topic", "place", "import", "file"])
     }
 
     func testTextualCallsOnlyRecoverCompleteStandaloneOfferedReaders() throws {

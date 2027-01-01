@@ -67,6 +67,7 @@ struct AskTools {
     /// Tools that change data immediately without a confirmation card are not offered to personal models.
     static let personalExcludedTools: Set<String> = Set(["create_reminder", "create_event"]
         + AskRecapAction.allCases.filter(\.isImmediateOwnerAction).map(\.rawValue))
+    private static let searchKinds = ["transcript", "summary", "item", "person", "topic", "place", "import", "file"]
     /// The same tool catalogue with safe reader fields optional for personal models.
     static let personalDefinitions: [ProviderToolDefinition] = definitions.compactMap { (tool: ProviderToolDefinition) -> ProviderToolDefinition? in
         guard !personalExcludedTools.contains(tool.name) else { return nil }
@@ -76,7 +77,16 @@ struct AskTools {
         parameters["required"] = .array(required.filter { item in
             item.string.map { !optional.contains($0) } ?? true
         })
-        return ProviderToolDefinition(name: tool.name, description: tool.description, parameters: .object(parameters))
+        var description = tool.description
+        if tool.name == "search", case .object(var properties)? = parameters["properties"],
+           case .object(var kinds)? = properties["kinds"], case .object(var items)? = kinds["items"] {
+            items["enum"] = .array(searchKinds.map(ProviderJSON.string))
+            kinds["items"] = .object(items)
+            properties["kinds"] = .object(kinds)
+            parameters["properties"] = .object(properties)
+            description = "Find exact words or a short phrase in the library. Start with just query, e.g. {\"query\":\"Harbor Lantern Festival\"}. Omit kinds and dates unless needed. Returns transcript ref labels you can cite."
+        }
+        return ProviderToolDefinition(name: tool.name, description: description, parameters: .object(parameters))
     }
     /// Fill only missing safe reader fields before a personal-model call executes. Present values,
     /// wrong types, unknown keys and missing required keys are left for the shared validator.
