@@ -56,6 +56,12 @@ struct StructuredRequest {
     /// CTXI2: photos (`localIdentifier`s) whose image blocks go before the text. Empty sends the input
     /// as the plain string it always was.
     var photos: [String] = []
+    /// Writer semantics beyond the transport’s JSON-object check, before saving or acknowledging a hosted result.
+    var hostedSummaryValidation: ((ProviderJSON) -> Bool)? = nil
+    /// Rebuild or check source evidence against the current library immediately before a hosted submission.
+    var hostedSourceCheck: ((HostedConversationEligibility) throws -> Void)? = nil
+    /// Stable across retries of one writer's input; unrelated writers may send identical text.
+    var hostedWorkID: String? = nil
     var cacheKey: String { "recap-\(kind.rawValue)-p\(promptVersion)-s\(schemaVersion)" }
     var effectiveEffort: ProcessingEffort { effort ?? (kind == .week ? .medium : .low) }
     var effectiveOutputCap: Int { outputCap ?? (kind == .ask ? 16000 : kind == .extract ? 8000 : 4000) }

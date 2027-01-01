@@ -9,6 +9,8 @@ struct AskTools {
         var nextRef = 1
         fileprivate var searchedMirror = false
         var refs: [String: AskStore.Anchor] = [:]
+        var hostedConversations: Set<Int64> = []
+        var hostedSummaryRuns: Set<Int64> = []
         private var numbers: [AnchorKey: String] = [:]
         fileprivate var pages: [String: (tool: String, arguments: String, output: String)] = [:]
         mutating func reference(_ anchor: AskStore.Anchor) -> String {
@@ -30,6 +32,13 @@ struct AskTools {
     /// How long one sql call may run before SQLite stops it (ASK-1); tests shorten it.
     var sqlSeconds: TimeInterval = AskSQLSandbox.timeLimit
     var semanticSearch: AskSemanticSearch.Search? = nil
+    var hostedEligibility: HostedConversationEligibility? = nil
+
+    var availableDefinitions: [ProviderToolDefinition] {
+        guard hostedEligibility != nil else { return Self.definitions }
+        // These unscoped readers cannot prove which conversations supplied their cached values.
+        return Self.definitions.filter { !["sql", "read_capture_rules"].contains($0.name) }
+    }
     static func writes(_ name: String) -> Bool { ["save_file", "create_reminder", "create_event"].contains(name) || AskRecapAction(rawValue: name) != nil || AskScreenRoute(rawValue: name) != nil || name == AskLocalSettingsAction.name || AskCaptureAction(rawValue: name) != nil || AskLocalAction(rawValue: name) != nil }
     static let pageCharacters = 60_000
     /// Claude's limit on strict tools in one request.
@@ -109,7 +118,7 @@ struct AskTools {
              interrupt: AskSQLSandbox.Interrupt? = nil, semanticResults: AskSemanticSearch.Results? = nil) throws -> String {
         guard let data = call.arguments.data(using: .utf8), ProviderRawJSON.isObject(data),
               var args = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let definition = Self.definitions.first(where: { $0.name == call.name }) else { return try Self.json(["error": "Unknown tool or bad arguments"]) }
+              let definition = availableDefinitions.first(where: { $0.name == call.name }) else { return try Self.json(["error": "Unknown tool or bad arguments"]) }
         let required = definition.parameters["required"]!.array!.compactMap(\.string)
         guard Set(args.keys) == Set(required), required.allSatisfy({ key in
             ["parts", "kinds"].contains(key) ? args[key] is [String] : args[key] is String
@@ -180,6 +189,9 @@ struct AskTools {
                 return try paged(result, tool: call.name, arguments: signature, state: &state)
             }
             let result: [String: Any] = try database.queue.read { db in
+                if let hostedEligibility {
+                    return try hostedRead(db, call.name, args, eligibility: hostedEligibility, state: &state)
+                }
                 switch call.name {
                 case "search": return try search(db, args, &state, semanticResults: semanticResults)
                 case "list": return try list(db, args)
@@ -204,6 +216,70 @@ struct AskTools {
         } catch let error as AskActionError {
             return try Self.json(["error": error.localizedDescription.components(separatedBy: .newlines).first ?? "Could not create the item."])
         } catch { return try Self.json(["error": "Could not run tool; check the arguments and id"]) }
+    }
+
+    private func hostedRead(_ db: Database, _ tool: String, _ args: [String: Any],
+                            eligibility: HostedConversationEligibility, state: inout State) throws -> [String: Any] {
+        switch tool {
+        case "read":
+            guard args["what"] as? String == "conversation", let raw = args["id"] as? String, let id = Int64(raw) else {
+                return ["error": "This kind of record isn’t available in Recap Cloud."]
+            }
+            if let start = try Int64.fetchOne(db, sql: "SELECT start_time FROM conversation WHERE id=?", arguments: [id]),
+               start <= eligibility.joinedAt { return ["error": HostedConversationEligibility.beforeJoinNotice] }
+            guard try eligibility.includes(db, conversation: id) else { return ["error": "Conversation not found"] }
+            state.hostedConversations.insert(id)
+            let parts = args["parts"] as? [String] ?? []
+            var result: [String: Any] = ["conversation": ["id": id]]
+            if parts.isEmpty || parts.contains("transcript") {
+                result["lines"] = try transcript(db, conversation: id, state: &state)
+            }
+            if parts.isEmpty || parts.contains("summary"),
+               let cached = try Row.fetchOne(db, sql: "SELECT body,run_id FROM summary WHERE scope='conversation' AND scope_key=?",
+                                             arguments: [String(id)]),
+               let run: Int64 = cached["run_id"],
+               try eligibility.includes(db, ProcessingQueue.recordedInputs(db, run: run)) {
+                state.hostedSummaryRuns.insert(run)
+                result["summary"] = [["body": cached["body"] as String]]
+            }
+            return result
+        case "list":
+            guard args["what"] as? String == "conversations" else {
+                return ["error": "This kind of list isn’t available in Recap Cloud."]
+            }
+            // The ordinary list can include cached recaps, people and topic names with older provenance.
+            let from = args["from"] as? String ?? "", to = args["to"] as? String ?? ""
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT id,start_time,end_time,day FROM conversation c
+                WHERE \(HostedConversationEligibility.eligibleConversationSQL) ORDER BY start_time DESC,id DESC
+                """, arguments: ["joinedAt": eligibility.joinedAt])
+            let result: [[String: Any]] = rows.compactMap { row in
+                let day: String = row["day"]
+                guard (from.isEmpty || from <= day), (to.isEmpty || to >= day) else { return nil }
+                let id: Int64 = row["id"]
+                state.hostedConversations.insert(id)
+                return ["id": id, "start": date(row["start_time"]), "end": date(row["end_time"]), "day": day]
+            }
+            return ["conversations": result]
+        case "search":
+            let query = args["query"] as? String ?? "", kinds = args["kinds"] as? [String] ?? []
+            let from = args["from"] as? String ?? "", to = args["to"] as? String ?? ""
+            var hits: [[String: Any]] = []
+            for hit in try KeywordSearch(database: database).lines(db, matchingAny: [query], within: .everything, limit: nil) {
+                let kind = hit.importUID == nil ? "transcript" : "import"
+                guard kinds.isEmpty || kinds.contains(kind),
+                      let id = hit.conversationID, try eligibility.includes(db, conversation: id),
+                      try eligibility.safeSpan(db, start: hit.anchor.start, end: hit.anchor.end, segment: hit.anchor.segmentID) else { continue }
+                let day = date(hit.anchor.start, format: "yyyy-MM-dd")
+                guard (from.isEmpty || from <= day), (to.isEmpty || to >= day) else { continue }
+                state.hostedConversations.insert(id)
+                let anchor = AskStore.Anchor(segmentID: hit.anchor.segmentID, startTime: hit.anchor.start,
+                                             endTime: hit.anchor.end, quote: hit.anchor.quote)
+                hits.append(["kind": kind, "id": id, "conversation_id": id, "ref": state.reference(anchor), "snippet": anchor.quote])
+            }
+            return ["hits": hits]
+        default: return ["error": "This tool isn’t available in Recap Cloud."]
+        }
     }
 
     private func query(_ db: Database, _ query: String, state: inout State) throws -> [String: Any] {
@@ -265,6 +341,12 @@ struct AskTools {
     }
     private func transcript(_ db: Database, conversation: Int64, state: inout State) throws -> [[String: Any]] {
         guard let transcript = try ConversationTranscript.read(db, conversationID: conversation, store: ProcessingStore(database: database)) else { return [] }
+        if let hostedEligibility {
+            return try transcript.lines.compactMap { source in
+                guard try hostedEligibility.safeSpan(db, start: source.startTime, end: source.endTime, segment: source.segmentID) else { return nil }
+                return line(.init(segmentID: source.segmentID, startTime: source.startTime, endTime: source.endTime, quote: source.text), state: &state)
+            }
+        }
         let place = try String.fetchOne(db, sql: "SELECT \(PlaceStore.displayNameSQL) FROM conversation c JOIN place p ON p.id=c.place_id WHERE c.id=?", arguments: [conversation])
         return transcript.lines.enumerated().map { index, source in
             var output = line(.init(segmentID: source.segmentID, startTime: source.startTime, endTime: source.endTime, quote: source.text), state: &state)

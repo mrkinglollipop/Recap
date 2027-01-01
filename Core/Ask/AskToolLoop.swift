@@ -54,12 +54,14 @@ struct AskToolLoop {
         let cost: ProviderCost
         let responseID: String?
     }
-    enum State { case answered, incomplete, cancelled, failed(ProviderError), exchangeGone }
+    enum State { case answered, incomplete, cancelled, failed(ProviderError), hostedFailed(HostedAskFailure), exchangeGone }
     struct Outcome {
         let state: State
         let text: String
         let refs: [String: AskStore.Anchor]
         let finalAttempt: Receipt?
+        /// Set for a Recap Cloud exchange so its receipt can be acknowledged after the phone saves the answer.
+        var hostedExchangeID: UUID? = nil
     }
     struct Progress { let phrase: String; let costMicroUSD: Int64; let hasUnknownCost: Bool; var steps: [AskActivity.Step] = []; var isStreaming = false }
     let database: RecapDatabase

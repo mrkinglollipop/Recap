@@ -1338,6 +1338,11 @@ final class RecapDatabase {
         migrator.registerMigration("pendant-rest-tail") { db in
             try db.execute(sql: "ALTER TABLE pendant_backlog ADD COLUMN rest_until INTEGER")
         }
+        // An additive mark for Ask answers written by Recap Cloud: engine stays 'cloud' so existing rows and the
+        // table's CHECK constraint are untouched, and older libraries keep hosted = 0.
+        migrator.registerMigration("hosted-ask-exchanges", foreignKeyChecks: .immediate) { db in
+            try db.execute(sql: "ALTER TABLE ask_exchange ADD COLUMN hosted INTEGER NOT NULL DEFAULT 0")
+        }
         if let migration { try migrator.migrate(opened, upTo: migration) } else { try migrator.migrate(opened) }
         // R38 (P10): before anything else touches the database. Never fails the open.
         openReport = Self.overwriteDeletedText(opened)

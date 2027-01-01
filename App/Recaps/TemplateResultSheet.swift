@@ -10,7 +10,9 @@ import SwiftUI
     static func service(for database: RecapDatabase) -> TemplateResultService? {
         if let service = services[ObjectIdentifier(database)] { return service }
         guard let defaults = try? AccountSettings(database: database) else { return nil }
-        let service = TemplateResultService(database: database, defaults: defaults, client: CloudTopicSummaryClient(defaults: defaults))
+        let personal = CloudTopicSummaryClient(defaults: defaults)
+        let service = TemplateResultService(database: database, defaults: defaults,
+                                            client: HostedSummaryRouter.wrap(personal, database: database, defaults: defaults))
         services[ObjectIdentifier(database)] = service
         return service
     }

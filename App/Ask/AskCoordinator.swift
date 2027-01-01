@@ -39,6 +39,8 @@ import UniformTypeIdentifiers
     @Published private(set) var running = false
     @Published private(set) var progress = AskToolLoop.Progress(phrase: "Thinking", costMicroUSD: 0, hasUnknownCost: false)
     @Published private(set) var message: String?
+    /// Set when a hosted Ask question pauses on a limit or the test server's pause, using the existing usage notice.
+    @Published private(set) var hostedNotice: HostedCloudUsageNotice?
     @Published var diagramPreview: AskStore.MadeItem?
     @Published var preview: URL?
     struct SourcePreview: Identifiable { let id: String; let title: String; let content: String }
@@ -86,7 +88,7 @@ import UniformTypeIdentifiers
         }
         return AskService(database: storage.database, asks: AskStore(database: storage.database), http: URLSessionAskHTTP(), keys: KeyStore(),
             isOnDeviceOnly: { AccountSettings.standard.bool(forKey: "processing.onDeviceOnly") }, isOffline: { network.offline },
-            semanticSearch: semanticSearch)
+            semanticSearch: semanticSearch, hosted: HostedAskRoute.live())
     }
     var canReceiveSiriQuestion: Bool { service != nil && !running }
     /// Adopt the existing exchange and task; never submit (and bill) the handed-off question twice.
@@ -107,12 +109,12 @@ import UniformTypeIdentifiers
         }
     }
     func open(scope: AskStore.Scope = .everything, hint: String = "", contextHint: String? = nil, presenter: UUID? = nil) {
-        if !running { stopClip(); self.scope = scope; self.hint = hint; self.contextHint = contextHint ?? hint; threadID = nil; exchanges = []; message = nil; presentationSequence += 1 }
+        if !running { stopClip(); self.scope = scope; self.hint = hint; self.contextHint = contextHint ?? hint; threadID = nil; exchanges = []; message = nil; hostedNotice = nil; presentationSequence += 1 }
         self.presenter = presenter; presented = true
     }
     func clearHint() { scope = .everything; hint = ""; contextHint = "" }
-    func recent() { guard !running else { return }; stopClip(); threadID = nil; exchanges = []; message = nil; reload() }
-    func select(_ thread: AskStore.Thread) { guard !running else { return }; stopClip(); threadID = thread.id; stopDictation(); draft = ""; attachments = []; message = nil; reload() }
+    func recent() { guard !running else { return }; stopClip(); threadID = nil; exchanges = []; message = nil; hostedNotice = nil; reload() }
+    func select(_ thread: AskStore.Thread) { guard !running else { return }; stopClip(); threadID = thread.id; stopDictation(); draft = ""; attachments = []; message = nil; hostedNotice = nil; reload() }
     func reload() {
         presentationSequence += 1
         guard let database else { return }
@@ -319,7 +321,7 @@ import UniformTypeIdentifiers
         do {
             let begun = try service.start(question: text, scope: scope, label: hint, threadID: threadID, attachments: attachments)
             activeExchangeUID = begun.uid
-            threadID = begun.threadID; draft = ""; attachments = []; message = nil; running = true
+            threadID = begun.threadID; draft = ""; attachments = []; message = nil; hostedNotice = nil; running = true
             progress = .init(phrase: "Thinking", costMicroUSD: 0, hasUnknownCost: false); reload()
             let selectedScope = scope, selectedContextHint = contextHint, model = choices.model, snapshot = choices.snapshot
             task = Task { [weak self] in
@@ -331,7 +333,11 @@ import UniformTypeIdentifiers
                 // refresh still running off it would do the same at once, so it finishes first.
                 await self.endProgressReloads()
                 self.running = false
-                if case .failed(let error) = result { self.message = error.errorDescription }
+                switch result {
+                case .failed(let error): self.message = error.errorDescription
+                case .hostedFailed(let failure): self.hostedNotice = failure.notice
+                default: break
+                }
                 self.reload(); self.task = nil
             }
         } catch { message = "Could not start this question." }

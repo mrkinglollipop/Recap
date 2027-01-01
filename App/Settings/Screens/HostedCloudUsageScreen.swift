@@ -285,7 +285,11 @@ private struct HostedCloudManagementSection: View {
             }.accessibilityElement(children: .combine)
         case .deleted:
             VStack(alignment: .leading, spacing: RecapSpacing.xSmall) {
-                Label("Hosted data deleted", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                Label {
+                    Text("Hosted data deleted").foregroundStyle(.primary)
+                } icon: {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                }
                 Text("Your recordings, recaps, account and saved keys on this iPhone stay.")
                     .font(.subheadline).foregroundStyle(.recapQuiet)
                 Text("A new invitation is needed to use Recap Cloud again.")
@@ -408,9 +412,19 @@ struct HostedCloudHomeNoticeSlot: View {
     }
 }
 
-struct HostedCloudUsageNotice {
+struct HostedCloudUsageNotice: Equatable {
     let title: String
     let detail: String
+
+    /// The same pause wording the Usage screen shows, for one feature without having to read the others.
+    static func paused(_ feature: HostedCloudFeature, resetAt: Int64?) -> Self {
+        let item = feature == .ask ? "Ask" : HostedCloudUsageWords.name(feature)
+        return Self(title: "Cloud \(item) paused", detail: detail(reset: resetAt, paused: true))
+    }
+
+    static func servicePaused() -> Self {
+        Self(title: "Recap Cloud paused", detail: detail(reset: nil, paused: true))
+    }
 
     static func make(from wait: ServerProcessingEngine.HostedAudioWait) -> Self? {
         if wait.reason == "hosted-audio-too-long" {
@@ -434,12 +448,11 @@ struct HostedCloudUsageNotice {
     static func make(from usage: HostedCloudUsage) -> Self? {
         let features = HostedCloudFeature.monthly + [.summary]
         if features.contains(where: { usage.status(for: $0) == .servicePaused }) {
-            return Self(title: "Recap Cloud paused", detail: "Recording continues. Audio stays on this iPhone.")
+            return servicePaused()
         }
         for feature in features {
             if case .paused(let reset) = usage.status(for: feature) {
-                let item = feature == .ask ? "Ask" : HostedCloudUsageWords.name(feature)
-                return Self(title: "Cloud \(item) paused", detail: detail(reset: reset, paused: true))
+                return paused(feature, resetAt: reset)
             }
         }
         for feature in HostedCloudFeature.monthly where usage.status(for: feature) == .near {
