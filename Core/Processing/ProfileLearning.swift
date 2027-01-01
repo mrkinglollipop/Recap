@@ -200,17 +200,21 @@ enum ProfileLearning {
                 throw HostedSummaryError(message: HostedConversationEligibility.privateNotice, unsent: true)
             }
             let corpus = " " + lines.map { PeopleTopicsStore.key($0.text) }.joined(separator: " ") + " "
+            let speakerNames = Set(lines.filter { $0.nonPersonReason == nil }.compactMap(\.speaker))
             candidates = candidates.compactMap { candidate in
                 let name = PeopleTopicsStore.key(candidate.name)
-                guard !name.isEmpty, corpus.contains(" " + name + " ") else { return nil }
+                let named = !name.isEmpty && corpus.contains(" " + name + " ")
+                // The owner's current speaker names on the eligible lines may identify a candidate even when
+                // the transcript text does not repeat the name. No other historical aliases are added here.
+                let speaks = !candidate.isPet && speakerNames.contains(candidate.name)
+                guard named || speaks else { return nil }
                 return .init(id: candidate.id, name: candidate.name, aliases: [], isPet: candidate.isPet)
             }
         }
         let sent = lines.map { line -> ProfileExtractionContract.Line in
             // As in the recap request: a line the owner marked as not a person says so, with no speaker.
             if let reason = line.nonPersonReason { return .init(speaker: nil, text: "[non-person \(reason.rawValue)] \(line.text)") }
-            let speaker = hosted == nil || candidates.contains(where: { $0.name == line.speaker }) ? line.speaker : nil
-            return .init(speaker: speaker, text: line.text)
+            return .init(speaker: line.speaker, text: line.text)
         }
         let start = Date(timeIntervalSince1970: Double(conversation["start_time"] as Int64) / 1000)
         let end = Date(timeIntervalSince1970: Double(conversation["end_time"] as Int64) / 1000)

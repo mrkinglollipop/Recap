@@ -754,6 +754,118 @@ import Security
         }
     }
 
+    func testHostedRecapSendsOnlyEligibleTopicsAndCurrentNamesWithoutRelationship() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        let day: Int64 = 86_400_000
+        let join = t0 - 1_000
+        let old = try fixture.conversation([("Synthetic old line.", t0 - day, t0 - day + 5_000)])
+        let eligible = try fixture.conversation([("Eligible synthetic cinnamon line.", t0, t0 + 5_000)])
+        let privateConversation = try fixture.conversation([("Private synthetic line.", t0 + day, t0 + day + 5_000)])
+        let forgotten = try fixture.conversation([("Forgotten synthetic line.", t0 + 2 * day, t0 + 2 * day + 5_000)])
+        try fixture.write { db in
+            try db.execute(sql: "INSERT INTO person(name,aliases,owner_named,contact_id,contact_linked_by) VALUES('Avery','[\"Avi\"]',1,'fixture-contact','owner')")
+            let id = db.lastInsertedRowID
+            try db.execute(sql: "INSERT INTO speaker_turn(segment_id,start_time,end_time,batch_start,batch_label,person_id,assignment,confidence) VALUES(1,?,?,?,'S1',?,'owner',1)",
+                           arguments: [t0, t0 + 5_000, t0, id])
+            try db.execute(sql: "INSERT INTO person(name,aliases,owner_named) VALUES('Dana | p1x','[]',0)")
+            try db.execute(sql: "INSERT INTO rule_processing_interval(rule_id,start_time,end_time,private_level,priority) VALUES('fixture-private',?,?,'noCloudAI',0)",
+                           arguments: [t0 + day - 1, t0 + day + 6_000])
+            try db.execute(sql: "INSERT INTO forgotten_range(segment_id,start_time,end_time) VALUES(1,?,?)",
+                           arguments: [t0 + 2 * day, t0 + 2 * day + 5_000])
+        }
+        let settings = try AccountSettings(database: fixture.database)
+        settings.set(true, forKey: ContactsPreferences.enabledKey)
+        ContactDirectory.shared.publish([ContactCard(id: "fixture-contact", givenName: "Avery", familyName: "Fixture", nickname: "Avi", relation: "partner")])
+        defer {
+            ContactDirectory.shared.clear()
+            settings.set(false, forKey: ContactsPreferences.enabledKey)
+        }
+        let topics = PeopleTopicsStore(database: fixture.database, now: { fixture.now })
+        let eligibleTopic = try topics.createTopic(title: "Eligible fixture topic")
+        try topics.add(conversation: eligible, toTopic: eligibleTopic)
+        let pipeTopic = try topics.createTopic(title: "Planning | t2027 roadmap")
+        try topics.add(conversation: eligible, toTopic: pipeTopic)
+        let oldTopic = try topics.createTopic(title: "Old fixture topic")
+        try topics.add(conversation: old, toTopic: oldTopic)
+        let mixedTopic = try topics.createTopic(title: "Mixed fixture topic")
+        try topics.add(conversation: eligible, toTopic: mixedTopic)
+        try topics.add(conversation: old, toTopic: mixedTopic)
+        let privateTopic = try topics.createTopic(title: "Private fixture topic")
+        try topics.add(conversation: privateConversation, toTopic: privateTopic)
+        let forgottenTopic = try topics.createTopic(title: "Forgotten fixture topic")
+        try topics.add(conversation: forgotten, toTopic: forgottenTopic)
+        try sandbox.join(joinedAt: join)
+        let job = try XCTUnwrap(try fixture.jobs(eligible).first { $0.state == "queued" })
+        _ = await sandbox.runtime.submit(job, settings: { fixture.settings })
+        XCTAssertEqual(server.putIDs.count, 1)
+        let body = try XCTUnwrap(server.putRequests.first?.httpBody)
+        let envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let requests = try XCTUnwrap(envelope["requests"] as? [[String: Any]])
+        let messages = try XCTUnwrap(requests.first?["messages"] as? [[String: Any]])
+        let content = try XCTUnwrap(messages.last?["content"] as? String)
+        XCTAssertTrue(content.contains("Eligible fixture topic"), content)
+        XCTAssertTrue(content.contains("Planning | t2027 roadmap"), content)
+        XCTAssertTrue(content.contains("Dana | p1x"), content)
+        XCTAssertTrue(content.contains("Mixed fixture topic"), content)
+        XCTAssertFalse(content.contains("Old fixture topic"), content)
+        XCTAssertFalse(content.contains("Private fixture topic"), content)
+        XCTAssertFalse(content.contains("Forgotten fixture topic"), content)
+        XCTAssertTrue(content.contains("Avery"), content)
+        XCTAssertFalse(content.contains("[partner]"), content)
+        XCTAssertTrue(content.contains("Avery: Eligible synthetic cinnamon line."), content)
+    }
+
+    func testLegacyHostedRecapBodyWithUnfilteredContextIsNotReplayed() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        let day: Int64 = 86_400_000
+        let join = t0 - 1_000
+        let old = try fixture.conversation([("Synthetic old line.", t0 - day, t0 - day + 5_000)])
+        let eligible = try fixture.conversation([("Eligible synthetic line.", t0, t0 + 5_000)])
+        let topics = PeopleTopicsStore(database: fixture.database, now: { fixture.now })
+        let oldTopic = try topics.createTopic(title: "Old fixture topic")
+        try topics.add(conversation: old, toTopic: oldTopic)
+        try sandbox.join(joinedAt: join)
+        let job = try XCTUnwrap(try fixture.jobs(eligible).first { $0.state == "queued" })
+        let limits = HostedCloudUsage.RequestLimit(maxBodyBytes: 1_000_000, maxPartBytes: 524_288,
+            maxInputTokens: 131_072, maxOutputTokens: 65_536, maxParts: 64)
+        let legacyID = UUID()
+        let prepared = try XCTUnwrap(try fixture.queue.prepareHosted(job, limits: limits, hostedID: legacyID, joinedAfter: join, gate: { _ in true }))
+        let original = prepared.1[0].body
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: original) as? [String: Any])
+        var messages = try XCTUnwrap(object["messages"] as? [[String: Any]])
+        let last = messages.count - 1
+        let text = try XCTUnwrap(messages[last]["content"] as? String)
+        let legacyText = text.components(separatedBy: "\n").map { line -> String in
+            line.hasPrefix("THREADS: ") ? "THREADS: t\(oldTopic) Old fixture topic" : line
+        }.joined(separator: "\n")
+        messages[last]["content"] = legacyText
+        object["messages"] = messages
+        let legacyBody = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        try fixture.write { db in
+            try db.execute(sql: "UPDATE job SET request_body=? WHERE id=?", arguments: [legacyBody, prepared.1[0].jobID])
+        }
+        let scope = HostedJobScope(origin: sandbox.configuration.origin, accountID: "fixture-account")
+        let stored = try await sandbox.jobs.prepare(scope: scope, target: HostedJobTarget(key: "extract:\(job.target)", version: job.generation),
+                                                    kind: .recap, body: HostedChatWire.envelope(kind: .recap, requestBodies: [legacyBody]), id: legacyID)
+        _ = try await sandbox.jobs.beginSubmission(stored.id, scope: scope, now: fixture.now)
+        await sandbox.runtime.reconcile()
+        XCTAssertTrue(server.putIDs.isEmpty, "A legacy body with an unfiltered topic is not replayed")
+        let after = try XCTUnwrap(try fixture.jobs(eligible).first)
+        XCTAssertEqual(after.state, "queued")
+        XCTAssertNil(after.requestBody)
+        fixture.now += 1_000
+        let queued = try XCTUnwrap(try fixture.jobs(eligible).first { $0.state == "queued" })
+        _ = await sandbox.runtime.submit(queued, settings: { fixture.settings })
+        XCTAssertEqual(server.putIDs.count, 1)
+        let body = try XCTUnwrap(server.putRequests.first?.httpBody)
+        let wire = String(decoding: body, as: UTF8.self)
+        XCTAssertFalse(wire.contains("Old fixture topic"), wire)
+    }
+
     @MainActor private final class Sandbox {
         let configuration: HostedCloudConfiguration
         let membership: HostedCloudMembershipStore

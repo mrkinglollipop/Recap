@@ -1069,6 +1069,7 @@ final class TranscriptRepository {
             }
         }
         try db.execute(sql: "DELETE FROM segment WHERE import_id=?", arguments: [id])
+        if journal { try HostedSummaryOutbox.eraseAfterTransaction(db, in: root) }
     }
 
 }
