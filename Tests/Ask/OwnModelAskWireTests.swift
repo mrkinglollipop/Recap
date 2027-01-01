@@ -77,11 +77,12 @@ final class OwnModelAskWireTests: XCTestCase {
         }
         XCTAssertEqual(bareFenceName, "search")
 
+        XCTAssertEqual(OwnModelAskWire.textualCall(
+            #"{"name":"read","arguments":{"what":"conversation","id":"1"}}"#, offered: ["search"]), .leakage)
         let rejected = [
-            #"{"name":"read","arguments":{"what":"conversation","id":"1"}}"#: Set(["search"]), // unknown to this offer
-            #"{"name":"save_file","arguments":{}}"#: offered, // writes are never synthesized
-            #"{"name":"create_reminder","parameters":{}}"#: offered,
-            #"{"name":"nope","arguments":{}}"#: offered,
+            #"{"name":"save_file","arguments":{}}"#,
+            #"{"name":"create_reminder","parameters":{}}"#,
+            #"{"name":"nope","arguments":{}}"#,
             "I was unable to find it. {\"name\": \"search\", \"parameters\": {\"query\": \"x\"}}",
             "Here it is: {\"name\":\"read\",\"arguments\":{\"what\":\"conversation\",\"id\":\"1\"}}",
             #"{"name":"search","parameters":{"query":"x""#,
@@ -95,8 +96,8 @@ final class OwnModelAskWireTests: XCTestCase {
             #"{"name":"read","arguments":[]}"#,
             #"{"name":"read"}"#
         ]
-        for (content, names) in rejected {
-            XCTAssertEqual(OwnModelAskWire.textualCall(content, offered: names), .leakage, content)
+        for content in rejected {
+            XCTAssertEqual(call(content), .leakage, content)
         }
         XCTAssertEqual(call("Dan agreed to bring the deck. [s1]"), .none)
         XCTAssertEqual(call(#"{"summary":"ok"}"#), .none)
