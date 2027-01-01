@@ -69,6 +69,8 @@ final class AccountsMigrationTests: XCTestCase {
             "speaker_hold_job_span",
             // Cloud stage 1 (srv1): Recap server states, the forget outbox and the library id; ids, hashes and times only.
             "server_processing","server_forget_outbox","server_library",
+            // SRV3: device-local receipts of hosted audio copies and pending hosted audio forgets; ids and times only.
+            "hosted_audio_copy","hosted_audio_forget",
             // First-recap transport reservations, pending cancellations and the routine scan clock.
             "server_first_recap_batch","server_first_recap_cancellation","server_first_recap_handoff","routine_server_recap_commit",
             // AUDKEEP1: where a recording that left this iPhone was, and its hash; cascades with its segment, no content.

@@ -87,17 +87,39 @@ final class ServerProcessingClientTests: XCTestCase {
         XCTAssertEqual(api.serverOffsetMilliseconds, 5_000, "server_time_ms minus the request's local midpoint")
     }
 
-    func testHostedProcessingPinsTheOriginAndMarksTheSameProcessingRoutes() async throws {
+    func testHostedProcessingPinsAndMarksUploadPollingResultAndForget() async throws {
         let http = FakeAccountHTTP()
-        http.responses = [(200, #"{"api":1,"processing":true,"hosted_audio_scope":true}"#),
-                          (200, #"{"jobs":[{"job_id":"fixture-job","state":"retry_wait","hosted_pause":{"error":"quota-exceeded","reset_at_ms":1800000000000}}]}"#)]
+        let upload = #"{"upload":{"upload_id":"fixture-upload","state":"receiving","next_index":0}}"#
+        http.responses = [(200, #"{"api":1,"processing":true,"hosted_audio_scope":true}"#), (200, upload), (200, upload), (200, "{}"),
+                          (200, #"{"jobs":[{"job_id":"fixture-job","state":"retry_wait","hosted_pause":{"error":"quota-exceeded","reset_at_ms":1800000000000}}]}"#),
+                          (200, "{}"), (204, ""), (204, ""), (200, #"{"forgets":[{"forget_id":"fixture-forget","state":"pending"}]}"#)]
         let api = ServerProcessingClient(http: http, baseURL: base, token: "fixture-hosted-token", hosted: true)
         let caps = try await api.capabilities()
+        let bytes = Data([7])
+        let manifest = ServerProcessingWire.Manifest(uploadId: "fixture-upload", libraryId: "fixture-library", process: true,
+                                                      codec: 21, startMs: 1, endMs: 2, bytes: bytes.count,
+                                                      sha256: ServerSegmentUploader.hex(bytes), chunkBytes: bytes.count,
+                                                      chunkCount: 1, forgetRevision: 0, forgotten: [], private: [], recordedBy: "iPhone")
+        _ = try await api.beginUpload(segmentUID: "fixture-segment", manifest: manifest, cellular: true)
+        _ = try await api.putChunk(segmentUID: "fixture-segment", uploadID: manifest.uploadId, index: 0, bytes: bytes, cellular: true)
+        _ = try await api.completeUpload(segmentUID: "fixture-segment", uploadID: manifest.uploadId, cellular: true)
         let jobs = try await api.jobs(after: 0, limit: 100)
+        _ = try await api.result(jobID: "fixture-job")
+        try await api.ack(jobID: "fixture-job", .init(outcome: "applied", code: nil, naming: nil))
+        _ = try await api.release(jobID: "fixture-job", reason: "unreachable")
+        let forgets = try await api.forgets([.init(forgetId: "fixture-forget", segmentUid: "fixture-segment", startMs: 1, endMs: 2)])
+
         XCTAssertEqual(caps.hostedAudioScope, true)
         XCTAssertEqual(jobs.jobs.first?.hostedPause, .init(error: "quota-exceeded", resetAtMs: 1_800_000_000_000))
-        XCTAssertEqual(http.requests.map { $0.url?.host }, [base.host, base.host])
-        XCTAssertEqual(http.requests.map { $0.url?.path }, ["/v1/processing/capabilities", "/v1/processing/jobs"])
+        XCTAssertEqual(forgets.first?.state, "pending")
+        XCTAssertEqual(http.requests.map { $0.url?.path }, [
+            "/v1/processing/capabilities", "/v1/processing/segments/fixture-segment/uploads",
+            "/v1/processing/segments/fixture-segment/uploads/fixture-upload/chunks/0",
+            "/v1/processing/segments/fixture-segment/uploads/fixture-upload/complete", "/v1/processing/jobs",
+            "/v1/processing/jobs/fixture-job/result", "/v1/processing/jobs/fixture-job/ack",
+            "/v1/processing/jobs/fixture-job/release", "/v1/processing/forgets"
+        ])
+        XCTAssertTrue(http.requests.allSatisfy { $0.url?.host == base.host })
         XCTAssertTrue(http.requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == "Bearer fixture-hosted-token" })
         XCTAssertTrue(http.requests.allSatisfy { $0.value(forHTTPHeaderField: "X-Recap-Processing-Scope") == "hosted" })
     }

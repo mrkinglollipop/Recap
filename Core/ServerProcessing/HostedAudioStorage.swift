@@ -5,6 +5,7 @@ import GRDB
 /// Keep its destination independently of the segment row, which a Forget or restore may remove.
 enum HostedAudioStorage {
     static let migration = "srv3-hosted-audio"
+    static let uploadConflictMigration = "srv4-hosted-upload-conflicts"
 
     struct Destination: Equatable {
         let origin: String
@@ -45,6 +46,12 @@ enum HostedAudioStorage {
                   FROM segment s JOIN hosted_audio_copy h ON h.segment_uid=s.uid WHERE s.id=new.segment_id;
             END;
             """)
+    }
+
+    static func migrateUploadConflicts(_ db: Database) throws {
+        // Earlier development builds may already have the additive column.
+        guard try !db.columns(in: "server_processing").contains(where: { $0.name == "hosted_upload_conflicts" }) else { return }
+        try db.execute(sql: "ALTER TABLE server_processing ADD COLUMN hosted_upload_conflicts INTEGER NOT NULL DEFAULT 0")
     }
 
     static func permits(_ db: Database, segment: Int64, joinedAt: Int64, fileEnd: Int64? = nil) throws -> Bool {
@@ -101,8 +108,77 @@ enum HostedAudioStorage {
                        arguments: [target.origin, target.account, uid])
     }
 
+    /// Snapshots may predate the copy, a pending Forget, or both. Carry both independently of
+    /// the segment row (including when the old phone already removed the segment).
+    struct RestoreRecords: Sendable {
+        let copies: [(origin: String, account: String, uid: String)]
+        let forgets: [(origin: String, account: String, id: String, uid: String, start: Int64, end: Int64, pending: Int)]
+        let pendingJournal: [String]
+
+        init(_ source: Database) throws {
+            copies = try source.tableExists("hosted_audio_copy")
+                ? Row.fetchAll(source, sql: "SELECT origin,account,segment_uid FROM hosted_audio_copy").map {
+                    (origin: $0["origin"], account: $0["account"], uid: $0["segment_uid"])
+                } : []
+            forgets = try source.tableExists("hosted_audio_forget")
+                ? Row.fetchAll(source, sql: "SELECT origin,account,forget_id,segment_uid,start_ms,end_ms,pending FROM hosted_audio_forget").map {
+                    (origin: $0["origin"], account: $0["account"], id: $0["forget_id"], uid: $0["segment_uid"],
+                     start: $0["start_ms"], end: $0["end_ms"], pending: $0["pending"])
+                } : []
+            pendingJournal = try source.tableExists("owner_action") ? HostedAudioStorage.pendingJournal(in: source) : []
+        }
+    }
+
+    static func carryForRestore(_ records: RestoreRecords?, to destination: Database) throws {
+        for copy in records?.copies ?? [] {
+            try destination.execute(sql: "INSERT OR IGNORE INTO hosted_audio_copy VALUES(?,?,?)",
+                                    arguments: [copy.origin, copy.account, copy.uid])
+        }
+        for forget in records?.forgets ?? [] {
+            let arguments: StatementArguments = [forget.origin, forget.account, forget.id, forget.uid,
+                                                 forget.start, forget.end, forget.pending]
+            try destination.execute(sql: """
+                INSERT INTO hosted_audio_forget VALUES(?,?,?,?,?,?,?)
+                ON CONFLICT(origin,account,forget_id) DO UPDATE SET pending=max(pending,excluded.pending)
+                """, arguments: arguments)
+        }
+        guard try Bool.fetchOne(destination, sql: "SELECT EXISTS(SELECT 1 FROM hosted_audio_copy)") == true else { return }
+        // A journal applied during staging could not enqueue a Forget for a copy missing from
+        // that snapshot. Rebuild those obligations now, with the very same IDs as the live trigger.
+        try destination.execute(sql: """
+            INSERT OR IGNORE INTO hosted_audio_forget(origin,account,forget_id,segment_uid,start_ms,end_ms)
+            SELECT h.origin,h.account,'hosted-'||s.uid||'-'||f.start_time||'-'||f.end_time,
+                   s.uid,f.start_time,f.end_time
+              FROM hosted_audio_copy h JOIN segment s ON s.uid=h.segment_uid JOIN forgotten_range f ON f.segment_id=s.id
+            """)
+        // A staged Forget can also be waiting for a recording missing from the snapshot. The
+        // known hosted copy still needs that Forget even if no local segment ever comes back.
+        let journal = try pendingJournal(in: destination) + (records?.pendingJournal ?? [])
+        for payload in journal {
+            for range in OwnerJournal.ranges(payload) where range.end > range.start {
+                try destination.execute(sql: """
+                    INSERT OR IGNORE INTO hosted_audio_forget(origin,account,forget_id,segment_uid,start_ms,end_ms)
+                    SELECT origin,account,?,segment_uid,?,? FROM hosted_audio_copy WHERE segment_uid=?
+                    """, arguments: ["hosted-\(range.segmentUID)-\(range.start)-\(range.end)", range.start, range.end, range.segmentUID])
+            }
+        }
+    }
+
+    private static func pendingJournal(in db: Database) throws -> [String] {
+        try String.fetchAll(db, sql: "SELECT payload FROM owner_action WHERE kind='forget' AND replayed_at IS NULL")
+    }
+
+    static func hasRestoreObligations(_ db: Database) throws -> Bool {
+        for table in ["hosted_audio_copy", "hosted_audio_forget"] where try db.tableExists(table) {
+            if try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM \(table))") == true { return true }
+        }
+        return false
+    }
+
     static func owesForget(_ db: Database, target: Destination) throws -> Bool {
-        try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM hosted_audio_forget WHERE origin=? AND account=?)",
+        try Bool.fetchOne(db, sql: """
+            SELECT EXISTS(SELECT 1 FROM hosted_audio_forget WHERE origin=? AND account=? AND recap_accepts_forget_uid(segment_uid))
+            """,
                           arguments: [target.origin, target.account]) == true
     }
 
@@ -110,7 +186,7 @@ enum HostedAudioStorage {
         let batch = try await database.queue.read { db in
             try Row.fetchAll(db, sql: """
                 SELECT forget_id,segment_uid,start_ms,end_ms FROM hosted_audio_forget
-                WHERE origin=? AND account=? ORDER BY pending,rowid LIMIT ?
+                WHERE origin=? AND account=? AND recap_accepts_forget_uid(segment_uid) ORDER BY pending,rowid LIMIT ?
                 """, arguments: [target.origin, target.account, ServerForgetOutbox.batch]).map {
                 ServerProcessingWire.Forget(forgetId: $0["forget_id"], segmentUid: $0["segment_uid"],
                                             startMs: $0["start_ms"], endMs: $0["end_ms"])

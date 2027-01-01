@@ -346,7 +346,8 @@ import UIKit
         audioWake?.cancel(); audioWake = nil; audioWakeDue = nil
         kick()
     }
-    func bind(_ next: AccountSession?) async {
+    func bind(_ incoming: AccountSession?) async {
+        let next = incoming?.ordinaryAccountSession
         guard session != next else { return }
         consentGeneration += 1
         generation += 1; workerGeneration += 1; observation?.cancel(); worker?.cancel(); audioWake?.cancel(); changeWake?.cancel(); resetFailures()

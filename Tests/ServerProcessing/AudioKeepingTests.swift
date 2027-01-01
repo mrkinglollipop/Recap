@@ -99,6 +99,21 @@ final class AudioKeepingTests: XCTestCase {
         XCTAssertNotNil(try f.string("SELECT audio_path FROM segment WHERE id=?", [s.id]))
     }
 
+    func testServerHeldCustodyFileStaysAsARingReceipt() async throws {
+        let f = try ServerProcessingFixture(test: self, mode: .serverOnly)
+        let original = try settled(f)
+        let name = "\(start)-custody-11111111-2222-4333-8444-555555555555-42-7-12.opuslog"
+        let path = "audio/ring/" + name
+        let file = f.repository.audioURL(path: path)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try original.data.write(to: file)
+        try f.execute("UPDATE segment SET audio_path=? WHERE id=?", [path, original.id])
+        let result = await pass(f, at: start + 31 * day)
+        XCTAssertEqual(result.freed, 0)
+        XCTAssertEqual(try Data(contentsOf: file), original.data)
+        XCTAssertEqual(try f.string("SELECT audio_path FROM segment WHERE id=?", [original.id]), path)
+    }
+
     func testPlayingBringsItBackSilencedAndItStaysAnotherThirtyDays() async throws {
         let f = try ServerProcessingFixture(test: self, mode: .serverOnly)
         var freed = 0

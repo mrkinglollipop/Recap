@@ -10,7 +10,7 @@ struct AccountBackupScreen: View {
                 AccountBackupForm(account: account, backup: AccountBackupState())
             }
         }
-        .navigationTitle("Account & Backup")
+        .navigationTitle(account.isHostedAccount ? "Account" : "Account & Backup")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -83,7 +83,7 @@ struct AccountBackupForm: View {
                     }
                 }.accessibilityElement(children: .combine)
                 // Settings redo, part 2: Your Name lives with the account (still editable from Family).
-                if account.session != nil, let sharing = RecapSharingModel.shared { AccountNameRow(model: sharing) }
+                if account.ordinarySession != nil, let sharing = RecapSharingModel.shared { AccountNameRow(model: sharing) }
             }
             if let warning = account.credentialWarning {
                 Section {
@@ -91,7 +91,7 @@ struct AccountBackupForm: View {
                     Button("Check Again") { Task { await account.checkCredential(force: true) } }
                 }
             }
-            if account.session != nil {
+            if account.ordinarySession != nil {
                 if backup.status == .notWriter || backup.status == .proofRequired {
                     Section {
                         Button(backup.status == .notWriter ? "Use This iPhone for Recap" : "Confirm Your Apple Account") {
@@ -123,54 +123,11 @@ struct AccountBackupForm: View {
                     }.accessibilityIdentifier("account.setup")
                 }
             }
-            Section {
-                NavigationLink { backupDetail } label: {
-                    VStack(alignment: .leading, spacing: 6) {
-                        LabeledContent("Backup", value: AccountBackupState.date(backup.lastSnapshot))
-                    }
-                }
-                // Short footnote lines, most serious first; an archive problem never hides a warning (#984 L2).
-                ForEach(statusLines, id: \.text) { line in
-                    Text(line.text).font(.footnote).foregroundStyle(line.attention ? Color.orange : Color.primary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Button { Task { await account.archive?.backUpNow() } } label: {
-                    ManualBackupButtonLabel(title: "Back Up Now", busyTitle: "Backing Up…", backingUp: backup.backingUp)
-                }.disabled(account.session == nil || account.archive == nil || backup.backingUp)
-                if let result = backup.result, case .failed = result, !backup.backingUp {
-                    ManualBackupResultText(result: result)
-                }
-            }
-            Section {
-                keyRecoveryContent
-            } header: {
-                Text("Key Recovery")
-            } footer: {
-                Text("If iCloud Keychain is off, use your recovery code.")
-            }
-            Section {
-                BackupCellularToggle(setting: account.backupCellular)
-                LabeledContent("Audio Archive", value: audioArchive)
-            } footer: {
-                Text("Uses mobile data for backups when Wi-Fi isn't available.")
-            }
-            Section {
-                NavigationLink { RecoveryCodeSettingsScreen(account: account) } label: {
-                    if backup.recodeNeeded {
-                        LabeledContent("Recovery Code") { Text("New Code Needed").foregroundStyle(.orange) }
-                    } else { Text("Recovery Code") }
-                }.disabled(account.session == nil)
-                if let passkeys = account.passkeys {
-                    AccountBackupPasskeysRow(model: passkeys)
-                } else { Text("Passkeys").foregroundStyle(.secondary) }
-                if let devices = account.devices {
-                    AccountBackupDevicesRow(model: devices)
-                } else { Text("Signed-In iPhones").foregroundStyle(.secondary) }
-            }
-            if account.session != nil || account.deletion != nil {
+            if !account.isHostedAccount { ordinaryBackupSections }
+            if account.session != nil || (!account.isHostedAccount && account.deletion != nil) {
                 Section {
                     if account.session != nil { Button("Sign Out", role: .destructive) { signOut = true }.disabled(account.busy) }
-                    if let deletion = account.deletion {
+                    if !account.isHostedAccount, let deletion = account.deletion {
                         NavigationLink { AccountDeletionView(model: deletion) } label: { Text("Delete Account").foregroundStyle(.red) }
                     }
                 }
@@ -178,15 +135,19 @@ struct AccountBackupForm: View {
         } }.recapGroupedList()
         .onAppear {
             account.reloadStep()
+            guard !account.isHostedAccount else { return }
             account.backupCellular.reload()
             keyRecovery = account.keyRecoveryStatus
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { keyRecovery = account.keyRecoveryStatus }
+            if phase == .active, !account.isHostedAccount { keyRecovery = account.keyRecoveryStatus }
         }
         // Your Name goes to family links when this screen goes away, not when its row scrolls off.
-        .sendsYourNameOnLeave(account.session == nil ? nil : RecapSharingModel.shared)
-        .sheet(isPresented: $setup, onDismiss: { account.reloadStep(); keyRecovery = account.keyRecoveryStatus }) {
+        .sendsYourNameOnLeave(account.ordinarySession == nil ? nil : RecapSharingModel.shared)
+        .sheet(isPresented: $setup, onDismiss: {
+            account.reloadStep()
+            if !account.isHostedAccount { keyRecovery = account.keyRecoveryStatus }
+        }) {
             NavigationStack {
                 RecoveryLockGate(account: account) { AccountSetupView(account: account) }
                     .scrollDismissesKeyboard(.interactively)
@@ -198,7 +159,57 @@ struct AccountBackupForm: View {
         }
         .confirmationDialog("Sign Out of Recap?", isPresented: $signOut, titleVisibility: .visible) {
             Button("Sign Out", role: .destructive) { Task { await account.signOut() } }
-        } message: { Text("Your data and keys stay on this iPhone. Backups pause until you sign in again.") }
+        } message: {
+            Text(account.isHostedAccount ? "Your library stays on this iPhone. Sign in again to use Recap Cloud."
+                 : "Your data and keys stay on this iPhone. Backups pause until you sign in again.")
+        }
+    }
+
+    @ViewBuilder private var ordinaryBackupSections: some View {
+        Section {
+            NavigationLink { backupDetail } label: {
+                VStack(alignment: .leading, spacing: 6) {
+                    LabeledContent("Backup", value: AccountBackupState.date(backup.lastSnapshot))
+                }
+            }
+            // Short footnote lines, most serious first; an archive problem never hides a warning (#984 L2).
+            ForEach(statusLines, id: \.text) { line in
+                Text(line.text).font(.footnote).foregroundStyle(line.attention ? Color.orange : Color.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Button { Task { await account.archive?.backUpNow() } } label: {
+                ManualBackupButtonLabel(title: "Back Up Now", busyTitle: "Backing Up…", backingUp: backup.backingUp)
+            }.disabled(account.session == nil || account.archive == nil || backup.backingUp)
+            if let result = backup.result, case .failed = result, !backup.backingUp {
+                ManualBackupResultText(result: result)
+            }
+        }
+        Section {
+            keyRecoveryContent
+        } header: {
+            Text("Key Recovery")
+        } footer: {
+            Text("If iCloud Keychain is off, use your recovery code.")
+        }
+        Section {
+            BackupCellularToggle(setting: account.backupCellular)
+            LabeledContent("Audio Archive", value: audioArchive)
+        } footer: {
+            Text("Uses mobile data for backups when Wi-Fi isn't available.")
+        }
+        Section {
+            NavigationLink { RecoveryCodeSettingsScreen(account: account) } label: {
+                if backup.recodeNeeded {
+                    LabeledContent("Recovery Code") { Text("New Code Needed").foregroundStyle(.orange) }
+                } else { Text("Recovery Code") }
+            }.disabled(account.session == nil)
+            if let passkeys = account.passkeys {
+                AccountBackupPasskeysRow(model: passkeys)
+            } else { Text("Passkeys").foregroundStyle(.secondary) }
+            if let devices = account.devices {
+                AccountBackupDevicesRow(model: devices)
+            } else { Text("Signed-In iPhones").foregroundStyle(.secondary) }
+        }
     }
 
     var backupDetail: some View {

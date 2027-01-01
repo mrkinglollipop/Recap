@@ -78,7 +78,7 @@ import GRDB
         let model = AccountDeletionModel(server: RecapAccountDeletionServer(), zone: CloudKitAccountAudioZone(),
             apple: AppleAccountAuthorization(), audioStore: {
                 (try? storage.database.queue.read { try String.fetchOne($0, sql: "SELECT audio_store FROM profile WHERE id=1") }) ?? "none"
-            }, session: { [weak account] in account?.session }, erase: { [weak account] accountID in
+            }, session: { [weak account] in account?.ordinarySession }, erase: { [weak account] accountID in
                 account?.keyAdoption?.reset()
                 CaptureRuntime.shared.session?.forget()
                 BoundaryMotionSource.shared.stopForAccountDeletion()

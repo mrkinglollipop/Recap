@@ -64,7 +64,7 @@ import UIKit
         #endif
     }
 
-    private var session: AccountSession? { AccountConfiguration.enabled ? AccountCoordinator.shared?.session : nil }
+    private var session: AccountSession? { AccountConfiguration.enabled ? AccountCoordinator.shared?.ordinarySession : nil }
 
     func isEnabled(account: String?) -> Bool {
         if let stored = settings.object(forKey: Self.enabledKey) as? NSNumber { return stored.boolValue }

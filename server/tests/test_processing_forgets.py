@@ -97,6 +97,20 @@ def test_a_forget_that_arrives_before_the_upload_still_refuses_it(env):
     assert upload(client, a, partial, opuslog(3000))['segment']['generation'] == 0
 
 
+def test_custody_uuid_uploads_and_forget_blocks_its_replay(env):
+    _, client, a = env
+    # Shared synthetic receipt with CustodyRecordingIdentityTests: the old filename
+    # slice is not a UUID; the app's replacement UUIDv8 needs no server upgrade.
+    legacy = '33-8444-555555555555-123456789-17-21'
+    seg = '22d8d03a-6a49-89d2-bf68-a579820729fd'
+    data = opuslog(3000)
+    assert begin(client, a, legacy, manifest(data)).status_code == 404
+    assert forget(client, a, item(legacy)).status_code == 422
+    assert upload(client, a, seg, data)['segment']['segment_uid'] == seg
+    assert forget(client, a, item(seg)).json()['forgets'][0]['state'] == 'done'
+    assert begin(client, a, seg, manifest(data)).json() == {'error': 'segment-deleted'}
+
+
 def test_a_whole_segment_forget_during_an_open_upload_ends_it(env):
     harness, client, a = env
     seg = uid()

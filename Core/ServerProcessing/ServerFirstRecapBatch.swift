@@ -28,7 +28,7 @@ struct ServerFirstRecapBatch {
     let queue: ProcessingQueue
     let keys: ProviderKeyStoring
     var secrets = ServerFirstRecapSecretStore()
-    var session: () throws -> AccountSession? = { try AccountSessionStore().read() }
+    var session: () throws -> AccountSession? = { try AccountConfiguration.ordinarySession() }
     var api: (AccountSession) -> ServerFirstRecapAPI = { ServerProcessingClient(token: $0.token) }
     var pilot: ServerFirstRecapPilot?
 

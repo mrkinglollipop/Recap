@@ -9,7 +9,7 @@ struct ServerFirstRecapRuntime {
     var delivery: ServerFirstRecapDelivery
     var secrets = ServerFirstRecapSecretStore()
     var defaults: AccountSettings = .standard
-    var session: () throws -> AccountSession? = { try AccountSessionStore().read() }
+    var session: () throws -> AccountSession? = { try AccountConfiguration.ordinarySession() }
     var api: (AccountSession) -> ServerFirstRecapAPI = { ServerProcessingClient(token: $0.token) }
     var pilot: ServerFirstRecapPilot?
     var recordProofError: (String, Error) -> Void = { operation, error in ServerFirstRecapRuntime.recordFenceProofError(operation, error) }
