@@ -45,13 +45,32 @@ def _spend(conn):
     return conn.execute('SELECT spent_microusd, reserved_microusd FROM hosted_spend_total WHERE one=1').fetchone()
 
 
+def spending_paused(conn, config, *, cost=0, dispatch=False):
+    spent, held, needs_confirmation = conn.execute(
+        'SELECT spent_microusd,reserved_microusd,restore_confirmation_required '
+        'FROM hosted_spend_total WHERE one=1').fetchone()
+    # A dispatch already holds its estimated cost and may use the last of the budget.
+    budget = config.hosted_budget_microusd
+    committed = spent + held
+    return bool(needs_confirmation or committed + cost > budget or (not dispatch and committed >= budget))
+
+
+def confirm_restored_spending(conn, amount):
+    if type(amount) is not int or not 0 <= amount <= 2**63 - 1:
+        raise ValueError('Give a nonnegative amount in whole microusd.')
+    changed = conn.execute(
+        'UPDATE hosted_spend_total SET spent_microusd=?,restore_confirmation_required=0 '
+        'WHERE one=1 AND restore_confirmation_required=1 AND spent_microusd<=?', (amount, amount)).rowcount
+    if not changed:
+        raise ValueError('Spending confirmation is not pending, or the amount is below known spending.')
+
+
 def usage(conn, config, account, now_ms):
     enrollment = enrolled_at(conn, account)
     if enrollment is None:
         raise not_found()
-    spent, held = _spend(conn)
     stopped = ('hosted-disabled' if not config.hosted_enabled else
-               'spending-paused' if spent + held >= config.hosted_budget_microusd else None)
+               'spending-paused' if spending_paused(conn, config) else None)
     return {'features': [], 'request_limits': {}, 'stop_reason': stopped, **{
         feature: _allowance(conn, config, account, feature, enrollment, now_ms) for feature in FEATURES
     }}
@@ -103,8 +122,7 @@ def reserve_parts(conn, config, account, feature, operation, *, units, costs, no
     if any(type(ceiling) is not int or ceiling < 0 for ceiling in new.values()):
         raise Failure(503, 'spending-paused')  # Unknown is not zero.
     cost = sum(new.values())
-    spent, held = _spend(conn)
-    if spent + held >= config.hosted_budget_microusd or spent + held + cost > config.hosted_budget_microusd:
+    if spending_paused(conn, config, cost=cost):
         raise Failure(503, 'spending-paused')
     # Context.run commits deliberate refusals, so all refusals above precede these writes.
     if prior is None:
@@ -131,8 +149,7 @@ def reserve_audio_part(conn, config, account, operation, *, part, ceiling, now_m
         raise Failure(409, 'idempotency-conflict')
     if not config.hosted_enabled:
         raise Failure(503, 'hosted-disabled')
-    spent, held = _spend(conn)
-    if spent + held >= config.hosted_budget_microusd or spent + held + ceiling > config.hosted_budget_microusd:
+    if spending_paused(conn, config, cost=ceiling):
         raise Failure(503, 'spending-paused')
     conn.execute("INSERT INTO hosted_spend_reservation(account_id,feature,operation_id,part,ceiling_microusd) "
                  "VALUES (?,?,?,?,?)", (account, 'audio', operation, part, ceiling))
@@ -187,4 +204,7 @@ def report(conn, config, now_ms):
         allowances = {feature: _allowance(conn, config, account, feature, enrollment, now_ms) for feature in FEATURES}
         accounts.append({'account_id': account, 'usage': allowances,
                          'spent_microusd': billed, 'reserved_microusd': pending})
-    return {'global': {'spent_microusd': spent, 'reserved_microusd': held}, 'accounts': accounts}
+    result = {'global': {'spent_microusd': spent, 'reserved_microusd': held}, 'accounts': accounts}
+    if conn.execute('SELECT restore_confirmation_required FROM hosted_spend_total WHERE one=1').fetchone()[0]:
+        result['global']['restore_confirmation_required'] = True
+    return result

@@ -176,6 +176,12 @@ class RemoteVoices:
         self.clients = list(clients)
         self.local_stamp = local_stamp  # a zero-argument callable returning the server's DiarizationStamp
 
+    def bind(self, binding):
+        """Bind every voice relay client to one hosted processing job (None clears it)."""
+        for client in self.clients:
+            if hasattr(client, 'bind'):
+                client.bind(binding)
+
     def __call__(self, audio: bytes, segment, decoded, forgotten):
         if not self.clients:
             return None
@@ -203,6 +209,9 @@ class RemoteVoices:
                 batches = parse_reply(client.request(payload, seconds), local=local, decoded=decoded,
                                       forgotten=forgotten)
             except relay.RelayFailure as error:
+                if error.kind == 'inactive':
+                    LOG.info('voices relay: job no longer active; done here')
+                    return None
                 if error.kind == 'declined':
                     LOG.info('voices relay: %s declined; next in line', client.name)
                 elif error.kind == 'down':
