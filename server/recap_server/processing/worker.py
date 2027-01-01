@@ -525,6 +525,7 @@ class JobRunner:
         account_id = job.account_id
         compute_started = time.monotonic()
         key = None
+        binding = None
         try:
             conn = db.connect(self.db_path, busy_timeout_ms=self.busy_timeout_ms or db.BUSY_TIMEOUT_MS)
             try:

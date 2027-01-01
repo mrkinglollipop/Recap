@@ -453,11 +453,16 @@ class RelayClient:
         with db.transaction(self.database_path, busy_timeout_ms=self.busy_timeout_ms) as conn:
             if binding is not None and not binding_active(conn, binding):
                 raise RelayFailure('inactive')
-            conn.execute('INSERT INTO stt_relay_task(task_id, created_at, seconds, sealed, reply_key, agent, '
-                         'account_id, job_id, segment_uid, generation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                         (task_id, self.wall_ms(), float(seconds), sealed, raw_public(reply_private), self.name,
-                          binding.account_id if binding else None, binding.job_id if binding else None,
-                          binding.segment_uid if binding else None, binding.generation if binding else None))
+            if binding is None and not _owner_columns(conn):  # a database still before migration 061
+                conn.execute('INSERT INTO stt_relay_task(task_id, created_at, seconds, sealed, reply_key, agent) '
+                             'VALUES (?, ?, ?, ?, ?, ?)', (task_id, self.wall_ms(), float(seconds), sealed,
+                                                           raw_public(reply_private), self.name))
+            else:
+                conn.execute('INSERT INTO stt_relay_task(task_id, created_at, seconds, sealed, reply_key, agent, '
+                             'account_id, job_id, segment_uid, generation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                             (task_id, self.wall_ms(), float(seconds), sealed, raw_public(reply_private), self.name,
+                              binding.account_id if binding else None, binding.job_id if binding else None,
+                              binding.segment_uid if binding else None, binding.generation if binding else None))
         try:
             return self._wait(task_id, seconds, reply_private, binding=binding)
         finally:
