@@ -3,6 +3,58 @@ import GRDB
 @testable import Recap
 
 final class HostedSummaryErasureTests: ForgetTestCase {
+    func testForgetScrubsJustTheAffectedRecapJobAndRejectsAnArrivingResult() async throws {
+        let fixture = try ForgetFixture()
+        let affected = try fixture.conversation([("Synthetic words to forget.", t0, t0 + 5_000)])
+        let untouched = try fixture.conversation([("Unrelated synthetic words.", t0 + 300_000, t0 + 305_000)], segment: 2)
+        let first = try XCTUnwrap(fixture.desired(affected).first)
+        let second = try XCTUnwrap(fixture.desired(untouched).first)
+        let root = fixture.root.appendingPathComponent("hosted-jobs", isDirectory: true)
+        let jobs = HostedJobStore(root: root)
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: [
+            "RecapHostedURL": "https://cloud.example.com",
+            "RecapHostedProcessingDisclosure": "Synthetic disclosure for this test.",
+            "RecapSignInWithApple": true
+        ]))
+        let membership = HostedCloudMembership(origin: configuration.origin,
+            session: AccountSession(token: "fixture-token", accountID: "fixture-account", appleUser: "fixture-user", created: true),
+            joinedAt: t0 - 100_000, active: true)
+        let members = HostedCloudMembershipStore(items: FakeArchiveSecItems())
+        try members.save(membership)
+        let scope = HostedJobScope(origin: membership.origin, accountID: membership.session.accountID)
+        var unrelated: HostedStoredJob?
+        let prior = try await jobs.prepare(scope: scope, target: .init(key: "extract:\(affected)", version: first.generation),
+                                           kind: .summary, body: Data("Earlier request fixture".utf8))
+        try await jobs.recordSummaryResult(.object(["summary": .string("Kept synthetic material")]), id: prior.id, scope: scope)
+        try await jobs.close(prior.id, scope: scope)
+
+        let relay = FakeHostedServer()
+        let transport = BeforeSummaryResponse(relay: relay) { path in
+            guard path.hasSuffix("/result/1") else { return }
+            unrelated = try await jobs.prepare(scope: scope, target: .init(key: "extract:\(untouched)", version: second.generation),
+                                               kind: .recap, body: Data("Unrelated request fixture".utf8))
+            let result = try await fixture.forget(t0, t0 + 5_000)
+            XCTAssertTrue(result.cleanedUp)
+        }
+        let runtime = HostedRecapRuntime(queue: fixture.queue, configuration: configuration, membershipStore: members,
+                                         jobStore: jobs, http: transport, now: { fixture.now })
+        _ = await runtime.submit(first, settings: { fixture.settings })
+        let sent = try XCTUnwrap(relay.putIDs.first.flatMap(UUID.init(uuidString:)))
+        let before = try await jobs.read(sent, scope: scope)
+        XCTAssertNotNil(before?.body)
+        await runtime.reconcile()
+        XCTAssertEqual(relay.putIDs.count, 1)
+        XCTAssertEqual(relay.ackOutcomes, ["discarded"])
+        let after = try await jobs.read(sent, scope: scope)
+        let priorAfter = try await jobs.read(prior.id, scope: scope)
+        let unrelatedBefore = try XCTUnwrap(unrelated)
+        let untouchedAfter = try await jobs.read(unrelatedBefore.id, scope: scope)
+        XCTAssertNil(after?.body)
+        XCTAssertNil(priorAfter?.summaryResult)
+        XCTAssertEqual(untouchedAfter, unrelatedBefore, "Keep the other conversation's original payload and job ID")
+        XCTAssertFalse(try fixture.jobs(affected).contains { $0.state == "done" })
+    }
+
     func testPrivateRuleAndImportDeleteBothEvictWriterRequests() async throws {
         let fixture = try ForgetFixture()
         let scope = HostedJobScope(origin: try XCTUnwrap(URL(string: "https://cloud.example.com")), accountID: "fixture-account")

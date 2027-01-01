@@ -10,6 +10,7 @@ struct HostedSummaryError: Error, LocalizedError, Equatable {
     var errorDescription: String? { message }
     static let unverifiableSource = Self(message: "These sources couldn’t be checked for Recap Cloud. Nothing was sent.", unsent: true)
     static let routeChanged = Self(message: "Processing settings changed. This summary wasn’t sent.", unsent: true)
+    static let sourcesChanged = Self(message: "This summary was stopped because its sources may have changed.", unsent: false, pending: true)
 
     static func releaseWriterClaim(_ error: Error) -> Bool {
         guard let hosted = error as? HostedSummaryError else { return false }
@@ -214,9 +215,9 @@ final class HostedSummaryExecutor: @unchecked Sendable {
         try Task.checkCancellation()
         guard !onDeviceOnly(), (try? membershipStore.read()) == membership else { throw HostedSummaryError.routeChanged }
         let jobStore = self.jobStore
-        guard let outboxGeneration = try? jobStore.outboxGeneration() else { throw HostedSummaryError.routeChanged }
+        guard let outboxGeneration = try? jobStore.outboxGeneration() else { throw HostedSummaryError.sourcesChanged }
         func authorizeOutbox() throws {
-            guard (try? jobStore.outboxGeneration()) == outboxGeneration else { throw HostedSummaryError.routeChanged }
+            guard (try? jobStore.outboxGeneration()) == outboxGeneration else { throw HostedSummaryError.sourcesChanged }
         }
         let eligibility = HostedConversationEligibility(joinedAt: membership.joinedAt)
         guard let check = request.hostedSourceCheck else { throw HostedSummaryError.unverifiableSource }
@@ -271,7 +272,7 @@ final class HostedSummaryExecutor: @unchecked Sendable {
             } catch let error as HostedSummaryError {
                 throw error
             } catch is HostedSummaryOutbox.Failure {
-                throw HostedSummaryError.routeChanged
+                throw HostedSummaryError.sourcesChanged
             } catch {
                 throw HostedSummaryError(message: "Couldn’t prepare this summary. Try again.", unsent: true)
             }

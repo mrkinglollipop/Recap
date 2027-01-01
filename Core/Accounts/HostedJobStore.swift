@@ -244,7 +244,7 @@ actor HostedJobStore {
 
     private func save(_ job: HostedStoredJob, new: Bool = false, predecessor: UUID? = nil,
                       generation: UInt64? = nil) throws {
-        try HostedSummaryOutbox.write(at: root, generation: generation) {
+        try HostedSummaryOutbox.write(job, at: root, new: new, generation: generation) { job in
             // Reads can race with synchronous privacy cleanup on a different executor. Never let
             // a late update or an expired job's replacement bring an erased payload back.
             if let prior = new ? predecessor : job.id,

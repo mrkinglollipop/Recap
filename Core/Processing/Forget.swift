@@ -959,6 +959,7 @@ final class ForgetSteps {
     /// re-upload) was never in the file that went up, so it marks nothing; nor does the job's `submission_id` left
     /// pointing at the submission that dropped it.
     static func purgeBatchFiles(_ db: Database, generation: String) throws {
+        try HostedSummaryOutbox.markRecapErased(db, generation: generation)
         try db.execute(sql: """
             UPDATE batch_submission SET purge_remote=1 WHERE purge_remote=0
               AND id IN (SELECT bm.submission_id FROM batch_member bm JOIN job j ON j.id=bm.job_id WHERE j.generation=? AND bm.dropped_at IS NULL
@@ -1280,6 +1281,7 @@ final class ProcessingForget {
         var ok = (try? ProcessingQueue.purgeMarked(database: database, uploads: temporaryDirectory.appendingPathComponent("processing", isDirectory: true),
                                                    below: temporaryDirectory)) != nil
         if !HostedSummaryOutbox.erase(in: root) { ok = false }
+        if !HostedSummaryOutbox.scrubRecaps(in: root, database: database) { ok = false }
         let manager = FileManager.default
         // Fix 3: no `fileExists` preflight. Foundation answers false both for "missing" and for
         // "cannot be determined" (an inaccessible parent), so the operation is attempted and only

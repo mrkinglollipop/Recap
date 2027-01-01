@@ -69,7 +69,7 @@ final class OwnerJournal {
             // a new journal row (the forget rows are the journal).
             if !result.hulls.isEmpty {
                 try steps.apply(db, hulls: result.hulls, journal: false)
-                if let root = database.storageRoot { HostedSummaryOutbox.eraseAfterTransaction(db, in: root) }
+                if let root = database.storageRoot { try HostedSummaryOutbox.eraseAfterTransaction(db, in: root) }
             }
             // Step 6: every row blanked by every forget row's ranges (decision 21: the wider of the
             // journal's hull and chosen bounds), whether or not the segment exists here.

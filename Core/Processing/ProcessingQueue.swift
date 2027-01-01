@@ -597,7 +597,8 @@ final class ProcessingQueue {
                        joinedAfter: Int64? = nil, gate: (Database) throws -> Bool) throws -> (Job, [Prepared])? {
         let stamp = now()
         return try store.database.queue.write { db in
-            guard try gate(db), let id = try Int64.fetchOne(db, sql: "SELECT id FROM job WHERE generation=? AND part=1", arguments: [picked.generation]) else { return nil }
+            guard try !HostedSummaryOutbox.recapWasErased(db, generation: picked.generation),
+                  try gate(db), let id = try Int64.fetchOne(db, sql: "SELECT id FROM job WHERE generation=? AND part=1", arguments: [picked.generation]) else { return nil }
             var result: (Job, [Prepared])?
             try db.inSavepoint {
                 guard let first = try prepare(db, jobID: id, stamp: stamp, gate: { true }, hosted: limits, joinedAfter: joinedAfter) else { return .commit }
@@ -872,6 +873,7 @@ final class ProcessingQueue {
         try store.database.queue.read { db in
             guard let generation = try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key=?",
                                                       arguments: ["hosted.id." + hostedID.uuidString.lowercased()]) else { return nil }
+            guard try !HostedSummaryOutbox.recapWasErased(db, generation: generation) else { return nil }
             let rows = try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? AND part<=parts ORDER BY part", arguments: [generation])
             guard let first = rows.first else { return nil }
             let jobs = rows.map(Job.init)
@@ -920,6 +922,7 @@ final class ProcessingQueue {
         try store.database.queue.read { db in
             guard let generation = try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key=?",
                                                       arguments: ["hosted.id." + id.uuidString.lowercased()]) else { return nil }
+            if try HostedSummaryOutbox.recapWasErased(db, generation: generation) { return (generation, .obsolete) }
             let jobs = try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? AND part<=parts ORDER BY part", arguments: [generation]).map(Job.init)
             guard let first = jobs.first else { return nil }
             if jobs.allSatisfy({ $0.state == "done" }) { return (first.generation, .alreadyApplied) }
@@ -980,6 +983,7 @@ final class ProcessingQueue {
         let stamp = now()
         enum Preparation { case ready, invalid, obsolete }
         let preparation: Preparation = try store.database.queue.write { db in
+            if try HostedSummaryOutbox.recapWasErased(db, generation: generation) { return .obsolete }
             let jobs = try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? AND part<=parts ORDER BY part", arguments: [generation]).map(Job.init)
             guard !jobs.isEmpty, jobs.count == parts.count,
                   try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key=?", arguments: ["hosted.current." + generation]) == hostedID.uuidString.lowercased()
@@ -1107,7 +1111,8 @@ final class ProcessingQueue {
                 try db.execute(sql: "DELETE FROM setting WHERE key=?", arguments: ["hosted.wait." + generation])
                 return
             }
-            var obsolete = !first.desired || jobs.contains(where: { $0.state == "failed" || $0.state == "superseded" })
+            var obsolete = try HostedSummaryOutbox.recapWasErased(db, generation: generation)
+            if !obsolete { obsolete = !first.desired || jobs.contains(where: { $0.state == "failed" || $0.state == "superseded" }) }
             if !obsolete { obsolete = try isKeptPrivate(db, first) }
             if !obsolete {
                 for job in jobs {
