@@ -8,6 +8,17 @@ final class ImportedSpeakerDisplayTests: XCTestCase {
         TranscriptChunk(id: id, segmentID: segment, start: start, end: end, text: text, audioPath: "")
     }
 
+    private func textImport(_ source: String, hash: String) throws -> (ImportFixture, RecapConversation) {
+        let f = try ImportFixture()
+        let parsed = try TranscriptParser.parse(pastedText: source)
+        let at = Int64((f.now.timeIntervalSince1970 * 1000).rounded())
+        _ = try ImportStore(repository: f.repository, now: { f.now }).commitText(parsed, confirmedTime: f.now, door: "paste",
+                                                                                 contentHash: hash, bytes: source.utf8.count)
+        let builder = ConversationBuilder(store: ProcessingStore(database: f.storage.database, now: { at }), coverage: { _ in nil }, now: { at })
+        _ = try builder.drain()
+        return (f, try XCTUnwrap(try f.repository.recapConversations().first))
+    }
+
     func testImportedLinesFollowTheParserPrefixRuleAndRejectSparseLabels() {
         let accepted = SpeakerLabels.importedLines(["Nora: Hi.", "Kai: Hello.", "Nora: Bye."])
         XCTAssertEqual(accepted?.map(\.speaker), ["Nora", "Kai", "Nora"])
@@ -164,5 +175,54 @@ final class ImportedSpeakerDisplayTests: XCTestCase {
             XCTAssertTrue(labels.contains { $0.contains("Let's organize a picnic.") })
             XCTAssertFalse(labels.contains { $0.contains("Nora:") })
         }
+    }
+
+    @MainActor func testCorrectionPreviewOnlyStripsConfirmedImportedPrefix() async throws {
+        let db = try RecapDatabase(path: ":memory:")
+        let recording = TranscriptChunk(id: 1, segmentID: 1, start: 1, end: 2, text: "Reminder: bring the documents", audioPath: "fixture")
+        let recordingSheet = TranscriptCorrectionSheet(line: recording, conversation: 1, database: db, speaker: nil, time: nil, play: {}, saved: {})
+        try await LiveAccessibility.host(recordingSheet, size: CGSize(width: 466, height: 678)) { view in
+            try await Task.sleep(for: .milliseconds(350))
+            let labels = LiveAccessibility.elements(in: view).map(\.label)
+            XCTAssertTrue(labels.contains { $0.contains("Reminder: bring the documents") }, "A recording keeps its colon text in the preview: \(labels.joined(separator: " | "))")
+        }
+        let importedLine = TranscriptChunk(id: 2, segmentID: 1, start: 1, end: 2, text: "Nora: Let's organize a picnic.", audioPath: "")
+        let importedSheet = TranscriptCorrectionSheet(line: importedLine, displayText: "Let's organize a picnic.", conversation: 1, database: db, speaker: "Nora", time: nil, play: {}, saved: {})
+        try await LiveAccessibility.host(importedSheet, size: CGSize(width: 466, height: 678)) { view in
+            try await Task.sleep(for: .milliseconds(350))
+            let labels = LiveAccessibility.elements(in: view).map(\.label)
+            XCTAssertTrue(labels.contains { $0.contains("Let's organize a picnic.") }, labels.joined(separator: " | "))
+            XCTAssertFalse(labels.contains { $0.contains("Nora:") }, labels.joined(separator: " | "))
+        }
+    }
+
+    @MainActor func testTextImportSeparateModeKeepsWholeLinesBecauseSentencesSkipImports() async throws {
+        let source = "Nora: First sentence here. Second sentence here.\nKai: Another line entirely."
+        let (f, card) = try textImport(source, hash: "separate-two-lines")
+        XCTAssertTrue(card.isText)
+        XCTAssertEqual(card.lines.count, 2)
+        XCTAssertTrue(card.canSeparate, "A two-line text import can enter Separate mode")
+        let sentences = try await f.storage.database.queue.read { db in try TranscriptCut.sentences(db, lines: card.lines) }
+        XCTAssertTrue(sentences.isEmpty, "Imports are never split into sentence rows, so each Separate row is one whole line")
+        let root = NavigationStack { RecapView(conversation: card, playback: nil, openMode: .separate) }
+        try await LiveAccessibility.host(root, size: CGSize(width: 466, height: 678)) { view in
+            try await Task.sleep(for: .milliseconds(400))
+            let labels = LiveAccessibility.elements(in: view).map(\.label)
+            XCTAssertTrue(labels.contains { $0.contains("First sentence here. Second sentence here.") }, labels.joined(separator: " | "))
+            XCTAssertTrue(labels.contains { $0.contains("Another line entirely.") }, labels.joined(separator: " | "))
+            XCTAssertFalse(labels.contains { $0.contains("Nora:") || $0.contains("Kai:") }, labels.joined(separator: " | "))
+        }
+        let (_, single) = try textImport("Nora: Only one line with two sentences. It stays whole.", hash: "separate-one-line")
+        XCTAssertEqual(single.lines.count, 1)
+        XCTAssertFalse(single.canSeparate, "A one-line text import cannot separate")
+    }
+
+    @MainActor func testImportedNamesAreNotVoicesAndNeverOfferWhoSaidThis() throws {
+        let display = try XCTUnwrap(ImportedSpeakerDisplay(lines: [chunk(1, "Nora: Hello."), chunk(2, "Kai: Hi.")]))
+        let speaker = try XCTUnwrap(display.speaker(for: chunk(1, "Nora: Hello.")))
+        XCTAssertNil(speaker.personID)
+        XCTAssertFalse(speaker.hasCleanClip, "An imported name has no voice clip")
+        XCTAssertFalse(RecapView.offersLineVoice(speaker: speaker, imported: true), "Imported names never offer Who Said This?")
+        XCTAssertTrue(RecapView.offersLineVoice(speaker: speaker, imported: false), "The mixed-voice rule still applies to a real unnamed voice")
     }
 }

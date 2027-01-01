@@ -40,6 +40,7 @@ struct ImportedSpeakerDisplay: Equatable {
         guard let name = lines[line.id]?.speaker else { return nil }
         let owner = SpeakerLabels.isOwnerAlias(name)
         return ConversationSpeaker(number: 0, turnIDs: [], personID: nil, personName: owner ? nil : name, isOwner: owner,
-                                   assignment: .none, confidence: nil, seconds: 0, firstStart: Int64((line.start * 1000).rounded()))
+                                   assignment: .none, confidence: nil, seconds: 0, firstStart: Int64((line.start * 1000).rounded()),
+                                   hasCleanClip: false)
     }
 }

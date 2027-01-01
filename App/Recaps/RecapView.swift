@@ -319,7 +319,7 @@ struct RecapView: View {
             .sheet(item: $correcting) { request in
                 if let database = asks?.database,
                    let conversationID = conversation.rowID(at: Int64((request.line.start * 1_000).rounded())) {
-                    TranscriptCorrectionSheet(line: request.line, selectedWords: request.words,
+                    TranscriptCorrectionSheet(line: request.line, selectedWords: request.words, displayText: displayText(for: request.line),
                                               conversation: conversationID, database: database,
                                               speaker: correctionSpeaker(for: request.line),
                                               time: TranscriptTimestamp.label(for: request.line, in: conversation),
@@ -1063,10 +1063,14 @@ struct RecapView: View {
         }
     }
 
-    /// LT1: lines of an unnamed voice whose every turn was set aside as mixed.
+    /// LT1: lines of an unnamed voice whose every turn was set aside as mixed. Imported names are headings, not voices.
+    static func offersLineVoice(speaker: ConversationSpeaker?, imported: Bool) -> Bool {
+        guard !imported, let speaker else { return false }
+        return speaker.personID == nil && speaker.nonPersonReason == nil && !speaker.hasCleanClip
+    }
     private func namesLine(_ speaker: ConversationSpeaker?) -> Bool {
         guard let speaker, speakers.store != nil, conversation.conversationID != nil, !separating, lineSelection == nil else { return false }
-        return speaker.personID == nil && speaker.nonPersonReason == nil && !speaker.hasCleanClip
+        return Self.offersLineVoice(speaker: speaker, imported: importedDisplay != nil)
     }
     private func transcriptRow(_ row: TranscriptRow, context: TranscriptRowContext, first: Bool, guide: SeparateCues.Guide?) -> some View {
         let line = row.line
