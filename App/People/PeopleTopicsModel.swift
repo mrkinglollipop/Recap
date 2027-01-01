@@ -9,7 +9,7 @@ import GRDB
     @Published private(set) var hidden: [PeopleTopicsStore.TopicRow] = []
     let toasts = FixToasts()
     @Published var errorText: String?
-    /// Bumped by every edit, so an open page reloads its own rows.
+    /// Bumped by every edit refresh, so an open page reloads its own rows after the new rows are in place.
     @Published private(set) var revision = 0
     /// False until the lists have been read once, so screens don't claim an empty library while the read is in flight.
     @Published private(set) var loaded = false
@@ -30,6 +30,10 @@ import GRDB
     @Published private(set) var tidying = false
     @Published private(set) var canUndoTidy = false
     private var loadSequence = 0
+    /// Bumped by edits and explicit reloads, so a read started before them cannot overwrite newer rows.
+    private var loadVersion = 0
+    /// Start order of the newest read whose rows were applied.
+    private var publishedSequence = 0
     init(database: RecapDatabase?, summaries: TopicSummaryService? = nil, grouper: TopicGrouper? = nil) {
         store = database.map { PeopleTopicsStore(database: $0) }
         self.summaries = summaries ?? database.flatMap { db in
@@ -57,7 +61,7 @@ import GRDB
     /// Footnote voices: people named in Footnote just joined People. Undo deletes them (with their link, so the server
     /// stops naming them); Delete's own Undo can still bring them back.
     func footnoteAdded(_ added: [FootnotePeople.Added]) {
-        reload()
+        refreshAfterEdit()
         show(FootnotePeople.toastText(added)) { [weak self] in
             self?.perform { _ = try $0.deletePeople(ids: added.map(\.personID)) }
         }
@@ -90,7 +94,7 @@ import GRDB
         defer { tidying = false }
         try await store.database.queue.write { try store.applyTidy($0, proposal: proposal) }
         tidyProposal = nil
-        reload()
+        await refreshAfterEditAndWait()
         show("Merged \(proposal.affected) topics into \(proposal.results)") { [weak self] in
             Task { await self?.undoTidy() }
         }
@@ -103,7 +107,7 @@ import GRDB
         toasts.dismiss()
         do { try await store.database.queue.write { try store.undoTidy($0) } }
         catch { errorText = Self.tidyMessage(error) }
-        reload()
+        await refreshAfterEditAndWait()
     }
 
     static func tidyMessage(_ error: Error) -> String {
@@ -168,7 +172,7 @@ import GRDB
 
     func updateSummary(_ id: Int64) async {
         guard let summaries, updatingSummaries.insert(id).inserted else { return }
-        defer { updatingSummaries.remove(id); reload() }
+        defer { updatingSummaries.remove(id); refreshAfterEdit() }
         do { try await summaries.regenerate(topic: id) }
         catch { errorText = error.localizedDescription }
     }
@@ -177,37 +181,73 @@ import GRDB
     func reload() {
         loadSequence += 1
         guard let store else { return }
-        people = (try? store.people()) ?? []
-        topics = (try? store.topics()) ?? []
-        hidden = (try? store.topics(hidden: true)) ?? []
-        canUndoTidy = (try? store.hasTidyReceipt()) ?? false
-        loaded = true
-        revision += 1
-        // PPH1: a merge or delete moves or removes a photo; the faces read again (off main, only when changed).
-        PersonPhotoLibrary.shared.refresh()
+        loadVersion += 1
+        let request = loadSequence
+        let value = PeopleTopicsSnapshot(store: store)
+        publishedSequence = request
+        publish(value, refreshPhotos: true, bumpsRevision: true)
     }
 
-    /// Screen transitions never wait synchronously on the DatabaseQueue. Edits keep their existing path.
+    /// Screen transitions never wait synchronously on the DatabaseQueue. Edits read the shared lists off main too;
     /// `placingTopics`: only the Topics list, the one screen that shows groups, files new topics into them.
     func reloadForPresentation(placingTopics: Bool = false) async {
-        guard let store else { return }
-        loadSequence += 1
-        let request = loadSequence
-        // Show the People list without waiting for topic placement.
-        let value = await Task.detached(priority: .userInitiated) {
-            ((try? store.people()) ?? [], (try? store.topics()) ?? [], (try? store.topics(hidden: true)) ?? [], (try? store.hasTidyReceipt()) ?? false)
-        }.value
-        guard !Task.isCancelled, request == loadSequence else { return }
-        if people != value.0 { people = value.0 }
-        if topics != value.1 { topics = value.1 }
-        if hidden != value.2 { hidden = value.2 }
-        if canUndoTidy != value.3 { canUndoTidy = value.3 }
-        loaded = true
-        // Linked recap titles/gists can change while these list rows remain equal.
-        revision += 1
-        PersonPhotoLibrary.shared.refresh()
+        let version = loadVersion
+        guard await reloadSnapshot(expectedVersion: version, ignoringCancellation: false, refreshPhotos: true, bumpsRevision: true) else { return }
         await refreshLearning()
         if placingTopics, !Task.isCancelled { await placeNewTopics() }
+    }
+
+    /// Reads the shared lists off main. A read started before an edit cannot publish after it, and a read finishing after
+    /// a newer same-version read already published leaves those newer rows alone. Returns true when the lists match its
+    /// version (it published them or a newer same-version read already did), so later steps such as topic placement
+    /// still run after losing to a newer same-version read.
+    @discardableResult
+    private func reloadSnapshot(expectedVersion: Int, ignoringCancellation: Bool, refreshPhotos: Bool, bumpsRevision: Bool) async -> Bool {
+        guard let store, expectedVersion == loadVersion else { return false }
+        loadSequence += 1
+        let request = loadSequence
+        let value = await Self.readSnapshot(store)
+        if !ignoringCancellation, Task.isCancelled { return false }
+        guard expectedVersion == loadVersion else { return false }
+        guard request > publishedSequence else { return true }
+        publishedSequence = request
+        publish(value, refreshPhotos: refreshPhotos, bumpsRevision: bumpsRevision)
+        return true
+    }
+
+    private static func readSnapshot(_ store: PeopleTopicsStore) async -> PeopleTopicsSnapshot {
+        await Task.detached(priority: .userInitiated) { PeopleTopicsSnapshot(store: store) }.value
+    }
+
+    private func publish(_ value: PeopleTopicsSnapshot, refreshPhotos: Bool, bumpsRevision: Bool) {
+        if people != value.people { people = value.people }
+        if topics != value.topics { topics = value.topics }
+        if hidden != value.hidden { hidden = value.hidden }
+        if canUndoTidy != value.canUndoTidy { canUndoTidy = value.canUndoTidy }
+        loaded = true
+        if bumpsRevision { revision += 1 }
+        // PPH1: a merge or delete moves or removes a photo; the faces read again (off main, only when changed).
+        if refreshPhotos { PersonPhotoLibrary.shared.refresh() }
+    }
+
+    /// Edits are committed on the main actor. Read the shared lists off main and bump `revision` when the new rows are
+    /// in place, as before. The read is allowed to finish even if the initiating screen task cancels.
+    private func refreshAfterEdit() {
+        guard let version = beginEditRefresh() else { return }
+        Task { [weak self] in
+            _ = await self?.reloadSnapshot(expectedVersion: version, ignoringCancellation: true, refreshPhotos: true, bumpsRevision: true)
+        }
+    }
+
+    private func refreshAfterEditAndWait() async {
+        guard let version = beginEditRefresh() else { return }
+        _ = await reloadSnapshot(expectedVersion: version, ignoringCancellation: true, refreshPhotos: true, bumpsRevision: true)
+    }
+
+    private func beginEditRefresh() -> Int? {
+        guard store != nil else { return nil }
+        loadVersion += 1
+        return loadVersion
     }
 
     /// One placement at a time: overlapping runs each compared the whole backlog again.
@@ -221,12 +261,8 @@ import GRDB
         defer { Self.placing = false }
         let moved = await Task.detached(priority: .utility) { (try? store.placeUngroupedTopics(using: TopicGroupPlacer.shared)) ?? 0 }.value
         guard moved > 0 else { return }
-        let request = loadSequence
-        let topics = await Task.detached(priority: .utility) { (try? store.topics()) ?? [] }.value
-        // An edit or reload since the read has newer rows than this.
-        guard request == loadSequence, self.topics != topics else { return }
-        self.topics = topics
-        revision += 1
+        // Placement changes the database too: a newer edit must win, and a cancelled screen task must not hide it.
+        _ = await reloadSnapshot(expectedVersion: loadVersion, ignoringCancellation: true, refreshPhotos: false, bumpsRevision: true)
     }
 
     func duplicateSuggestion(_ personID: Int64) -> PeopleTopicsStore.DuplicateSuggestion? {
@@ -246,35 +282,35 @@ import GRDB
         }.map { .init(id: $0.id, title: $0.name, subtitle: conversationCount($0.conversations), isSelf: $0.isSelf) }
     }
 
-    /// Runs one edit, reloads, and says so if it could not be done.
+    /// Runs one edit, refreshes off main, and says so if it could not be done.
     @discardableResult func perform<T>(_ work: (PeopleTopicsStore) throws -> T) -> T? {
         guard let store else { return nil }
         do {
             let value = try work(store)
-            reload()
+            refreshAfterEdit()
             return value
         } catch PeopleTopicsStore.EditError.nameTaken { errorText = "That name is already in use."
         } catch PeopleTopicsStore.EditError.emptyName { errorText = "Type a name."
         } catch PeopleTopicsStore.EditError.isSelf { errorText = "That one is you."
         } catch let error as ProfileStore.ProfileError { errorText = Self.message(error)
         } catch { errorText = "Try again." }
-        reload()
+        refreshAfterEdit()
         return nil
     }
 
     /// PRF1: the profile store, on the same database as `store`.
     var profiles: ProfileStore? { store.map { ProfileStore(database: $0.database) } }
 
-    /// Runs one profile change, reloads, and says so if it could not be done.
+    /// Runs one profile change, refreshes off main, and says so if it could not be done.
     @discardableResult func performProfile<T>(_ work: (ProfileStore) throws -> T) -> T? {
         guard let profiles else { return nil }
         do {
             let value = try work(profiles)
-            reload()
+            refreshAfterEdit()
             return value
         } catch let error as ProfileStore.ProfileError { errorText = Self.message(error)
         } catch { errorText = "Try again." }
-        reload()
+        refreshAfterEdit()
         return nil
     }
 
@@ -300,6 +336,21 @@ import GRDB
 
     func undoable(_ text: String, _ undo: PeopleTopicsStore.Undo) {
         show(text) { [weak self] in self?.perform { try $0.undo(undo) } }
+    }
+}
+
+/// One read of the shared People and Topics lists, all on the same background hop.
+private struct PeopleTopicsSnapshot {
+    let people: [PeopleTopicsStore.PersonRow]
+    let topics: [PeopleTopicsStore.TopicRow]
+    let hidden: [PeopleTopicsStore.TopicRow]
+    let canUndoTidy: Bool
+
+    init(store: PeopleTopicsStore) {
+        people = (try? store.people()) ?? []
+        topics = (try? store.topics()) ?? []
+        hidden = (try? store.topics(hidden: true)) ?? []
+        canUndoTidy = (try? store.hasTidyReceipt()) ?? false
     }
 }
 
