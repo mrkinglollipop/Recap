@@ -200,6 +200,26 @@ import Security
         XCTAssertEqual(try fixture.desired(after).first?.state, "queued")
     }
 
+    func testSavedHostedRequestBecomesIneligibleWhenOneInputIsForgotten() throws {
+        let fixture = try QueueFixture()
+        let conversation = try fixture.conversation([("Current fixture words", t0, t0 + 10_000)])
+        let job = try XCTUnwrap(fixture.desired(conversation).first)
+        let limit = HostedCloudUsage.RequestLimit(maxBodyBytes: 1_000_000, maxPartBytes: 524_288,
+                                                  maxInputTokens: 131_072, maxOutputTokens: 65_536, maxParts: 64)
+        let cutoff = t0 - 60_000
+        _ = try XCTUnwrap(fixture.queue.prepareHosted(job, limits: limit, hostedID: UUID(), joinedAfter: cutoff, gate: { _ in true }))
+        try fixture.database.queue.read { db in
+            XCTAssertTrue(try ProcessingQueue.storedHostedInputsAreAfter(db, generation: job.generation, cutoff: cutoff))
+        }
+        try fixture.write { db in
+            let segment = try XCTUnwrap(Int64.fetchOne(db, sql: "SELECT id FROM segment ORDER BY id LIMIT 1"))
+            try db.execute(sql: "INSERT INTO forgotten_range(segment_id,start_time,end_time) VALUES(?,?,?)",
+                           arguments: [segment, t0, t0 + 5_000])
+        }
+        try fixture.database.queue.read { db in
+            XCTAssertFalse(try ProcessingQueue.storedHostedInputsAreAfter(db, generation: job.generation, cutoff: cutoff))
+        }
+    }
     func testSummaryJobForNewConversationsUsesSummaryAllowanceAndApplies() async throws {
         let fixture = try QueueFixture()
         let server = FakeHostedServer()
@@ -778,7 +798,10 @@ final class FakeHostedServer: AccountHTTPTransport, @unchecked Sendable {
     var terminalFailure: String?
     var terminalExpired: String?
     var putRefusal: (status: Int, code: String)?
+    var putRefusalResetAt: Int64?
     var invalidResult = false
+    var loseAcknowledgementOnce = false
+    var retryAfterOnAdmission: String?
     var transientFailure: String?
     var putIDs: [String] = []
     var putRequests: [URLRequest] = []
@@ -789,8 +812,10 @@ final class FakeHostedServer: AccountHTTPTransport, @unchecked Sendable {
     var requests: [URLRequest] = []
     private let lock = NSLock()
 
-    private func capped(_ request: URLRequest, status: Int, body: String, type: String = "application/json") -> (Data, URLResponse) {
-        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": type])!
+    private func capped(_ request: URLRequest, status: Int, body: String, type: String = "application/json", retryAfter: String? = nil) -> (Data, URLResponse) {
+        var headers = ["Content-Type": type]
+        headers["Retry-After"] = retryAfter
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
         return (Data(body.utf8), response)
     }
 
@@ -811,7 +836,8 @@ final class FakeHostedServer: AccountHTTPTransport, @unchecked Sendable {
                 let kind = object?["kind"] as? String ?? ""
                 putKinds.append(kind)
                 if let refusal = putRefusal {
-                    return capped(request, status: refusal.status, body: "{\"error\":\"\(refusal.code)\"}")
+                    let reset = putRefusalResetAt.map(String.init) ?? "null"
+                    return capped(request, status: refusal.status, body: "{\"error\":\"\(refusal.code)\",\"reset_at_ms\":\(reset)}")
                 }
                 switch putBehavior {
                 case .loseWithoutAdmission:
@@ -827,7 +853,7 @@ final class FakeHostedServer: AccountHTTPTransport, @unchecked Sendable {
                         return capped(request, status: 200, body: jobJSON(id: id, kind: existing.kind, state: "queued"))
                     }
                     jobs[id] = (body, kind, "queued", kind == "recap" ? recapResult : dayResult)
-                    return capped(request, status: 202, body: jobJSON(id: id, kind: kind, state: "queued"))
+                    return capped(request, status: 202, body: jobJSON(id: id, kind: kind, state: "queued"), retryAfter: retryAfterOnAdmission)
                 }
             }
             if method == "GET", pieces.count == 4 {
@@ -862,6 +888,11 @@ final class FakeHostedServer: AccountHTTPTransport, @unchecked Sendable {
             if method == "POST", pieces.count == 5, pieces[4] == "ack" {
                 let object = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
                 ackOutcomes.append(object?["outcome"] as? String ?? "")
+                if loseAcknowledgementOnce {
+                    loseAcknowledgementOnce = false
+                    jobs[id]?.state = "acknowledged"
+                    throw URLError(.networkConnectionLost)
+                }
                 return capped(request, status: 204, body: "")
             }
             if method == "DELETE" {

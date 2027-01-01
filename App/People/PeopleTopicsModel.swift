@@ -33,9 +33,19 @@ import GRDB
     init(database: RecapDatabase?, summaries: TopicSummaryService? = nil, grouper: TopicGrouper? = nil) {
         store = database.map { PeopleTopicsStore(database: $0) }
         self.summaries = summaries ?? database.flatMap { db in
-            (try? AccountSettings(database: db)).map { TopicSummaryService(database: db, defaults: $0) }
+            (try? AccountSettings(database: db)).map { defaults in
+                let personal = CloudTopicSummaryClient(defaults: defaults)
+                return TopicSummaryService(database: db, defaults: defaults,
+                                           client: HostedSummaryRouter.wrap(personal, database: db, defaults: defaults))
+            }
         }
-        self.grouper = grouper ?? database.flatMap { db in (try? AccountSettings(database: db)).map { TopicGrouper(database: db, defaults: $0) } }
+        self.grouper = grouper ?? database.flatMap { db in
+            (try? AccountSettings(database: db)).map { defaults in
+                let personal = CloudTopicSummaryClient(defaults: defaults)
+                return TopicGrouper(database: db, defaults: defaults,
+                                    client: HostedSummaryRouter.wrap(personal, database: db, defaults: defaults))
+            }
+        }
         footnoteObserver = NotificationCenter.default.addObserver(forName: FootnotePeople.addedNotification, object: nil, queue: .main) { [weak self] note in
             guard let added = note.userInfo?["added"] as? [FootnotePeople.Added], !added.isEmpty else { return }
             MainActor.assumeIsolated { self?.footnoteAdded(added) }

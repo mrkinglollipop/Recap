@@ -32,6 +32,9 @@ struct HostedStoredJob: Codable, Equatable {
     /// failed can finish that transition on the next reconcile.
     var terminalFailure: String? = nil
     var closed = false
+    var nextPollAt: Int64? = nil
+    // A completed summary survives acknowledgement and remains available until its writer saves it.
+    var summaryResult: ProviderJSON? = nil
 }
 
 /// Device-only outbox. Use one actor per app instance; no observer is started by opening it. Payloads
@@ -48,10 +51,20 @@ actor HostedJobStore {
 
     init(root: URL) { self.root = root }
 
+    func currentSummary(scope: HostedJobScope, target: HostedJobTarget) throws -> HostedStoredJob? {
+        try first(scope: scope, matching: {
+            $0.kind == .summary && $0.target == target && (!$0.closed || $0.summaryResult != nil)
+        })
+    }
+
     func prepare(scope: HostedJobScope, target: HostedJobTarget, kind: HostedJobKind, body: Data,
                  id: UUID = UUID()) throws -> HostedStoredJob {
-        if let existing = try first(scope: scope, matching: { !$0.closed && $0.kind == kind && $0.target == target && $0.replacesExpiredID == nil }) {
-            if let stored = existing.body, stored != body { throw Failure.conflictingBody }
+        if let existing = try first(scope: scope, matching: {
+            guard $0.kind == kind, $0.target == target else { return false }
+            if kind == .summary { return !$0.closed || $0.summaryResult != nil }
+            return !$0.closed && $0.replacesExpiredID == nil
+        }) {
+            if existing.replacesExpiredID == nil, let stored = existing.body, stored != body { throw Failure.conflictingBody }
             return existing
         }
         let job = HostedStoredJob(id: id, scope: scope, target: target, kind: kind, replacesExpiredID: nil, body: body)
@@ -81,6 +94,17 @@ actor HostedJobStore {
     /// Writes the attempt marker before returning bytes, even if this process stops before URLSession starts.
     /// After that boundary caller must look the job up. Only the contract-specific absence permits a replay.
     /// Backoff is temporary; four attempts or seven days without admission is permanently exhausted.
+    func nextSummaryAcknowledgements(scope: HostedJobScope, limit: Int) throws -> [HostedStoredJob] {
+        var pending: [HostedStoredJob] = []
+        for url in try files() {
+            guard pending.count < limit else { break }
+            guard let job = try read(at: url), job.kind == .summary, job.scope == scope,
+                  !job.closed, job.outcome != nil else { continue }
+            pending.append(job)
+        }
+        return pending
+    }
+
     func beginSubmission(_ id: UUID, scope: HostedJobScope, now: Int64, after lookup: Lookup? = nil) throws -> Submission {
         guard now >= 0, var job = try read(id, scope: scope), job.body != nil, !job.closed, !job.serverAccepted,
               job.outcome == nil else { return .backoff }
@@ -98,6 +122,12 @@ actor HostedJobStore {
         return .started(job)
     }
 
+    func deferPoll(_ id: UUID, scope: HostedJobScope, until: Int64) throws {
+        guard var job = try read(id, scope: scope), !job.closed else { return }
+        job.nextPollAt = until
+        try save(job)
+    }
+
     func accepted(_ id: UUID, scope: HostedJobScope) throws {
         guard var job = try read(id, scope: scope), !job.closed, !job.serverAccepted else { return }
         job.serverAccepted = true
@@ -113,6 +143,22 @@ actor HostedJobStore {
             job.body = nil
         }
         if let terminalFailure { job.terminalFailure = terminalFailure }
+        try save(job)
+    }
+
+    func recordSummaryResult(_ result: ProviderJSON, id: UUID, scope: HostedJobScope) throws {
+        guard var job = try read(id, scope: scope), job.kind == .summary, !job.closed else { throw Failure.conflictingBody }
+        if let saved = job.summaryResult, saved != result { throw Failure.conflictingBody }
+        job.summaryResult = result
+        job.outcome = .applied
+        job.nextPollAt = nil
+        job.body = nil
+        try save(job)
+    }
+
+    func consumeSummaryResult(_ id: UUID, scope: HostedJobScope) throws {
+        guard var job = try read(id, scope: scope), job.kind == .summary, job.summaryResult != nil else { return }
+        job.summaryResult = nil
         try save(job)
     }
 

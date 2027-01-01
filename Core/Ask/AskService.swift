@@ -70,7 +70,13 @@ private actor AskDeviceTools {
 }
 
 struct AskService {
-    struct ExchangeID { let threadID: Int64; let id: Int64; let uid: String }
+    struct ExchangeID {
+        let threadID: Int64
+        let id: Int64
+        let uid: String
+        var membership: HostedCloudMembership? = nil
+        var submittedOnDevice: Bool? = nil
+    }
     let database: RecapDatabase
     let asks: AskStore
     let http: any AskHTTP
@@ -83,24 +89,77 @@ struct AskService {
     var isOnDeviceOnly: @Sendable () -> Bool = { false }
     var isOffline: @Sendable () -> Bool = { false }
     var semanticSearch: AskSemanticSearch? = nil
+    /// Configured only in builds with a hosted address; nil keeps the existing phone/own-key paths.
+    var hosted: HostedAskRoute? = nil
     private func read<T>(_ body: (Database) throws -> T) throws -> T { try database.queue.read(body) }
     private func write<T>(_ body: (Database) throws -> T) throws -> T { try database.queue.write(body) }
     func start(question: String, scope: AskStore.Scope, label: String, threadID: Int64? = nil, attachments: [AskAttachment] = []) throws -> ExchangeID {
-        try database.queue.write { db in
-            let ids = try asks.beginExchange(db, threadID: threadID, question: question, scope: scope, scopeLabel: label, engine: isOnDeviceOnly() ? "device" : "cloud", attachments: attachments)
-            return .init(threadID: ids.threadID, id: ids.exchangeID, uid: ids.exchangeUID)
+        let onDevice = isOnDeviceOnly()
+        var membership: HostedCloudMembership?
+        if !onDevice, let hosted, let current = try hosted.membershipStore.read(),
+           current.active, current.origin == hosted.configuration.origin {
+            membership = current
+        }
+        return try database.queue.write { db in
+            let ids = try asks.beginExchange(db, threadID: threadID, question: question, scope: scope, scopeLabel: label,
+                                             engine: onDevice ? "device" : "cloud", attachments: attachments, hosted: membership != nil)
+            return .init(threadID: ids.threadID, id: ids.exchangeID, uid: ids.exchangeUID, membership: membership, submittedOnDevice: onDevice)
         }
     }
     func run(_ exchange: ExchangeID, question: String, scope: AskStore.Scope, model: String = "x-ai/grok-4.7", snapshot: ProviderModel? = nil,
              screenHint: String? = nil,
              progress: @escaping @Sendable (AskToolLoop.Progress) async -> Void = { _ in }) async -> AskToolLoop.State {
+        var hostedAccountID: String?
+        var hostedExchangeID: UUID?
         do {
             let label = try read { try String.fetchOne($0, sql: "SELECT scope_label FROM ask_exchange WHERE id=? AND uid=?", arguments: [exchange.id, exchange.uid]) ?? "" }
-            var request = try AskPrompt(database: database).request(question: question, scope: scope, threadID: exchange.threadID, excluding: exchange.id, model: model, screenHint: screenHint ?? label)
+            let onDevice = exchange.submittedOnDevice == true || isOnDeviceOnly()
+            var hostedContext: HostedAskContext?
+            if let membership = exchange.membership, let hosted {
+                if let uuid = UUID(uuidString: exchange.uid), uuid.uuidString.lowercased() == exchange.uid {
+                    do {
+                        guard !onDevice, (try? hosted.membershipStore.read()) == membership else {
+                            let message = onDevice ? "On-Device Only was turned on. Your question was stopped."
+                                : "Recap Cloud is off. Your question was stopped."
+                            throw HostedAskFailure(message: message, notice: nil)
+                        }
+                        try AskPrompt(database: database).checkHostedScope(scope, joinedAt: membership.joinedAt)
+                        if let context = try await HostedAskWire.route(configuration: hosted.configuration, membershipStore: hosted.membershipStore,
+                                                                        http: http, exchangeID: uuid, onDeviceOnly: isOnDeviceOnly, claimed: membership) {
+                            hostedContext = context
+                            hostedAccountID = context.accountID
+                            hostedExchangeID = uuid
+                        } else {
+                            throw HostedAskFailure(message: "Recap Cloud is off. Your question was stopped.", notice: nil)
+                        }
+                    } catch let failure as HostedAskFailure {
+                        let result = recordHostedFailure(failure, exchange: exchange, hostedExchangeID: uuid)
+                        _ = try apply(result, exchange: exchange, engine: "cloud")
+                        return result.state
+                    } catch is CancellationError {
+                        let result = AskToolLoop.Outcome(state: .cancelled, text: "", refs: [:], finalAttempt: nil, hostedExchangeID: uuid)
+                        _ = try apply(result, exchange: exchange, engine: "cloud")
+                        return .cancelled
+                    }
+                } else {
+                    let failure = HostedAskFailure(message: "Recap Cloud couldn’t start this question. Try again.", notice: nil)
+                    let result = recordHostedFailure(failure, exchange: exchange, hostedExchangeID: nil)
+                    _ = try apply(result, exchange: exchange, engine: "cloud")
+                    return result.state
+                }
+            }
+            var request = try AskPrompt(database: database).request(question: question, scope: scope, threadID: exchange.threadID,
+                                                                     excluding: exchange.id, model: model, screenHint: screenHint ?? label,
+                                                                     hostedAfter: hostedContext?.joinedAt)
             request.snapshot = snapshot
-            // R175 + GPT1 + GEM2: questions use Claude, OpenAI or Gemini, with their own model ("Same as Recaps" by
-            // default) and effort.
-            if provider == .anthropic {
+            if hostedContext != nil {
+                request.instructions += HostedAskWire.note
+                // Hosted v1 is text only: text attachments inline, photos and audio stay on the phone.
+                request.input = request.inlinedInput
+                request.attachments = []
+            } else if provider == .anthropic {
+                // R175 + GPT1 + GEM2: questions use Claude, OpenAI or Gemini, with their own model ("Same as Recaps" by
+                // default) and effort.
                 request.model = AIPreferences.askModel(defaults, keys: keys)
                 request.provider = AIModels.vendor(of: request.model, defaults: defaults) ?? .anthropic
                 request.effort = AIModels.effort(ClaudePreferences.effort(defaults, ask: true), for: request.model)
@@ -109,12 +168,15 @@ struct AskService {
             let recapActions = AskRecapActions(database: database, defaults: defaults, keys: keys, onDeviceOnly: { isOnDeviceOnly() })
             var tools = AskTools(database: database, asks: asks, recapActions: recapActions, phoneActions: phoneActions, defaults: defaults)
             let result: AskToolLoop.Outcome
-            let onDevice = isOnDeviceOnly()
-            if !onDevice, let semanticSearch {
+            if !onDevice, hostedContext == nil, let semanticSearch {
                 tools.semanticSearch = .init(client: semanticSearch, question: question, scope: scope,
                     permitsNetwork: { [isOnDeviceOnly, isOffline] in !isOnDeviceOnly() && !isOffline() })
             }
-            if onDevice {
+            if let hostedContext {
+                tools.hostedEligibility = .init(joinedAt: hostedContext.joinedAt)
+                result = await HostedAskLoop(database: database, asks: asks, tools: tools, http: http, hosted: hostedContext, progress: progress)
+                    .run(exchangeID: exchange.id, exchangeUID: exchange.uid, request: request, scope: scope)
+            } else if onDevice {
                 let context = AskDeviceTools(tools: tools, exchangeID: exchange.id, uid: exchange.uid)
                 do {
                     var deviceRequest = request
@@ -132,21 +194,44 @@ struct AskService {
                 result = await AskToolLoop(database: database, asks: asks, tools: tools, http: http, keys: keys, defaults: defaults, isOnDeviceOnly: isOnDeviceOnly, progress: progress)
                     .run(exchangeID: exchange.id, exchangeUID: exchange.uid, request: request)
             }
-            try apply(result, exchange: exchange, engine: onDevice ? "device" : "cloud")
+            let saved = try apply(result, exchange: exchange, engine: onDevice ? "device" : "cloud")
+            if let id = result.hostedExchangeID, let hosted = hosted, let accountID = hostedAccountID {
+                var answered = false
+                if case .answered = result.state { answered = true }
+                let outcome: HostedJobOutcome = saved && answered ? .applied : .discarded
+                await HostedAskWire.acknowledge(http: http, configuration: hosted.configuration, membershipStore: hosted.membershipStore,
+                                                exchangeID: id, accountID: accountID, outcome: outcome)
+            }
             return result.state
         } catch {
             _ = try? write { try asks.failExchange($0, exchangeID: exchange.id, exchangeUID: exchange.uid) }
+            if let id = hostedExchangeID, let hosted = hosted, let accountID = hostedAccountID {
+                await HostedAskWire.acknowledge(http: http, configuration: hosted.configuration, membershipStore: hosted.membershipStore,
+                                                exchangeID: id, accountID: accountID, outcome: .discarded)
+            }
             return .failed(.transport)
         }
     }
     static let deviceDisclosure = "Answered on this iPhone with its smaller on-device model. Complex diagrams, documents and sheets may be less detailed."
 
+    private func recordHostedFailure(_ failure: HostedAskFailure, exchange: ExchangeID, hostedExchangeID: UUID?) -> AskToolLoop.Outcome {
+        let detail = try? String(decoding: JSONSerialization.data(withJSONObject: ["type": "hosted", "message": failure.message], options: [.sortedKeys]), as: UTF8.self)
+        let receipt: AskToolLoop.Receipt? = try? write { db in
+            let id = try asks.beginAttempt(db, exchangeID: exchange.id, exchangeUID: exchange.uid, provider: "hosted", model: "Recap Cloud")
+            try asks.closeAttempt(db, attemptID: id, outcome: .error, usage: ProviderUsage(),
+                                  cost: .init(microUSD: 0, source: .priceTable), responseID: nil, errorDetail: detail)
+            return .init(id: id, usage: ProviderUsage(), cost: .init(microUSD: 0, source: .priceTable), responseID: nil)
+        }
+        return .init(state: .hostedFailed(failure), text: "", refs: [:], finalAttempt: receipt, hostedExchangeID: hostedExchangeID)
+    }
+
     /// The final write: identity re-read, citations, file links, paid receipt and state share one commit.
-    func apply(_ result: AskToolLoop.Outcome, exchange: ExchangeID, engine: String) throws {
+    @discardableResult
+    func apply(_ result: AskToolLoop.Outcome, exchange: ExchangeID, engine: String) throws -> Bool {
         try database.queue.write { db in
             guard try Bool.fetchOne(db, sql: "SELECT 1 FROM ask_exchange WHERE id=? AND uid=? AND state='asking'", arguments: [exchange.id, exchange.uid]) == true else {
                 if let receipt = result.finalAttempt { try asks.closeAttempt(db, attemptID: receipt.id, outcome: .ok, usage: receipt.usage, cost: receipt.cost, responseID: receipt.responseID) }
-                return
+                return false
             }
             let rewritten = AskCitations.rewrite(result.text, refs: result.refs)
             try db.execute(sql: "DELETE FROM ask_exchange_source WHERE exchange_id=?", arguments: [exchange.id])
@@ -156,13 +241,14 @@ struct AskService {
             case .answered: state = "answered"; outcome = .ok
             case .incomplete: state = "incomplete"; outcome = .incomplete
             case .cancelled: state = "cancelled"; outcome = .cancelled
-            case .failed, .exchangeGone: state = "failed"; outcome = .error
+            case .failed, .hostedFailed, .exchangeGone: state = "failed"; outcome = .error
             }
             try db.execute(sql: "UPDATE ask_exchange SET state=? WHERE id=? AND uid=?", arguments: [state, exchange.id, exchange.uid])
             // save_file and generated files already point at this exchange, including those kept on Cancel.
             if let receipt = result.finalAttempt {
                 try asks.closeAttempt(db, attemptID: receipt.id, outcome: outcome, usage: receipt.usage, cost: receipt.cost, responseID: receipt.responseID)
             }
+            return true
         }
     }
     static func keep(_ db: Database, asks: AskStore, exchangeID: Int64, uid: String, text: String, refs: [String: AskStore.Anchor]) throws {

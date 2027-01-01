@@ -902,13 +902,18 @@ final class ProcessingQueue {
     }
 
     static func storedHostedInputsAreAfter(_ db: Database, generation: String, cutoff: Int64) throws -> Bool {
-        try Bool.fetchOne(db, sql: """
-            SELECT NOT EXISTS(
-                SELECT 1 FROM job j LEFT JOIN job_input i ON i.job_id=j.id
-                WHERE j.generation=? AND j.part<=j.parts AND j.request_body IS NOT NULL
-                  AND (j.inputs_unknown=1 OR i.start_time<=?)
-            )
-            """, arguments: [generation, cutoff]) == true
+        let eligibility = HostedConversationEligibility(joinedAt: cutoff)
+        let inputs = try Row.fetchAll(db, sql: """
+            SELECT j.inputs_unknown,i.start_time,i.end_time,i.segment_id
+            FROM job j LEFT JOIN job_input i ON i.job_id=j.id
+            WHERE j.generation=? AND j.part<=j.parts AND j.request_body IS NOT NULL
+            """, arguments: [generation])
+        for input in inputs {
+            if input["inputs_unknown"] as Bool { return false }
+            if let start: Int64 = input["start_time"], let end: Int64 = input["end_time"],
+               try !eligibility.safeSpan(db, start: start, end: end, segment: input["segment_id"]) { return false }
+        }
+        return true
     }
 
     func hostedNeed(forHostedID id: UUID, joinedAfter: Int64? = nil) throws -> (generation: String, need: HostedQueueNeed)? {
@@ -920,8 +925,16 @@ final class ProcessingQueue {
             if jobs.allSatisfy({ $0.state == "done" }) { return (first.generation, .alreadyApplied) }
             if !first.desired || jobs.contains(where: { $0.state == "failed" || $0.state == "superseded" }) { return (first.generation, .obsolete) }
             if try isKeptPrivate(db, first) { return (first.generation, .obsolete) }
-            if let joinedAfter, try !Self.storedHostedInputsAreAfter(db, generation: generation, cutoff: joinedAfter) {
-                return (first.generation, .obsolete)
+            if let joinedAfter {
+                if first.kind == "extract" {
+                    let eligibility = HostedConversationEligibility(joinedAt: joinedAfter)
+                    guard let id = Int64(first.target), try eligibility.includes(db, conversation: id) else {
+                        return (first.generation, .obsolete)
+                    }
+                }
+                guard try Self.storedHostedInputsAreAfter(db, generation: generation, cutoff: joinedAfter) else {
+                    return (first.generation, .obsolete)
+                }
             }
             for job in jobs where try isObsolete(db, job) { return (first.generation, .obsolete) }
             return (first.generation, .needed)

@@ -87,15 +87,22 @@ struct AskSheet: View {
                                         Button(exchange.state == "incomplete" ? "Continue" : "Ask Again") { model.submit(exchange.state == "incomplete" ? "Continue" : exchange.question) }.disabled(model.running)
                                     }.accessibilityIdentifier("ask.kept")
                                 } else if exchange.state == "failed" && !model.running {
-                                    HStack(alignment: .top) {
-                                        // One plain sentence beside Retry; the provider's own error stays in diagnostics.
-                                        Text(exchange.providerError?.type == "refusal" ? "Claude declined this request."
-                                             : !exchange.answer.isEmpty ? "Answer interrupted. Partial text kept."
-                                             : exchange.plainError ?? "Could not finish the answer.")
-                                            .font(.footnote).foregroundStyle(.recapQuiet).fixedSize(horizontal: false, vertical: true)
-                                        Spacer()
-                                        Button("Retry") { model.submit(exchange.question) }
-                                    }.accessibilityIdentifier("ask.failed")
+                                    if let notice = model.hostedNotice, exchange.uid == model.exchanges.last?.uid {
+                                        VStack(alignment: .leading, spacing: 8) {
+                                            HostedCloudLimitNotice(notice: notice)
+                                            Button("Retry") { model.submit(exchange.question) }
+                                        }.accessibilityIdentifier("ask.failed")
+                                    } else {
+                                        HStack(alignment: .top) {
+                                            // One plain sentence beside Retry; the provider's own error stays in diagnostics.
+                                            Text(exchange.providerError?.type == "refusal" ? "Claude declined this request."
+                                                 : !exchange.answer.isEmpty ? "Answer interrupted. Partial text kept."
+                                                 : exchange.plainError ?? "Could not finish the answer.")
+                                                .font(.footnote).foregroundStyle(.recapQuiet).fixedSize(horizontal: false, vertical: true)
+                                            Spacer()
+                                            Button("Retry") { model.submit(exchange.question) }
+                                        }.accessibilityIdentifier("ask.failed")
+                                    }
                                 }
                                 if !exchange.answer.isEmpty && !model.running && exchange.uid == model.exchanges.last?.uid {
                                     HStack(spacing: 20) {

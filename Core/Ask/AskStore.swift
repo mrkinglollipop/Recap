@@ -89,6 +89,8 @@ final class AskStore {
         let answer: String
         let state: String
         let engine: String
+        /// Written through Recap Cloud (engine is still 'cloud'; old libraries default to 0).
+        var hosted: Bool = false
         let sentLines: Int
         let askedAt: Int64
         let answeredAt: Int64?
@@ -101,7 +103,7 @@ final class AskStore {
         func streamed(answer: String, sources: [Source]) -> Exchange {
             Exchange(id: id, uid: uid, threadID: threadID, scopeKind: scopeKind, scopeStart: scopeStart, scopeEnd: scopeEnd,
                      scopeTopicID: scopeTopicID, scopePersonID: scopePersonID, scopeLabel: scopeLabel, question: question,
-                     answer: answer, state: state, engine: engine, sentLines: sentLines, askedAt: askedAt, answeredAt: answeredAt,
+                     answer: answer, state: state, engine: engine, hosted: hosted, sentLines: sentLines, askedAt: askedAt, answeredAt: answeredAt,
                      sources: sources, attachments: attachments, answeringModel: answeringModel,
                      answeringProvider: answeringProvider, errorDetail: errorDetail)
         }
@@ -130,11 +132,13 @@ final class AskStore {
                 if message.contains("credit balance") { return "The Claude account is out of credit." }
                 if message.contains("too long") || message.contains("context") { return "This question needs more than Claude can read at once. Ask about a shorter span." }
                 return "Recap sent a request Claude couldn't accept. This is a Recap problem, not your question."
+            case "hosted": return error.message.isEmpty ? nil : error.message
             case "": return error.message.isEmpty ? nil : "Something went wrong reaching Claude. Try again."
             default: return "Something went wrong reaching Claude. Try again."
             }
         }
         var modelLabel: String {
+            if hosted { return "Recap Cloud" }
             if engine == "device" { return "On this iPhone" }
             guard let model = answeringModel else { return "Cloud model" }
             if let index = ClaudeAPI.models.firstIndex(of: model.components(separatedBy: "/").last ?? model) {
@@ -209,10 +213,10 @@ final class AskStore {
 
     /// Flow 1 step 3: the thread on its first question, the exchange (`asking`) and its inputs.
     func beginExchange(_ db: Database, threadID: Int64?, question: String, scope: Scope, scopeLabel: String,
-                       engine: String = "", attachments: [AskAttachment] = []) throws -> (threadID: Int64, exchangeID: Int64, exchangeUID: String) {
+                       engine: String = "", attachments: [AskAttachment] = [], hosted: Bool = false) throws -> (threadID: Int64, exchangeID: Int64, exchangeUID: String) {
         try atomically(db) {
             let question = question.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !question.isEmpty, ["", "cloud", "device"].contains(engine) else { throw StoreError.invalidInput }
+            guard !question.isEmpty, ["", "cloud", "device"].contains(engine), !hosted || engine == "cloud" else { throw StoreError.invalidInput }
             let columns = try Self.columns(of: scope)
             let at = now()
             let uid = makeUID()
@@ -232,6 +236,7 @@ final class AskStore {
                 """, arguments: [uid, thread, columns.kind, columns.start, columns.end, columns.topic, columns.person, scopeLabel,
                                  question, engine, at])
             let exchange = db.lastInsertedRowID
+            if hosted { try db.execute(sql: "UPDATE ask_exchange SET hosted=1 WHERE id=?", arguments: [exchange]) }
             for (position, attachment) in attachments.enumerated() {
                 try db.execute(sql: "INSERT INTO ask_attachment(exchange_id,position,uid,name,mime_type,bytes) VALUES(?,?,?,?,?,?)",
                                arguments: [exchange, position, attachment.id, attachment.name, attachment.mimeType, attachment.bytes])
@@ -417,6 +422,7 @@ final class AskStore {
             return Exchange(id: id, uid: row["uid"], threadID: row["thread_id"], scopeKind: row["scope_kind"], scopeStart: row["scope_start"], scopeEnd: row["scope_end"],
                             scopeTopicID: row["scope_topic_id"], scopePersonID: row["scope_person_id"], scopeLabel: row["scope_label"],
                             question: row["question"], answer: row["answer"], state: row["state"], engine: row["engine"],
+                            hosted: row.hasColumn("hosted") && (row["hosted"] as Int64) == 1,
                             sentLines: row["sent_lines"], askedAt: row["asked_at"], answeredAt: row["answered_at"],
                             sources: try readSources(db, table: "ask_exchange_source", owner: "exchange_id", id: id), attachments: try attachments(db, exchangeID: id),
                             answeringModel: attempt?["model"], answeringProvider: provider.flatMap(ProcessingProvider.init(rawValue:)),

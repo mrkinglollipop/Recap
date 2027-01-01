@@ -2,6 +2,7 @@
 import Foundation
 import SwiftUI
 import GRDB
+import Security
 
 /// Explicit simulator fixtures: no owner database, key, provider or capture is used.
 enum AskPreview {
@@ -75,8 +76,10 @@ enum AskPreview {
             let root = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("F5Preview-" + UUID().uuidString)
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             let choices = AskModelSettings(defaults: try! AccountSettings(database: RecapDatabase(path: ":memory:")), keys: Keys())
-            let service = AskService(database: db, asks: store, http: PreviewHTTP(hold: scenario != "answered" && scenario != "streaming", actions: scenario == "actions", streaming: scenario == "streaming" || scenario == "streaming-held",
-                                                                         demoAnswer: scenario == "demo" ? DemoLibrary.askAnswer : nil), keys: Keys(), provider: .openrouter)
+            let hosted: HostedAskRoute?
+            if scenario == "hostedlimit" { hosted = try PreviewHosted.route() } else { hosted = nil }
+            let service = AskService(database: db, asks: store, http: PreviewHTTP(hold: scenario != "answered" && scenario != "streaming" && scenario != "hostedlimit", actions: scenario == "actions", streaming: scenario == "streaming" || scenario == "streaming-held",
+                                                                         demoAnswer: scenario == "demo" ? DemoLibrary.askAnswer : nil, hostedPaused: scenario == "hostedlimit"), keys: Keys(), provider: .openrouter, hosted: hosted)
             // PPH1: faces read the fixture's photos, not the simulator's own library.
             PersonPhotoLibrary.shared.attach(db)
             return AskCoordinator(database: db, service: service, choices: choices,
@@ -118,15 +121,55 @@ enum AskPreview {
         func stop() {}
         func play(segment: Int64, start: Int64, end: Int64, offset: TimeInterval, rate: Float, gate: (@MainActor () async -> Bool)?) async throws { _ = await gate?() }
     }
+    /// A synthetic hosted membership for the Ask limit notice screenshot. Nothing leaves the simulator.
+    enum PreviewHosted {
+        static func route() throws -> HostedAskRoute? {
+            guard let configuration = HostedCloudConfiguration(info: [
+                "RecapHostedURL": "https://cloud.example.com",
+                "RecapHostedProcessingDisclosure": "Synthetic disclosure for this preview.",
+                "RecapSignInWithApple": true
+            ]) else { return nil }
+            let items = PreviewSecItems()
+            let store = HostedCloudMembershipStore(items: items)
+            try store.save(HostedCloudMembership(origin: configuration.origin,
+                session: AccountSession(token: "preview-token", accountID: "preview-account", appleUser: "preview-user", created: true),
+                joinedAt: 0, active: true))
+            return HostedAskRoute(configuration: configuration, membershipStore: store)
+        }
+    }
+    final class PreviewSecItems: ArchiveSecItemAccess, @unchecked Sendable {
+        private var data: Data?
+        func add(_ attributes: [String: Any]) -> OSStatus {
+            guard data == nil else { return errSecDuplicateItem }
+            data = attributes[kSecValueData as String] as? Data
+            return data == nil ? errSecParam : errSecSuccess
+        }
+        func copyMatching(_ query: [String: Any], result: inout CFTypeRef?) -> OSStatus {
+            guard let data else { return errSecItemNotFound }
+            result = data as CFData
+            return errSecSuccess
+        }
+        func update(_ query: [String: Any], attributes: [String: Any]) -> OSStatus {
+            guard data != nil else { return errSecItemNotFound }
+            data = attributes[kSecValueData as String] as? Data
+            return errSecSuccess
+        }
+        func delete(_ query: [String: Any]) -> OSStatus {
+            guard data != nil else { return errSecItemNotFound }
+            data = nil
+            return errSecSuccess
+        }
+    }
     actor PreviewHTTP: AskHTTP {
         let hold: Bool
         let actions: Bool
         let streaming: Bool
         /// DEMO1: read the demo's written recap, then answer with this.
         let demoAnswer: String?
+        let hostedPaused: Bool
         var round = 0
-        init(hold: Bool, actions: Bool = false, streaming: Bool = false, demoAnswer: String? = nil) {
-            self.hold = hold; self.actions = actions; self.streaming = streaming; self.demoAnswer = demoAnswer
+        init(hold: Bool, actions: Bool = false, streaming: Bool = false, demoAnswer: String? = nil, hostedPaused: Bool = false) {
+            self.hold = hold; self.actions = actions; self.streaming = streaming; self.demoAnswer = demoAnswer; self.hostedPaused = hostedPaused
         }
         func stream(_ request: URLRequest, receive: (HTTPURLResponse, Data) async throws -> Void) async throws -> HTTPURLResponse {
             guard streaming else {
@@ -150,6 +193,15 @@ enum AskPreview {
             return response
         }
         func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+            if hostedPaused, let path = request.url?.path {
+                if path == "/v1/hosted/usage" {
+                    let body = #"{"features":["audio","recap","ask","summary"],"stop_reason":null,"request_limits":{"ask":{"max_body_bytes":1000000,"max_part_bytes":524288,"max_input_tokens":131072,"max_output_tokens":32768,"max_parts":1}},"audio":{"used":0,"reserved":0,"limit":216000000,"reset_at_ms":1800000000000},"recap":{"used":0,"reserved":0,"limit":300,"reset_at_ms":1800000000000},"ask":{"used":300,"reserved":0,"limit":300,"reset_at_ms":1800000000000},"summary":{"used":0,"reserved":0,"limit":400,"reset_at_ms":null}}"#
+                    return (Data(body.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!)
+                }
+                if path.hasSuffix("/ack") {
+                    return (Data(), HTTPURLResponse(url: request.url!, statusCode: 204, httpVersion: nil, headerFields: nil)!)
+                }
+            }
             round += 1
             try await Task.sleep(for: .milliseconds(250))
             var output: [[String: Any]] = []
@@ -164,7 +216,8 @@ enum AskPreview {
                               try call("create_event", ["title": "Plan the deck", "start": "2026-11-15T10:00", "end": ""])]
                     output[1]["call_id"] = "event"
                 } else { output = [message("Ready for you to review. Tap Open, then choose whether to save on the destination screen.")] }
-            } else if round == 1 { output = [["type": "web_search_call", "id": "fixture-web", "status": "completed"], try call("read", ["what": "conversation", "id": "1", "parts": [], "page": ""])] }
+            } else if hostedPaused { output = [message("Hosted fixture answer")] }
+            else if round == 1 { output = [["type": "web_search_call", "id": "fixture-web", "status": "completed"], try call("read", ["what": "conversation", "id": "1", "parts": [], "page": ""])] }
             else if round == 2 {
                 output = (hold ? [message("> Seal in spring. [s1]")] : []) + [try call("save_file", ["title": "Deck plan", "kind": "document", "content": "# Deck plan\n\nCedar boards: $4,800 [s1].\n\n- Five-foot stairs\n- Seal in spring", "filename": "", "encoding": "text"])]
             } else if round == 3 {
