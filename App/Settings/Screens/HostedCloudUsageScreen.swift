@@ -285,7 +285,11 @@ private struct HostedCloudManagementSection: View {
             }.accessibilityElement(children: .combine)
         case .deleted:
             VStack(alignment: .leading, spacing: RecapSpacing.xSmall) {
-                Label("Hosted data deleted", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                Label {
+                    Text("Hosted data deleted").foregroundStyle(.primary)
+                } icon: {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                }
                 Text("Your recordings, recaps, account and saved keys on this iPhone stay.")
                     .font(.subheadline).foregroundStyle(.recapQuiet)
                 Text("A new invitation is needed to use Recap Cloud again.")
