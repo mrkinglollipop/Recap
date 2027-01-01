@@ -72,15 +72,15 @@ struct AskPrompt {
     /// The hosted request plus every prior answer source it includes, so the loop can recheck them before sending.
     func hostedRequest(question: String, scope: AskStore.Scope, threadID: Int64?, excluding exchangeID: Int64? = nil,
                        model: String = "x-ai/grok-4.7", screenHint: String = "", timeZone: TimeZone = .autoupdatingCurrent,
-                       joinedAt: Int64) throws -> (request: AskWireRequest, historySources: [AskStore.Anchor]) {
+                       joinedAt: Int64) throws -> HostedAskRequest {
         try buildRequest(question: question, scope: scope, threadID: threadID, excluding: exchangeID, model: model,
                          screenHint: screenHint, timeZone: timeZone, hostedAfter: joinedAt)
     }
 
     /// Every anchor evidence an earlier hosted answer carried: its visible sources plus inherited history spans.
     /// Returns nil when the answer has no visible source, any span is no longer eligible, or captured inputs went missing.
-    private func hostedHistoryAnchors(_ db: Database, exchangeID: Int64,
-                                      eligibility: HostedConversationEligibility) throws -> [AskStore.Anchor]? {
+    private func hostedHistoryEvidence(_ db: Database, exchangeID: Int64, exchangeUID: String,
+                                       eligibility: HostedConversationEligibility) throws -> (anchors: [AskStore.Anchor], scopes: HostedAskScopes)? {
         let visible = try Row.fetchAll(db, sql: "SELECT segment_id,start_time,end_time,quote FROM ask_exchange_source WHERE exchange_id=? ORDER BY start_time,end_time,segment_id,ref", arguments: [exchangeID])
         guard !visible.isEmpty else { return nil }
         var anchors: [AskStore.Anchor] = []
@@ -92,26 +92,30 @@ struct AskPrompt {
             if seen.insert(AnchorKey(anchor)).inserted { anchors.append(anchor) }
         }
         let inherited = try Row.fetchAll(db, sql: "SELECT segment_id,start_time,end_time FROM ask_exchange_input WHERE exchange_id=? AND kind='context' AND segment_id IS NOT NULL ORDER BY start_time,end_time,segment_id", arguments: [exchangeID])
-        let sentinel = try Row.fetchOne(db, sql: "SELECT start_time FROM ask_exchange_input WHERE exchange_id=? AND kind='question' AND segment_id IS NULL AND person_id IS NULL AND topic_id IS NULL ORDER BY rowid LIMIT 1", arguments: [exchangeID])
-        let expected: Int
-        if let sentinel {
-            let count: Int64? = sentinel["start_time"]
-            expected = Int(max(0, count ?? 0))
-        } else { expected = 0 }
-        // Import deletion removes rows by segment_id; a surviving sentinel with fewer rows means captured evidence is missing.
-        guard inherited.count == expected else { return nil }
+        let scopes: HostedAskScopes
+        if let stored = try String.fetchOne(db, sql: "SELECT value FROM setting WHERE key=?", arguments: [HostedAskProvenance.key(exchangeUID)]) {
+            // Import deletion removes segment-linked rows. A mismatch means a source is missing.
+            guard let provenance = try? JSONDecoder().decode(HostedAskProvenance.self, from: Data(stored.utf8)),
+                  provenance.visibleCount == visible.count, provenance.inputCount == inherited.count,
+                  !provenance.hadAttachments,
+                  try provenance.scopes.eligible(db, eligibility) else { return nil }
+            scopes = provenance.scopes
+        } else {
+            guard inherited.isEmpty, try AskStore(database: database).attachments(db, exchangeID: exchangeID).isEmpty else { return nil }
+            scopes = .init()
+        }
         for source in inherited {
             let start: Int64 = source["start_time"], end: Int64 = source["end_time"], segment: Int64 = source["segment_id"]
             guard try eligibility.safeSpan(db, start: start, end: end, segment: segment) else { return nil }
             let anchor = AskStore.Anchor(segmentID: segment, startTime: start, endTime: end, quote: "")
             if seen.insert(AnchorKey(anchor)).inserted { anchors.append(anchor) }
         }
-        return anchors
+        return (anchors, scopes)
     }
 
     private func buildRequest(question: String, scope: AskStore.Scope, threadID: Int64?, excluding exchangeID: Int64?,
                               model: String, screenHint: String, timeZone: TimeZone,
-                              hostedAfter: Int64?) throws -> (request: AskWireRequest, historySources: [AskStore.Anchor]) {
+                              hostedAfter: Int64?) throws -> HostedAskRequest {
         try database.queue.read { db in
             let hosted = hostedAfter.map { HostedConversationEligibility(joinedAt: $0) }
             // Only what the sql tool can read: no hidden-only tables and no coordinates (Audit 2 #19).
@@ -137,9 +141,10 @@ struct AskPrompt {
             var history = ""
             var attachments: [AskAttachment] = []
             var historySources: [AskStore.Anchor] = []
+            var historyScopes = HostedAskScopes()
             let store = AskStore(database: database)
             if let threadID {
-                let historySQL = "SELECT id,question,answer,state FROM ask_exchange WHERE thread_id=?"
+                let historySQL = "SELECT id,uid,question,answer,state FROM ask_exchange WHERE thread_id=?"
                     + (hosted == nil ? "" : " AND asked_at > ? AND hosted=1") + " ORDER BY asked_at,id"
                 let historyArguments: StatementArguments = hostedAfter.map { [threadID, $0] } ?? [threadID]
                 for row in try Row.fetchAll(db, sql: historySQL, arguments: historyArguments) {
@@ -159,9 +164,10 @@ struct AskPrompt {
                         let rawAnswer: String = row["answer"]
                         let state: String = row["state"]
                         if !rawAnswer.isEmpty, (state == "answered" || state == "incomplete"),
-                           let anchors = try hostedHistoryAnchors(db, exchangeID: id, eligibility: hosted) {
+                           let evidence = try hostedHistoryEvidence(db, exchangeID: id, exchangeUID: row["uid"], eligibility: hosted) {
                             history += "\nAssistant: \(answerText)\n"
-                            historySources += anchors
+                            historySources += evidence.anchors
+                            historyScopes.formUnion(evidence.scopes)
                         }
                     } else {
                         history += "\nOwner: \(questionText)\nAssistant: \(answerText)\n"
@@ -184,7 +190,9 @@ struct AskPrompt {
             switch scope {
             case .everything: hint = "Everything"
             case .conversation(let start, let end):
-                let ids = try Int64.fetchAll(db, sql: "SELECT id FROM conversation WHERE start_time=? AND end_time=?", arguments: [start, end])
+                let scopeSQL = "SELECT id FROM conversation WHERE start_time=? AND end_time=?" + (hosted == nil ? "" : " AND state!='merged'")
+                let ids = try Int64.fetchAll(db, sql: scopeSQL, arguments: [start, end])
+                if hosted != nil { historyScopes.conversations.formUnion(ids) }
                 let summary = try hosted == nil ? String.fetchAll(db, sql: "SELECT body FROM summary WHERE scope='conversation' AND CAST(scope_key AS INTEGER) IN (SELECT id FROM conversation WHERE start_time=? AND end_time=?)", arguments: [start, end]).joined(separator: "\n") : ""
                 hint = "The owner is looking at conversation ids \(ids), span \(start)..\(end). \(summary)"
                 if try RuleProcessingIntervals.policy(db, start: start, end: end).isKeptPrivate { hint = "The owner is looking at a kept-private conversation."; screenHint = "" }
@@ -198,7 +206,39 @@ struct AskPrompt {
             }
             let request = AskWireRequest(model: model, instructions: Self.instructions + "\nTime zone: \(timeZone.identifier)" + databaseSection,
                                          input: "Current date and time: \(Date().formatted(.iso8601))\nScreen hint: \(hint) \(screenHint)\nTHREAD:\n\(history)\nOwner: \(question)", attachments: attachments)
-            return (request, historySources)
+            return .init(request: request, historySources: historySources, historyScopes: historyScopes)
         }
     }
+}
+
+struct HostedAskRequest {
+    var request: AskWireRequest
+    var historySources: [AskStore.Anchor] = []
+    var historyScopes = HostedAskScopes()
+    var hadAttachments = false
+}
+
+struct HostedAskScopes: Codable {
+    var conversations: Set<Int64> = []
+    var summaryRuns: Set<Int64> = []
+
+    mutating func formUnion(_ other: Self) {
+        conversations.formUnion(other.conversations)
+        summaryRuns.formUnion(other.summaryRuns)
+    }
+
+    func eligible(_ db: Database, _ eligibility: HostedConversationEligibility) throws -> Bool {
+        for id in conversations where try !eligibility.includes(db, conversation: id) { return false }
+        for run in summaryRuns where try !eligibility.includes(db, ProcessingQueue.recordedInputs(db, run: run)) { return false }
+        return true
+    }
+}
+
+struct HostedAskProvenance: Codable {
+    let visibleCount: Int
+    let inputCount: Int
+    let scopes: HostedAskScopes
+    let hadAttachments: Bool
+
+    static func key(_ exchangeUID: String) -> String { "hosted.ask.sources." + exchangeUID }
 }

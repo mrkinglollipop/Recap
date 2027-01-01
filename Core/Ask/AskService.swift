@@ -148,7 +148,7 @@ struct AskService {
                     return result.state
                 }
             }
-            func makeRequest() throws -> (request: AskWireRequest, historySources: [AskStore.Anchor]) {
+            func makeRequest() throws -> HostedAskRequest {
                 if let hostedContext {
                     let built = try AskPrompt(database: database).hostedRequest(question: question, scope: scope, threadID: exchange.threadID,
                                                                                 excluding: exchange.id, model: model, screenHint: screenHint ?? label,
@@ -159,7 +159,8 @@ struct AskService {
                     // Hosted v1 is text only: text attachments inline, photos and audio stay on the phone.
                     request.input = request.inlinedInput
                     request.attachments = []
-                    return (request, built.historySources)
+                    return .init(request: request, historySources: built.historySources, historyScopes: built.historyScopes,
+                                 hadAttachments: !built.request.attachments.isEmpty)
                 }
                 var request = try AskPrompt(database: database).request(question: question, scope: scope, threadID: exchange.threadID,
                                                                          excluding: exchange.id, model: model, screenHint: screenHint ?? label)
@@ -172,7 +173,7 @@ struct AskService {
                     request.effort = AIModels.effort(ClaudePreferences.effort(defaults, ask: true), for: request.model)
                     if request.provider != .anthropic { request.snapshot = nil }
                 }
-                return (request, [])
+                return .init(request: request)
             }
             let initialRequest = try makeRequest()
             let request = initialRequest.request
@@ -187,7 +188,8 @@ struct AskService {
                 tools.hostedEligibility = .init(joinedAt: hostedContext.joinedAt)
                 result = await HostedAskLoop(database: database, asks: asks, tools: tools, http: http, hosted: hostedContext, progress: progress)
                     .run(exchangeID: exchange.id, exchangeUID: exchange.uid, request: request, scope: scope,
-                         historySources: initialRequest.historySources, rebuildRequest: { try makeRequest() })
+                         historySources: initialRequest.historySources, historyScopes: initialRequest.historyScopes,
+                         hadAttachments: initialRequest.hadAttachments, rebuildRequest: { try makeRequest() })
             } else if onDevice {
                 let context = AskDeviceTools(tools: tools, exchangeID: exchange.id, uid: exchange.uid)
                 do {
@@ -248,7 +250,11 @@ struct AskService {
             let rewritten = AskCitations.rewrite(result.text, refs: result.refs)
             try db.execute(sql: "DELETE FROM ask_exchange_source WHERE exchange_id=?", arguments: [exchange.id])
             try asks.finishExchange(db, exchangeID: exchange.id, exchangeUID: exchange.uid, answer: rewritten.text, sources: rewritten.sources, engine: engine)
-            try persistHistoryInputs(db, exchangeID: exchange.id, anchors: result.historySources)
+            if result.hostedExchangeID != nil {
+                try Self.persistHistoryInputs(db, exchange: exchange, anchors: result.historySources,
+                                              scopes: result.historyScopes, visibleSourceCount: rewritten.sources.count,
+                                              hadAttachments: result.hadHostedAttachments)
+            }
             let state: String, outcome: AskStore.AttemptOutcome
             switch result.state {
             case .answered: state = "answered"; outcome = .ok
@@ -266,20 +272,19 @@ struct AskService {
     }
     /// Store inherited history spans as exchange inputs (not visible citations), with a count marker so import
     /// deletion that removes segment-linked rows is detected instead of silently making the derivative look safe.
-    static func persistHistoryInputs(_ db: Database, exchangeID: Int64, anchors: [AskStore.Anchor]) throws {
+    static func persistHistoryInputs(_ db: Database, exchange: ExchangeID, anchors: [AskStore.Anchor],
+                                     scopes: HostedAskScopes, visibleSourceCount: Int, hadAttachments: Bool) throws {
         var keys = Set<AnchorKey>()
         let unique = anchors.filter { keys.insert(AnchorKey($0)).inserted }
-        guard !unique.isEmpty else { return }
-        try db.execute(sql: "DELETE FROM ask_exchange_input WHERE exchange_id=? AND kind='context' AND segment_id IS NOT NULL", arguments: [exchangeID])
-        try db.execute(sql: "DELETE FROM ask_exchange_input WHERE exchange_id=? AND kind='question' AND segment_id IS NULL AND person_id IS NULL AND topic_id IS NULL", arguments: [exchangeID])
         for anchor in unique {
             try db.execute(sql: "INSERT INTO ask_exchange_input(exchange_id,kind,start_time,end_time,segment_id) VALUES(?,'context',?,?,?)",
-                           arguments: [exchangeID, anchor.startTime, anchor.endTime, anchor.segmentID])
+                           arguments: [exchange.id, anchor.startTime, anchor.endTime, anchor.segmentID])
         }
-        // Marker: kind='question' with no segment/person/topic and start_time=end_time=expected row count.
-        let count = Int64(unique.count)
-        try db.execute(sql: "INSERT INTO ask_exchange_input(exchange_id,kind,start_time,end_time) VALUES(?,'question',?,?)",
-                       arguments: [exchangeID, count, count])
+        let provenance = HostedAskProvenance(visibleCount: visibleSourceCount, inputCount: unique.count,
+                                            scopes: scopes, hadAttachments: hadAttachments)
+        let encoded = String(decoding: try JSONEncoder().encode(provenance), as: UTF8.self)
+        try db.execute(sql: "INSERT INTO setting(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                       arguments: [HostedAskProvenance.key(exchange.uid), encoded])
     }
     static func keep(_ db: Database, asks: AskStore, exchangeID: Int64, uid: String, text: String, refs: [String: AskStore.Anchor]) throws {
         let rewritten = AskCitations.rewrite(text, refs: refs)

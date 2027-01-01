@@ -16,13 +16,17 @@ struct HostedAskLoop {
 
     func run(exchangeID: Int64, exchangeUID: String, request: AskWireRequest, scope: AskStore.Scope,
              historySources: [AskStore.Anchor] = [],
-             rebuildRequest: (() throws -> (request: AskWireRequest, historySources: [AskStore.Anchor]))? = nil) async -> AskToolLoop.Outcome {
+             historyScopes: HostedAskScopes = .init(),
+             hadAttachments: Bool = false,
+             rebuildRequest: (() throws -> HostedAskRequest)? = nil) async -> AskToolLoop.Outcome {
         var prior: [ProviderToolTurn] = [], state = AskTools.State(), text = "", steps: [AskActivity.Step] = []
         var active: Int64?, activeReceipt: AskToolLoop.Receipt?
         var streaming = false, rounds = 0
         var currentRequest = request
         var historyAnchors: [AskStore.Anchor] = []
         var historyKeys = Set<AnchorKey>()
+        var priorScopes = historyScopes
+        var usedAttachments = hadAttachments
         func addHistoryAnchors(_ sources: [AskStore.Anchor]) {
             for source in sources where historyKeys.insert(AnchorKey(source)).inserted { historyAnchors.append(source) }
         }
@@ -45,10 +49,8 @@ struct HostedAskLoop {
             try AskPrompt(database: database).checkHostedScope(scope, joinedAt: hosted.joinedAt)
             try read { db in
                 let changed = HostedAskFailure(message: "A conversation changed. Your question was stopped.", notice: nil)
-                for id in state.hostedConversations where try !eligibility.includes(db, conversation: id) { throw changed }
-                for run in state.hostedSummaryRuns where try !eligibility.includes(db, ProcessingQueue.recordedInputs(db, run: run)) {
-                    throw changed
-                }
+                let toolScopes = HostedAskScopes(conversations: state.hostedConversations, summaryRuns: state.hostedSummaryRuns)
+                guard try toolScopes.eligible(db, eligibility), try priorScopes.eligible(db, eligibility) else { throw changed }
                 for anchor in state.refs.values {
                     guard try eligibility.safeSpan(db, start: anchor.startTime, end: anchor.endTime, segment: anchor.segmentID) else { throw changed }
                 }
@@ -65,7 +67,11 @@ struct HostedAskLoop {
             if case .answered = value, showOlderNotice {
                 displayed = HostedConversationEligibility.beforeJoinNotice + "\n\n" + text
             } else { displayed = text }
-            return .init(state: value, text: displayed, refs: state.refs, finalAttempt: receipt, hostedExchangeID: hostedExchangeID, historySources: historyAnchors)
+            var scopes = priorScopes
+            scopes.formUnion(.init(conversations: state.hostedConversations, summaryRuns: state.hostedSummaryRuns))
+            return .init(state: value, text: displayed, refs: state.refs, finalAttempt: receipt, hostedExchangeID: hostedExchangeID,
+                         historySources: historyAnchors + Array(state.refs.values), historyScopes: scopes,
+                         hadHostedAttachments: usedAttachments)
         }
         func report(_ phrase: String) async {
             await progress(.init(phrase: phrase, costMicroUSD: 0, hasUnknownCost: false, steps: steps, isStreaming: streaming))
@@ -146,6 +152,8 @@ struct HostedAskLoop {
                     let rebuilt = try rebuildRequest()
                     currentRequest = rebuilt.request
                     addHistoryAnchors(rebuilt.historySources)
+                    priorScopes.formUnion(rebuilt.historyScopes)
+                    usedAttachments = usedAttachments || rebuilt.hadAttachments
                 }
                 let body = try preparedBody()
                 active = try write { db in

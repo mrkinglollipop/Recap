@@ -456,20 +456,25 @@ final class HostedAskTests: XCTestCase {
     func testHostedFollowUpReplaysEarlierQuestionAndEligibleAnswer() async throws {
         let fixture = try AskToolFixture(), server = HostedAskFakeServer()
         server.rounds = [try toolRound("read", try AskTools.json(AskToolFixture.read)),
-                         try textResult("First hosted answer [s1]."), try textResult("Second hosted answer")]
+                         try textResult("First hosted answer [s1]."), try textResult("An answer about the attachment"),
+                         try textResult("Second hosted answer")]
         let service = makeService(fixture, server, try route(try joined(at: 4_500)))
-        let pasted = AskAttachment(name: "old.txt", mimeType: "text/plain", bytes: Data("Old pasted hosted text".utf8))
-        let first = try service.start(question: "First hosted question", scope: .everything, label: "Everything", attachments: [pasted])
+        let first = try service.start(question: "First hosted question", scope: .everything, label: "Everything")
         guard case .answered = await service.run(first, question: "First hosted question", scope: .everything) else {
             return XCTFail("Expected first hosted answer")
         }
-        let firstWire = try userContent(XCTUnwrap(server.putBodies[0]))
-        XCTAssertTrue(firstWire.contains("Old pasted hosted text"))
+        let pasted = AskAttachment(name: "old.txt", mimeType: "text/plain", bytes: Data("Old pasted hosted text".utf8))
+        let attached = try service.start(question: "Read my attachment", scope: .everything, label: "Everything",
+                                         threadID: first.threadID, attachments: [pasted])
+        guard case .answered = await service.run(attached, question: "Read my attachment", scope: .everything) else {
+            return XCTFail("Expected hosted answer for a current attachment")
+        }
+        XCTAssertTrue(try userContent(XCTUnwrap(server.putBodies[2])).contains("Old pasted hosted text"))
         let second = try service.start(question: "Second hosted question", scope: .everything, label: "Everything", threadID: first.threadID)
         guard case .answered = await service.run(second, question: "Second hosted question", scope: .everything) else {
             return XCTFail("Expected second hosted answer")
         }
-        let wire = try userContent(XCTUnwrap(server.putBodies[2]))
+        let wire = try userContent(XCTUnwrap(server.putBodies[3]))
         XCTAssertTrue(wire.contains("First hosted question"), "A prior hosted question in the same chat is replayable")
         XCTAssertTrue(wire.contains("First hosted answer"), "An answer with persisted eligible sources travels with the follow-up")
         XCTAssertTrue(wire.contains("Second hosted question"))

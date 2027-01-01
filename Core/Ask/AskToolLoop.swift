@@ -64,6 +64,8 @@ struct AskToolLoop {
         var hostedExchangeID: UUID? = nil
         /// Inherited hosted history anchors carried by this request, kept for privacy checks without visible citations.
         var historySources: [AskStore.Anchor] = []
+        var historyScopes = HostedAskScopes()
+        var hadHostedAttachments = false
     }
     struct Progress { let phrase: String; let costMicroUSD: Int64; let hasUnknownCost: Bool; var steps: [AskActivity.Step] = []; var isStreaming = false }
     let database: RecapDatabase
