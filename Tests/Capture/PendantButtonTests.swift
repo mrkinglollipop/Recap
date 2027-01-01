@@ -54,7 +54,7 @@ final class PendantButtonTests: XCTestCase {
         let unrelated = tap - 3_600_000
         let left = tap - 10_000
         let right = tap + 10_000
-        try database.queue.write { db in
+        try await database.queue.write { db in
             for start in [unrelated, left, right] {
                 let end = start + 1_000
                 try db.execute(sql: "INSERT INTO segment(start_time,uid) VALUES(?,?)", arguments: [Double(start) / 1000, UUID().uuidString])
@@ -70,12 +70,14 @@ final class PendantButtonTests: XCTestCase {
                                           now: { right + 1_000 }, settings: { .current(defaults: settings) },
                                           markAutomaticTemplateEligible: true)
         try builder.drain()
-        let unrelatedID = try XCTUnwrap(database.queue.read { db in
+        let unrelatedIDValue = try await database.queue.read { db in
             try Int64.fetchOne(db, sql: "SELECT id FROM conversation WHERE start_time=? AND automatic_template_eligible=1", arguments: [unrelated])
-        })
-        XCTAssertEqual(try database.queue.read { db in
+        }
+        let unrelatedID = try XCTUnwrap(unrelatedIDValue)
+        let initialConversations = try await database.queue.read { db in
             try Int64.fetchAll(db, sql: "SELECT start_time FROM conversation WHERE state!='merged' ORDER BY start_time")
-        }, [unrelated, left])
+        }
+        XCTAssertEqual(initialConversations, [unrelated, left])
 
         XCTAssertTrue(settings.set(PendantButtonAction.newConversation.rawValue, forKey: PendantButtonAction.tapKey))
         let committed = expectation(description: "new conversation committed")
@@ -262,7 +264,7 @@ final class PendantButtonTests: XCTestCase {
         button(2, transport: transport)
         XCTAssertEqual(try receiptNames(storage).count, 1)
         XCTAssertFalse(transport.writes.contains { $0.0 == OmiGATT.haptic })
-        let whileHeld = try database.queue.read { db -> (Int, Int) in
+        let whileHeld = try await database.queue.read { db -> (Int, Int) in
             let separations = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM conversation_separation") ?? 0
             let marks = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM bookmark WHERE label='Pendant tap'") ?? 0
             return (separations, marks)
@@ -313,7 +315,7 @@ final class PendantButtonTests: XCTestCase {
         await fulfillment(of: [locked], timeout: 5)
         button(1, transport: transport); clock.advance(300)
         XCTAssertEqual(try receiptNames(storage).count, 1)
-        let before = try database.queue.read { db in
+        let before = try await database.queue.read { db in
             try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM conversation_separation") ?? 0
         }
         XCTAssertEqual(before, 0)
@@ -322,7 +324,7 @@ final class PendantButtonTests: XCTestCase {
         release.signal()
         await fulfillment(of: [settled], timeout: 5)
         XCTAssertEqual(try receiptNames(storage).count, 1)
-        let afterInterrupt = try database.queue.read { db in
+        let afterInterrupt = try await database.queue.read { db in
             try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM conversation_separation") ?? 0
         }
         XCTAssertEqual(afterInterrupt, 0)
@@ -513,7 +515,7 @@ final class PendantButtonTests: XCTestCase {
             let database = storage.database
             try seedLargeLibrary(database, count: count)
             if nearCalendar {
-                try database.queue.write { db in
+                try await database.queue.write { db in
                     try ConversationHints.storeCalendar(db, [
                         ConversationHints.CalendarRecord(id: "evt-large", occurrence: tap - 60_000, title: "Large Sync",
                                                          start: tap - 60_000, end: tap + 60_000, others: 1, attendees: ["Dana"])
@@ -541,8 +543,8 @@ final class PendantButtonTests: XCTestCase {
             transport.emit(.characteristics([OmiGATT.button, OmiGATT.features, OmiGATT.haptic], primary: false))
             var features = Data(); features.appendInteger(UInt32(1 << 5))
             transport.emit(.value(OmiGATT.features, features))
-            let seqBefore = try database.queue.read { try Int64.fetchOne($0, sql: "SELECT value FROM change_seq WHERE id=1") ?? 0 }
-            let untouchedBefore = try database.queue.read { conn in
+            let seqBefore = try await database.queue.read { try Int64.fetchOne($0, sql: "SELECT value FROM change_seq WHERE id=1") ?? 0 }
+            let untouchedBefore = try await database.queue.read { conn in
                 try String.fetchAll(conn, sql: """
                     SELECT quote(id)||'|'||quote(start_time)||'|'||quote(end_time)||'|'||quote(transcript_rev)||'|'||quote(update_hint)
                     FROM conversation WHERE start_time<? ORDER BY start_time,id
@@ -562,8 +564,8 @@ final class PendantButtonTests: XCTestCase {
             }
             await fulfillment(of: [committed], timeout: 10)
             try await waitForReceiptsEmpty(storage)
-            let seqAfter = try database.queue.read { try Int64.fetchOne($0, sql: "SELECT value FROM change_seq WHERE id=1") ?? 0 }
-            let untouchedAfter = try database.queue.read { conn in
+            let seqAfter = try await database.queue.read { try Int64.fetchOne($0, sql: "SELECT value FROM change_seq WHERE id=1") ?? 0 }
+            let untouchedAfter = try await database.queue.read { conn in
                 try String.fetchAll(conn, sql: """
                     SELECT quote(id)||'|'||quote(start_time)||'|'||quote(end_time)||'|'||quote(transcript_rev)||'|'||quote(update_hint)
                     FROM conversation WHERE start_time<? ORDER BY start_time,id
