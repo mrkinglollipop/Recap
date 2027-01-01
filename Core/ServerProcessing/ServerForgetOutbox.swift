@@ -30,7 +30,8 @@ final class ServerForgetOutbox {
 
     /// A recording for which this phone finished transcription. The upload and segment start both
     /// come from the capture header; transcription's sealed cursor covers the recording through
-    /// its last frame. Pending server work or a partial transcription cannot establish that.
+    /// its last frame. A sealed phone recording can still be waiting for its keep-only upload:
+    /// a whole forget must fence that upload too, even before it has an ID.
     static func completedRecordings(_ db: Database, touchedBy ranges: [ForgetRange]) throws -> [Recording] {
         var recordings: [Int64: Recording] = [:]
         for range in ranges where recordings[range.segmentID] == nil {
@@ -40,8 +41,8 @@ final class ServerForgetOutbox {
                 JOIN server_processing sp ON sp.segment_id=s.id
                 WHERE s.id=? AND s.import_id IS NULL AND s.kind='audio'
                   AND p.sealed=1 AND p.consumed_through_ms IS NOT NULL
-                  AND (sp.state IN ('applied','voices_waiting','kept') OR
-                       (sp.state IN ('phone','released') AND (sp.upload_id IS NOT NULL
+                  AND (sp.state IN ('applied','voices_waiting','kept','keep_only','phone') OR
+                       (sp.state='released' AND (sp.upload_id IS NOT NULL
                         OR EXISTS(SELECT 1 FROM hosted_audio_copy h WHERE h.segment_uid=s.uid))))
                   AND EXISTS(SELECT 1 FROM transcript_chunk t WHERE t.segment_id=s.id AND t.start_time<? AND t.end_time>?)
                 """, arguments: [range.segmentID, Double(range.end)/1000, Double(range.start)/1000]),
