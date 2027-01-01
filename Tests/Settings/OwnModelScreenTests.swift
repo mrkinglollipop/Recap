@@ -36,6 +36,15 @@ final class OwnModelScreenTests: XCTestCase {
         }
     }
 
+    @MainActor func testSetupCheckAllowsAutomaticButNotManualOnDeviceOnly() throws {
+        let defaults = try AccountSettings(database: RecapDatabase(path: ":memory:"))
+        XCTAssertTrue(OwnModelSetupScreen.checkAllowed(defaults: defaults))
+        defaults.set(NSNumber(value: 2), forKey: ServerProcessingMode.onDeviceOnlyKey)
+        XCTAssertTrue(OwnModelSetupScreen.checkAllowed(defaults: defaults), "Automatic On-Device Only still allows setup Check")
+        defaults.set(NSNumber(value: 1), forKey: ServerProcessingMode.onDeviceOnlyKey)
+        XCTAssertFalse(OwnModelSetupScreen.checkAllowed(defaults: defaults), "Manual On-Device Only blocks setup Check")
+    }
+
     @MainActor private func inspect(_ screen: AnyView, name: String, action: String, scheme: ColorScheme) async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let size = scene.coordinateSpace.bounds.size

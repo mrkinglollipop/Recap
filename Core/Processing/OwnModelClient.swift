@@ -9,23 +9,47 @@ struct OwnModelDescription: Codable, Equatable, Identifiable, Sendable {
 struct OwnModelClient: Sendable {
     enum Purpose: Sendable { case check, inference }
     typealias Send = @Sendable (URLRequest, OwnModelEndpoint, Purpose) async throws -> (Int, Data)
-    private let send: Send
+    typealias Recheck = @Sendable () throws -> Void
+    typealias Transport = @Sendable (URLRequest, OwnModelEndpoint, Purpose, Recheck?) async throws -> (Int, Data)
+    private let transport: Transport
 
-    init(send: @escaping Send = OwnModelHTTP.send) { self.send = send }
+    init() {
+        self.transport = { request, endpoint, purpose, recheck in
+            try await OwnModelHTTP.transmit(request, endpoint, purpose, recheck: recheck)
+        }
+    }
+
+    init(send: @escaping Send) {
+        self.transport = { request, endpoint, purpose, _ in
+            try await send(request, endpoint, purpose)
+        }
+    }
+
+    static func withTransport(_ transport: @escaping Transport) -> OwnModelClient {
+        OwnModelClient(transport: transport)
+    }
+
+    private init(transport: @escaping Transport) { self.transport = transport }
 
     /// Recheck the selected route and privacy at every request, including native metadata,
-    /// a synthetic warm-up, and each later turn.
+    /// a synthetic warm-up, and each later turn; the HTTP transport runs the same check again
+    /// after a local probe, just before the request is sent.
     func gated(by permitsRequest: @escaping @Sendable () throws -> Bool) -> OwnModelClient {
-        OwnModelClient { request, endpoint, purpose in
-            try Task.checkCancellation()
-            guard try permitsRequest() else { throw CancellationError() }
-            return try await send(request, endpoint, purpose)
+        let inner = transport
+        return OwnModelClient.withTransport { request, endpoint, purpose, recheck in
+            let check: Recheck = {
+                try Task.checkCancellation()
+                guard try permitsRequest() else { throw CancellationError() }
+                try recheck?()
+            }
+            try check()
+            return try await inner(request, endpoint, purpose, check)
         }
     }
 
     func check(_ endpoint: OwnModelEndpoint, key: String?) async throws -> [OwnModelDescription] {
         let request = Self.request(endpoint.url(for: .models), key: key, timeout: 12)
-        let (status, data) = try await send(request, endpoint, .check)
+        let (status, data) = try await transport(request, endpoint, .check, nil)
         if status == 401 || status == 403 { throw OwnModelError.authentication }
         guard status == 200, let list = try? JSONDecoder().decode(ModelList.self, from: data),
               list.object == nil || list.object == "list" else { throw OwnModelError.wrongServer }
@@ -83,7 +107,7 @@ struct OwnModelClient: Sendable {
 
     private func optionalMetadata<T: Decodable>(_ url: URL, _ endpoint: OwnModelEndpoint, _ key: String?) async throws -> T? {
         do {
-            let (status, data) = try await send(Self.request(url, key: key, timeout: 4), endpoint, .check)
+            let (status, data) = try await transport(Self.request(url, key: key, timeout: 4), endpoint, .check, nil)
             let decoder = JSONDecoder()
             if T.self == LMStudioList.self { decoder.keyDecodingStrategy = .convertFromSnakeCase }
             return status == 200 ? try? decoder.decode(T.self, from: data) : nil
@@ -159,7 +183,7 @@ struct OwnModelClient: Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         guard let encoded = try? JSONSerialization.data(withJSONObject: body) else { throw OwnModelError.invalidReply }
         request.httpBody = encoded
-        let (status, data) = try await send(request, endpoint, .inference)
+        let (status, data) = try await transport(request, endpoint, .inference, nil)
         guard status == 200 else { throw Self.rejection(status, data: data, tools: body["tools"] != nil) }
         guard let reply = try? JSONDecoder().decode(ChatCompletion.self, from: data),
               var choice = reply.choices.first else { throw OwnModelError.invalidReply }

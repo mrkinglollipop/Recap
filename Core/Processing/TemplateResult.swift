@@ -477,7 +477,12 @@ actor TemplateResultService {
         request.provider = ProcessingProvider(rawValue: settings.provider)
         if personal {
             request.personalSummaryGate = { [database] in
-                try database.queue.read { try !RuleProcessingIntervals.conversation($0, id: conversationID).isKeptPrivate }
+                try database.queue.read { db in
+                    guard try !RuleProcessingIntervals.conversation(db, id: conversationID).isKeptPrivate else { return false }
+                    guard let current = try Self.input(db, database: database, conversationID: conversationID,
+                                                       outline: template.outline, hosted: hosted) else { return false }
+                    return current.text == input.text
+                }
             }
         }
         let accountEffort = ProcessingEffort(rawValue: settings.effort)
