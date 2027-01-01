@@ -226,22 +226,21 @@ final class OwnModelRunMigrationTests: XCTestCase {
         let build17 = root.appendingPathComponent("build17-restore-source.sqlite").path
         let snapshot = root.appendingPathComponent("build17-restore-snapshot.sqlite")
         let old = try RecapDatabase(path: build17, stopAfter: Self.cutoff)
-        var before: DataSnapshot?
-        try old.queue.write { db in
+        let before = try old.ownModelSyncWrite { db -> DataSnapshot in
             XCTAssertEqual(try String.fetchOne(db, sql: "SELECT identifier FROM grdb_migrations ORDER BY rowid DESC LIMIT 1"), Self.cutoff)
             try seedLibrary(db, conversations: 4, linesPerConversation: 2)
             try db.execute(sql: """
                 INSERT INTO profile(id,uid,display_name,color,created_at,account_id,account_key_id,account_key_check,key_id,audio_store,archive_state_a4,writer_lost_at)
                 VALUES(1,?,'Mark','Cyan',0,'account',?,?,?,'icloud','old-phone-state',9)
                 """, arguments: [f.master.profileID, f.key.keyID, f.master.keyCheck, f.key.ordinal])
-            before = try dataSnapshot(db)
+            return try dataSnapshot(db)
         }
         try old.queue.close()
 
         var configuration = Configuration()
         configuration.foreignKeysEnabled = false
         let damaged = try DatabaseQueue(path: build17, configuration: configuration)
-        try damaged.write { db in
+        try damaged.ownModelSyncWrite { db in
             try db.execute(sql: "INSERT INTO audio_offload(segment_id,audio_path,sha256,freed_at) VALUES(99999,'legacy-missing','',0)")
         }
         let snapshotCopy = try DatabaseQueue(path: snapshot.path, configuration: configuration)
@@ -255,21 +254,22 @@ final class OwnModelRunMigrationTests: XCTestCase {
         f.remote.objects[name] = try ArchiveCrypto.seal(Data(contentsOf: compressed), objectKey: name, masterKey: f.master)
 
         await f.restore()
-        XCTAssertEqual(f.driver.phase, .readyToReopen, f.driver.failure ?? "")
-        XCTAssertEqual(try f.live.restoreRead { try Int.fetchOne($0, sql: "SELECT count(*) FROM profile") }, 0,
+        guard f.driver.phase == .readyToReopen, FileManager.default.fileExists(atPath: f.driver.staged.path) else {
+            return XCTFail("restore did not stage the snapshot: \(f.driver.failure ?? "unknown failure")")
+        }
+        XCTAssertEqual(try f.live.ownModelSyncRead { try Int.fetchOne($0, sql: "SELECT count(*) FROM profile") }, 0,
                        "the snapshot must finish migrating while staged, before cutover")
-        let expected = try XCTUnwrap(before)
 
         var inspection = Configuration(); inspection.readonly = true
         let staged = try DatabaseQueue(path: f.driver.staged.path, configuration: inspection)
-        try staged.read { db in try assertRestoredRunGraph(db, expected: expected) }
+        try staged.ownModelSyncRead { db in try assertRestoredRunGraph(db, expected: before) }
         try staged.close()
 
         try f.live.queue.close()
         XCTAssertTrue(try ArchiveRestoreCutover.apply(root: f.root, session: f.session, now: 1_800_000_000_000))
         let restored = try RecapDatabase(path: f.root.appendingPathComponent("recap.sqlite").path)
         defer { try? restored.queue.close() }
-        try restored.queue.read { db in try assertRestoredRunGraph(db, expected: expected) }
+        try restored.ownModelSyncRead { db in try assertRestoredRunGraph(db, expected: before) }
     }
 
     /// The scoped check used by own-model-run-provider tolerates violations that already existed
@@ -551,4 +551,14 @@ final class OwnModelRunMigrationTests: XCTestCase {
             FROM nums
             """)
     }
+}
+
+private extension RecapDatabase {
+    func ownModelSyncRead<T>(_ body: (Database) throws -> T) throws -> T { try queue.read(body) }
+    func ownModelSyncWrite<T>(_ body: (Database) throws -> T) throws -> T { try queue.write(body) }
+}
+
+private extension DatabaseQueue {
+    func ownModelSyncRead<T>(_ body: (Database) throws -> T) throws -> T { try read(body) }
+    func ownModelSyncWrite<T>(_ body: (Database) throws -> T) throws -> T { try write(body) }
 }
