@@ -220,6 +220,15 @@ actor HostedRecapRuntime {
         let onDeviceOnly = self.onDeviceOnly
         let queue = self.queue
         let joinedAfter = currentMembership()?.joinedAt
+        // Legacy stored bodies may contain now-ineligible topics or relationships. A paid request
+        // keeps its ID for lookup, but its old context must not be resent or used to apply a recap.
+        func hasCurrentContext(_ job: HostedStoredJob) -> Bool {
+            guard let joinedAfter, job.kind == .recap, job.target.key.hasPrefix("extract:") else { return true }
+            guard let body = job.body else { return false }
+            return (try? queue.store.database.queue.read { db in
+                try ProcessingQueue.hostedContextEligible(db, envelope: body, joinedAfter: joinedAfter)
+            }) ?? false
+        }
         var remote = HostedJobClient(configuration: configuration, http: http) { job in
             // Recheck the privacy switch before every hosted network call, including a lost-reply recovery PUT.
             guard !onDeviceOnly(), let membership = (try? membershipStore.read()) ?? nil else { return nil }
@@ -231,25 +240,10 @@ actor HostedRecapRuntime {
                   current.active, current.joinedAt == joinedAfter, current.origin == job.scope.origin,
                   current.session.accountID == job.scope.accountID else { return false }
             guard try queue.hostedNeed(forHostedID: job.id, joinedAfter: joinedAfter)?.need == .needed else { return false }
-            return !onDeviceOnly() && (try? membershipStore.read()) == current
-        }
-        // A stored body built before hosted context filters existed may still carry old topic labels or
-        // contact relationships. Check it against current eligibility; when it cannot be verified, fail
-        // closed without a PUT (an already attempted job is still looked up under its same ID).
-        let contextEligible: Bool
-        if let joinedAfter, stored.kind == .recap, stored.target.key.hasPrefix("extract:") {
-            if let body = stored.body {
-                contextEligible = (try? queue.store.database.queue.read { db in
-                    try ProcessingQueue.hostedContextEligible(db, envelope: body, joinedAfter: joinedAfter)
-                }) ?? false
-            } else {
-                contextEligible = false
-            }
-        } else {
-            contextEligible = true
+            return hasCurrentContext(job) && !onDeviceOnly() && (try? membershipStore.read()) == current
         }
         let collector = HostedJobCollector(store: jobStore, remote: remote)
-        return try await collector.advance(id: stored.id, scope: scope, now: now(), allowSubmit: allowSubmit && contextEligible, need: { _ in
+        return try await collector.advance(id: stored.id, scope: scope, now: now(), allowSubmit: allowSubmit && hasCurrentContext(stored), need: { _ in
             guard let state = try? queue.hostedNeed(forHostedID: stored.id, joinedAfter: joinedAfter) else { return .obsolete }
             switch state.need {
             case .needed: return .needed
@@ -262,6 +256,7 @@ actor HostedRecapRuntime {
             case .alreadyApplied: return .applied
             case .obsolete: return .discarded
             case .needed:
+                guard hasCurrentContext(job) else { return .discarded }
                 let outcome = try queue.receiveHosted(generation: state.generation, hostedID: job.id, parts: parts)
                 return outcome == .applied ? .applied : .discarded
             }
