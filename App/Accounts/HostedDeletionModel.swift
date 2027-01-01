@@ -35,14 +35,31 @@ import AuthenticationServices
         self.http = http; self.now = now; self.newReceipt = newReceipt; self.membershipChanged = membershipChanged
     }
 
+    func enrollmentSaved() {
+        if case .deleted = phase { phase = .idle }
+    }
+
     private var nowMs: Int64 { Int64(now().timeIntervalSince1970 * 1000) }
 
     /// On opening or relaunching, follow a saved receipt with its secret before any further PUT is considered.
     func refresh() async {
         guard !busy else { return }
         busy = true; defer { busy = false }
-        guard let record = try? receipts.read() else { hasStoredReceipt = false; return }
+        guard let record = try? receipts.read() else {
+            hasStoredReceipt = false
+            if let deleted = try? membershipStore.deletedEnrollment() { phase = .deleted(finishedAt: deleted.finishedAt) }
+            else if case .deleted = phase { phase = .idle }
+            return
+        }
         hasStoredReceipt = true
+        // A crash after the atomic membership replacement may leave the now-unneeded receipt behind.
+        if let deleted = try? membershipStore.deletedEnrollment(), deleted.origin == record.origin,
+           deleted.accountID == record.accountID {
+            try? receipts.remove()
+            hasStoredReceipt = (try? receipts.read()) != nil
+            phase = .deleted(finishedAt: deleted.finishedAt)
+            return
+        }
         // Once erasure may have been submitted, stop treating hosted work as active on this iPhone.
         try? membershipStore.leave(); membershipChanged()
         guard let membership = try? membershipStore.read(), membership.session.accountID == record.accountID,
@@ -160,13 +177,17 @@ import AuthenticationServices
         case .deleting:
             phase = .deleting
         case .deleted:
-            phase = .deleted(finishedAt: status.finishedAtMs ?? nowMs)
-            try? receipts.remove(); hasStoredReceipt = false
-            if let membership = try? membershipStore.read(), membership.origin == record.origin,
+            let finishedAt = status.finishedAtMs ?? nowMs
+            if let membership = try membershipStore.read(), membership.origin == record.origin,
                membership.session.accountID == record.accountID {
-                // Only the hosted record goes. The ordinary account session, library and keys stay.
-                try? membershipStore.remove(); membershipChanged()
+                // Replace the hosted bearer with the original binding; ordinary account and library stay.
+                try membershipStore.recordDeletion(HostedCloudDeletedEnrollment(
+                    origin: record.origin, accountID: record.accountID, finishedAt: finishedAt))
+                membershipChanged()
             }
+            try receipts.remove()
+            hasStoredReceipt = false
+            phase = .deleted(finishedAt: finishedAt)
         }
     }
 }

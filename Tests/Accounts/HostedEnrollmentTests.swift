@@ -10,11 +10,16 @@ import XCTest
     var overviews: [String] = []
     var claims: [String] = []
     var proofs: [AppleProofBody] = []
+    var bodies: [AppleSignInBody] = []
+    var ended: [String] = []
+    var beforeSignInReply: (() async throws -> Void)?
     func nonce() async throws -> AppleNonce { AppleNonce(nonce: "fixture-raw-nonce", expiresAt: 9_999_999_999_999) }
     func signIn(_ body: AppleSignInBody) async throws -> AppleSignInReply {
-        AppleSignInReply(token: "fixture-session", accountId: "fixture-account", created: created)
+        bodies.append(body)
+        try await beforeSignInReply?()
+        return AppleSignInReply(token: "fixture-session", accountId: "fixture-account", created: created)
     }
-    func endSession(token: String) async throws {}
+    func endSession(token: String) async throws { ended.append(token) }
     func overview(token: String) async throws -> AccountOverview {
         overviews.append(token)
         return AccountOverview(accountId: "fixture-account", writer: writer,
@@ -299,7 +304,8 @@ import XCTest
                                             defaults: UserDefaults(suiteName: "hosted-" + UUID().uuidString)!,
                                             hostedMembership: HostedCloudMembershipStore(items: f.items),
                                             hostedTransport: { _ in relaunchedHosted })
-        _ = try await relaunched.joinHosted(code: "Fixture-Code", anchor: UIWindow(), configuration: configuration)
+        await relaunched.signIn(anchor: UIWindow())
+        XCTAssertEqual(relaunched.session?.issuingOrigin, configuration.origin)
         let reopenedHosted = FakeAccountTransport()
         let reopened = AccountCoordinator(database: f.db, sessions: AccountSessionStore(items: f.items),
                                           profileKeys: KeychainStore(secItems: f.items), transport: f.remote, apple: f.apple,
@@ -339,6 +345,149 @@ import XCTest
         XCTAssertNil(try memberships.read(), "Authentication does not re-enroll in hosted processing.")
     }
 
+    func testNewInvitationLinkAfterHostedDeletionKeepsTheOriginalProfileAndLibrary() async throws {
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
+        let f = try Fixture()
+        let original = try await deleteHostedEnrollment(f, configuration)
+        let store = HostedCloudMembershipStore(items: f.items)
+        let cloud = HostedCloudModel(configuration: configuration, store: store, account: f.model)
+        let url = try XCTUnwrap(HostedInvitationLink.link(for: "Fresh-Code"))
+        XCTAssertTrue(HostedInvitationLink.open(url, cloud: cloud))
+        let request = try XCTUnwrap(cloud.linkRequest)
+        let review = try XCTUnwrap(cloud.invitation(initialCode: request.code))
+        XCTAssertTrue(review.eligible)
+        f.clock.date = Date(timeIntervalSince1970: 3)
+        f.hosted.created = false
+        try await review.redeem(request.code, UIWindow())
+        let renewed = try XCTUnwrap(store.read())
+        XCTAssertTrue(renewed.active)
+        XCTAssertEqual(renewed.origin, original.origin)
+        XCTAssertEqual(renewed.session.accountID, original.session.accountID)
+        XCTAssertEqual(renewed.joinedAt, 3000)
+        XCTAssertNil(renewed.authorizedSession(configuration: configuration, startedAt: 2000, isPrivate: false, onDeviceOnly: false))
+        XCTAssertEqual(f.hosted.bodies.last?.inviteCode, "Fresh-Code")
+        XCTAssertEqual(f.hosted.bodies.last?.expectedAccountId, original.session.accountID)
+        let library = try await f.db.queue.read { db in
+            [try String.fetchOne(db, sql: "SELECT display_name FROM profile") ?? "",
+             try String.fetchOne(db, sql: "SELECT CAST(id AS TEXT) FROM conversation") ?? ""]
+        }
+        XCTAssertEqual(library, ["Fixture Name", "41"])
+    }
+
+    func testReplacementInvitationResumesUnfinishedProfileOnlyWhenTheServerHasNoBackup() async throws {
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
+        let nonce = #"{"nonce":"fixture-raw-nonce","expiresAt":9999999999999}"#
+        let overview = #"{"accountId":"fixture-account","writer":true,"deletion":{},"events":[]}"#
+        for objectCount in [0, 1] {
+            let f = try Fixture()
+            let first = try await f.model.joinHosted(code: "Old-Code", anchor: UIWindow(), configuration: configuration)
+            try await completeHostedDeletion(f, first)
+            let http = FakeAccountHTTP()
+            http.responses = [
+                (200, nonce), (200, #"{"token":"fixture-retry","accountId":"fixture-account","created":false}"#),
+                (200, overview), (200, #"{"keys":[],"objects":[{"keyId":"fixture","count":\#(objectCount)}]}"#)
+            ]
+            let hosted = RecapAccountTransport(baseURL: configuration.origin, http: http)
+            let reopened = AccountCoordinator(database: f.db, sessions: AccountSessionStore(items: f.items),
+                profileKeys: KeychainStore(secItems: f.items), transport: f.remote, apple: f.apple,
+                defaults: UserDefaults(suiteName: UUID().uuidString)!, hostedMembership: HostedCloudMembershipStore(items: f.items),
+                hostedTransport: { _ in hosted })
+            _ = try await reopened.joinHosted(code: "Fresh-Code", anchor: UIWindow(), configuration: configuration)
+            XCTAssertEqual(reopened.step, objectCount == 0 ? .profileDetails : .restoreRequired)
+            XCTAssertEqual(http.requests.last?.url?.path, "/v1/me/keys")
+        }
+    }
+
+    func testNewInvitationAfterDeletionRejectsAnAccountThatDoesNotMatchTheSavedSetup() async throws {
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
+        let f = try Fixture()
+        let original = try await deleteHostedEnrollment(f, configuration)
+        f.hosted.accountID = "other-account"
+        do {
+            _ = try await f.model.joinHosted(code: "Fresh-Code", anchor: UIWindow(), configuration: configuration)
+            XCTFail("The other account must not be installed.")
+        } catch let failure as HostedCloudJoinFailure {
+            XCTAssertEqual(failure, .differentAccount)
+        }
+        XCTAssertEqual(f.hosted.bodies.count, 2)
+        XCTAssertEqual(f.model.session, original.session)
+        XCTAssertNil(try HostedCloudMembershipStore(items: f.items).read())
+    }
+
+    func testNewInvitationAfterDeletionRefusesADifferentServerBeforeApple() async throws {
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
+        let f = try Fixture()
+        let original = try await deleteHostedEnrollment(f, configuration)
+        var other = info
+        other["RecapHostedURL"] = "https://other.example.com"
+        try await assertInvitationRefused(f, XCTUnwrap(HostedCloudConfiguration(info: other)), original: original)
+    }
+
+    func testNewInvitationAfterDeletionRefusesAnOwnServerConnectedInBetween() async throws {
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
+        let f = try Fixture()
+        let original = try await deleteHostedEnrollment(f, configuration)
+        let ownChoice = RecapServerChoiceStore(items: f.items)
+        try ownChoice.save("own.example.com")
+        try await assertInvitationRefused(f, configuration, original: original)
+        XCTAssertEqual(try ownChoice.read(), "own.example.com")
+    }
+
+    func testNewInvitationDoesNotReplaceAnOwnServerConnectedDuringTheRequest() async throws {
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
+        let f = try Fixture()
+        let original = try await deleteHostedEnrollment(f, configuration)
+        let choice = RecapServerChoiceStore(items: f.items)
+        f.hosted.created = false
+        f.hosted.beforeReply = { try? choice.save("own.example.com") }
+        do {
+            _ = try await f.model.joinHosted(code: "Fresh-Code", anchor: UIWindow(), configuration: configuration)
+            XCTFail("The new own-server choice must not be replaced.")
+        } catch let failure as HostedCloudJoinFailure {
+            XCTAssertEqual(failure, .existingSetup)
+        }
+        XCTAssertEqual(try choice.read(), "own.example.com")
+        XCTAssertEqual(try AccountSessionStore(items: f.items).read(), original.session)
+        XCTAssertNil(try HostedCloudMembershipStore(items: f.items).read())
+    }
+
+    private func assertInvitationRefused(_ f: Fixture, _ config: HostedCloudConfiguration,
+                                         original: HostedCloudMembership) async throws {
+        do {
+            _ = try await f.model.joinHosted(code: "Fresh-Code", anchor: UIWindow(), configuration: config)
+            XCTFail("The existing setup must stay in place.")
+        } catch let failure as HostedCloudJoinFailure {
+            XCTAssertEqual(failure, .existingSetup)
+        }
+        XCTAssertEqual(f.apple.authorizations, 1)
+        XCTAssertEqual(f.model.session, original.session)
+        XCTAssertNil(try HostedCloudMembershipStore(items: f.items).read())
+    }
+
+    private func deleteHostedEnrollment(_ f: Fixture, _ configuration: HostedCloudConfiguration) async throws -> HostedCloudMembership {
+        f.clock.date = Date(timeIntervalSince1970: 1)
+        let original = try await f.model.joinHosted(code: "Old-Code", anchor: UIWindow(), configuration: configuration)
+        try await f.db.queue.write { db in
+            try db.execute(sql: "INSERT INTO profile(id,uid,display_name,color,created_at,account_id,upload_on_cellular) VALUES(1,'uid','Fixture Name','Cyan',1,'fixture-account',1)")
+            try db.execute(sql: "INSERT INTO conversation(id,start_time,end_time,day,state) VALUES(41,1900,2000,'1970-01-01','closed')")
+        }
+        try await completeHostedDeletion(f, original)
+        return original
+    }
+
+    private func completeHostedDeletion(_ f: Fixture, _ original: HostedCloudMembership) async throws {
+        let store = HostedCloudMembershipStore(items: f.items)
+        let receipts = HostedDeletionReceiptStore(items: f.items)
+        try receipts.save(HostedDeletionReceipt(secret: String(repeating: "R", count: 43), origin: original.origin,
+                                                accountID: original.session.accountID, firstSubmittedAt: 1))
+        let http = HostedDeletionHTTP()
+        http.replies = [.response(200, "application/json", #"{"state":"deleted","finished_at_ms":2}"#)]
+        let deletion = HostedDeletionModel(membershipStore: store, receipts: receipts, apple: f.apple, http: http)
+        await deletion.refresh()
+        XCTAssertNil(try store.read())
+        XCTAssertNil(try receipts.read())
+    }
+
     func testLegacyHostedSessionSignsOutAtMembershipOrigin() async throws {
         let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
         let items = FakeArchiveSecItems()
@@ -363,6 +512,7 @@ import XCTest
         let remote = FakeAccountTransport()
         let hosted: FakeAccountTransport
         let apple = FakeAccountApple()
+        let clock = RejoinClock()
         let model: AccountCoordinator
         init(hosted: FakeAccountTransport? = nil) throws {
             db = try RecapDatabase(path: ":memory:")
@@ -371,7 +521,8 @@ import XCTest
             self.hosted = hostedRemote
             model = AccountCoordinator(database: db, sessions: AccountSessionStore(items: items), profileKeys: KeychainStore(secItems: items),
                                        transport: remote, apple: apple, defaults: defaults, hostedMembership: HostedCloudMembershipStore(items: items),
-                                       hostedTransport: { _ in hostedRemote })
+                                       hostedTransport: { _ in hostedRemote }, serverChoice: { [clock] in clock.serverChoice },
+                                       now: { [clock] in clock.date })
         }
     }
 }

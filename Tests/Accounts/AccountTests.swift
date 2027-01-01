@@ -64,7 +64,7 @@ final class AccountTests: XCTestCase {
             let store = AccountSessionStore(items: items)
             if let session { try store.save(session) }
             model = AccountCoordinator(database: db, sessions: store, profileKeys: KeychainStore(secItems: items),
-                transport: remote, apple: apple, defaults: defaults)
+                transport: remote, apple: apple, defaults: defaults, hostedMembership: HostedCloudMembershipStore(items: items))
         }
     }
     private let saved = AccountSession(token: "fixture-saved", accountID: "fixture-account", appleUser: "fixture-sub", created: false)

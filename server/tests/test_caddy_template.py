@@ -58,3 +58,9 @@ def test_compose_takes_the_server_identity_only_from_recap_env():
     worker = (ROOT / 'deploy' / 'start-worker.sh').read_text()
     code = '\n'.join(line for line in worker.splitlines() if not line.lstrip().startswith('#'))
     assert 'RECAP_PUBLIC_URL' in code and not re.search(r'https://recap\.[a-z]', code)
+
+
+def test_caddy_template_forwards_the_hosted_invite_page():
+    raw = TEMPLATE.read_text()
+    assert 'handle /cloud/invite {' in raw
+    assert raw.index('handle /cloud/invite') < raw.index('handle {' + chr(10) + chr(9) + chr(9) + 'respond 404')
