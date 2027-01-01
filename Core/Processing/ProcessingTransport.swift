@@ -622,7 +622,7 @@ actor ProcessingTransport {
             let client = client.gated {
                 guard !admission.isClosed, !isOnDeviceOnly(), ownModel.id == profile.id,
                       try !queue.isKeptPrivate(job) else { return false }
-                return try queue.job(id: job.id)?.desired == true
+                return try queue.isSendSourceCurrent(job.id)
             }
             guard !Task.isCancelled, !admission.isClosed, !isOnDeviceOnly(), ownModel.id == profile.id else { return }
             let model: OwnModelDescription

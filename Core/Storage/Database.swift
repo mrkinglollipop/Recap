@@ -1353,17 +1353,26 @@ final class RecapDatabase {
         }
         // Keep personal-model runs distinct from Apple, paid, and hosted work. Extend the run
         // provider constraint the way GPT1 and GEM1 did, without changing any row or reference.
-        migrator.registerMigration("own-model-run-provider", foreignKeyChecks: .deferred) { db in
+        // GRDB's .deferred mode would run a global foreign_key_check for this rebuild and abort on
+        // unrelated legacy damage (for example an orphan audio_offload row). Call this only after
+        // every earlier migration is registered: GRDB keeps those modes, and only migrations
+        // registered after this line become unchecked. Replace this migration's check with a
+        // before/after comparison that tolerates existing violations but still throws on any new
+        // one. The Ask migration below remains explicitly .immediate.
+        migrator = migrator.disablingDeferredForeignKeyChecks()
+        migrator.registerMigration("own-model-run-provider") { db in
             let objects = try String.fetchAll(db, sql: "SELECT sql FROM sqlite_master WHERE tbl_name='run' AND type IN ('index','trigger') AND sql IS NOT NULL ORDER BY type,name")
             guard let sql = try String.fetchOne(db, sql: "SELECT sql FROM sqlite_master WHERE type='table' AND name='run'"),
                   let open = sql.firstIndex(of: "(") else { throw DatabaseError(message: "Own model: run table definition not found") }
             guard !sql.contains("'own_model'") else { return }
+            let existingViolations = try Self.foreignKeyViolations(db)
             let expanded = ("CREATE TABLE own_model_run" + sql[open...])
                 .replacingOccurrences(of: "'google',", with: "'google','own_model',")
             guard expanded.contains("'own_model'") else { throw DatabaseError(message: "Own model: run provider constraint not found") }
             try db.execute(sql: expanded)
             try db.execute(sql: "INSERT INTO own_model_run SELECT * FROM run; DROP TABLE run; ALTER TABLE own_model_run RENAME TO run")
             for object in objects { try db.execute(sql: object) }
+            try Self.checkNoNewForeignKeyViolations(db, since: existingViolations)
         }
         // Like hosted, a personal destination is marked separately; engine remains 'cloud'.
         // The UUID identifies a configuration, never an address, model name or credential.
@@ -1917,5 +1926,33 @@ private enum DeleteCheckpointOwners {
 extension RecapDatabase {
     fileprivate func registerForDeleteCheckpoints() {
         try? queue.writeWithoutTransaction { DeleteCheckpointOwners.register($0, owner: self) }
+    }
+
+    /// Typed `PRAGMA foreign_key_check` rows. The main schema currently has no WITHOUT ROWID
+    /// tables; if one is added, SQLite reports NULL for its rowid on every row, so this identity
+    /// distinguishes it from integer rowids but cannot tell rows of that table apart.
+    struct ForeignKeyViolation: Hashable {
+        let table: String
+        let rowid: DatabaseValue
+        let parent: String
+        let fkid: Int64
+    }
+
+    static func foreignKeyViolations(_ db: Database) throws -> Set<ForeignKeyViolation> {
+        Set(try Row.fetchAll(db, sql: "PRAGMA foreign_key_check").map { row in
+            ForeignKeyViolation(table: row["table"] as String,
+                rowid: row["rowid"] as DatabaseValue,
+                parent: row["parent"] as String,
+                fkid: row["fkid"] as Int64)
+        })
+    }
+
+    static func checkNoNewForeignKeyViolations(_ db: Database, since existing: Set<ForeignKeyViolation>) throws {
+        let introduced = try foreignKeyViolations(db).subtracting(existing)
+        guard introduced.isEmpty else {
+            let tables = Set(introduced.map { "\($0.table) -> \($0.parent)" }).sorted().joined(separator: ", ")
+            throw DatabaseError(resultCode: .SQLITE_CONSTRAINT,
+                message: "Own model: migration introduced foreign key violations: \(tables)")
+        }
     }
 }

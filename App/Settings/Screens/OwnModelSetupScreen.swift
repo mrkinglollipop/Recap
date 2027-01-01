@@ -29,6 +29,11 @@ struct OwnModelSetupScreen: View {
 
     private let disclosure = "Recap sends text for recaps and Ask to the address you enter. Your model receives text, not recordings."
 
+    /// A manual On-Device Only choice blocks setup; the automatic startup setting does not.
+    nonisolated static func checkAllowed(defaults: AccountSettings) -> Bool {
+        !defaults.bool(forKey: ServerProcessingMode.onDeviceOnlyKey) || ProviderSettings.isAutomatic(defaults)
+    }
+
     var body: some View {
         List { RecapRows { content } }
             .recapGroupedList()
@@ -215,10 +220,12 @@ struct OwnModelSetupScreen: View {
             let checkedKey = if !typed.isEmpty { try ProviderKeyValidation.normalized(typed) }
                 else if reuseKey, saved?.endpoint.base == endpoint.base { saved?.key }
                 else { nil as String? }
-            let models = try await client.check(endpoint, key: checkedKey)
+            let defaults = provider.defaults
+            let models = try await client.gated { Self.checkAllowed(defaults: defaults) }.check(endpoint, key: checkedKey)
             try Task.checkCancellation()
             stage = .models(endpoint, checkedKey, models)
         } catch is CancellationError {
+            if !Task.isCancelled, case .checking = stage { stage = .address }
             return
         } catch let error as OwnModelError {
             guard !Task.isCancelled else { return }

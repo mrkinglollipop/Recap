@@ -420,7 +420,12 @@ actor TemplateIdeaDrafter {
         request.outputCap = 400
         request.provider = ProcessingProvider(rawValue: settings.provider)
         if personal {
-            request.personalSummaryGate = { [database] in try database.queue.read(OwnModelSummaryRouter.privateIntervals) == intervals }
+            request.personalSummaryGate = { [database] in
+                try database.queue.read { db in
+                    guard try OwnModelSummaryRouter.privateIntervals(db) == intervals else { return false }
+                    return try makeInput(db, nil) == Data(input.utf8)
+                }
+            }
         }
         request.effort = .low
         let snapshot = ProviderModel.storedSnapshot(model: model, defaults: defaults)

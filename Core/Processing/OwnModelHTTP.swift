@@ -8,10 +8,19 @@ enum OwnModelHTTP {
                         newRequest request: URLRequest) async -> URLRequest? { nil }
     }
 
+    typealias Probe = @Sendable (URL, TimeInterval) async throws -> String
+    typealias Sender = @Sendable (URLRequest) async throws -> (Data, URLResponse)
+
     static let send: OwnModelClient.Send = { original, endpoint, purpose in
+        try await transmit(original, endpoint, purpose)
+    }
+
+    static func transmit(_ original: URLRequest, _ endpoint: OwnModelEndpoint, _ purpose: OwnModelClient.Purpose,
+                         recheck: OwnModelClient.Recheck? = nil,
+                         probe: Probe = OwnModelHTTP.probe, sender: Sender? = nil) async throws -> (Int, Data) {
         var request = original
         if endpoint.isPrivate, let url = original.url {
-            let address = try await probe(url, seconds: purpose == .check ? min(original.timeoutInterval, 12) : 5)
+            let address = try await probe(url, purpose == .check ? min(original.timeoutInterval, 12) : 5)
             if url.scheme == "http" && endpoint.isLocalName {
                 // A local-looking DNS name isn't enough. Pin the cleartext request to the
                 // address that was checked, so another resolution can't send it elsewhere.
@@ -22,15 +31,25 @@ enum OwnModelHTTP {
                 request.url = pinned
             }
         }
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.httpCookieStorage = nil
-        configuration.urlCredentialStorage = nil
-        configuration.urlCache = nil
-        configuration.timeoutIntervalForResource = request.timeoutInterval
-        configuration.waitsForConnectivity = false
-        let session = URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
+        // The probe can wait for Local Network permission or an answer. Check cancellation and
+        // the caller's gate again immediately before the request starts.
+        try Task.checkCancellation()
+        try recheck?()
         do {
+            if let sender {
+                let (data, response) = try await sender(request)
+                guard let http = response as? HTTPURLResponse else { throw OwnModelError.wrongServer }
+                guard !(300..<400).contains(http.statusCode) else { return (http.statusCode, Data()) }
+                return (http.statusCode, data)
+            }
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.httpCookieStorage = nil
+            configuration.urlCredentialStorage = nil
+            configuration.urlCache = nil
+            configuration.timeoutIntervalForResource = request.timeoutInterval
+            configuration.waitsForConnectivity = false
+            let session = URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
+            defer { session.invalidateAndCancel() }
             let (bytes, response) = try await session.bytes(for: request)
             guard let http = response as? HTTPURLResponse else { throw OwnModelError.wrongServer }
             guard !(300..<400).contains(http.statusCode) else { return (http.statusCode, Data()) }
@@ -60,7 +79,7 @@ enum OwnModelHTTP {
 
     /// Network.framework reports Local Network denial explicitly. URLSession can surface the same
     /// refusal as ordinary "offline". Wait briefly on Check so the system prompt can be answered.
-    private static func probe(_ url: URL, seconds: TimeInterval) async throws -> String {
+    static func probe(_ url: URL, seconds: TimeInterval) async throws -> String {
         guard let name = url.host(percentEncoded: false),
               let port = NWEndpoint.Port(rawValue: UInt16(url.port ?? (url.scheme == "https" ? 443 : 80))) else {
             throw OwnModelError.invalidAddress

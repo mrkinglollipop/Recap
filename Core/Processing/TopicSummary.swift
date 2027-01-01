@@ -151,6 +151,16 @@ actor TopicSummaryService {
         return (data, older, !summaries.isEmpty)
     }
 
+    private static func personalInput(_ db: Database, topic: Int64, title: String) throws -> Data {
+        let summaries = try Row.fetchAll(db, sql: """
+            SELECT c.id,CASE WHEN json_valid(s.body) THEN json_extract(s.body,'$.title') END AS title,CASE WHEN json_valid(s.body) THEN json_extract(s.body,'$.gist') END AS gist
+            FROM conversation_thread ct JOIN conversation c ON c.id=ct.conversation_id
+            LEFT JOIN summary s ON s.scope='conversation' AND s.scope_key=CAST(c.id AS TEXT)
+            WHERE ct.thread_id=? AND c.state!='merged' AND c.ambient=0 ORDER BY c.id
+            """, arguments: [topic]).map { ["id": String($0["id"] as Int64), "title": ($0["title"] as String?) ?? "", "summary": ($0["gist"] as String?) ?? ""] }
+        return try JSONSerialization.data(withJSONObject: ["topic": title, "conversations": summaries], options: [.sortedKeys])
+    }
+
     @discardableResult func regenerate(topic: Int64, automatic: Bool = false) async throws -> Bool {
         guard !defaults.bool(forKey: "processing.onDeviceOnly") else { throw Failure.disabled }
         try Task.checkCancellation()
@@ -183,13 +193,7 @@ actor TopicSummaryService {
                 }
                 (data, omittedOlder) = (built.0, built.1)
             } else {
-                let summaries = try Row.fetchAll(db, sql: """
-                SELECT c.id,CASE WHEN json_valid(s.body) THEN json_extract(s.body,'$.title') END AS title,CASE WHEN json_valid(s.body) THEN json_extract(s.body,'$.gist') END AS gist
-                FROM conversation_thread ct JOIN conversation c ON c.id=ct.conversation_id
-                LEFT JOIN summary s ON s.scope='conversation' AND s.scope_key=CAST(c.id AS TEXT)
-                WHERE ct.thread_id=? AND c.state!='merged' AND c.ambient=0 ORDER BY c.id
-                """, arguments: [topic]).map { ["id": String($0["id"] as Int64), "title": ($0["title"] as String?) ?? "", "summary": ($0["gist"] as String?) ?? ""] }
-                data = try JSONSerialization.data(withJSONObject: ["topic": row["title"] as String, "conversations": summaries], options: [.sortedKeys])
+                data = try Self.personalInput(db, topic: topic, title: row["title"] as String)
                 omittedOlder = false
             }
             let fingerprint = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
@@ -234,7 +238,14 @@ actor TopicSummaryService {
         request.provider = ProcessingProvider(rawValue: settings.provider)
         request.effort = ProcessingEffort(rawValue: settings.effort)
         if personal {
-            request.personalSummaryGate = { [database] in try database.queue.read { try !RuleProcessingIntervals.topicIsPrivate($0, id: topic) } }
+            request.personalSummaryGate = { [database, input] in
+                try database.queue.read { db in
+                    guard try !RuleProcessingIntervals.topicIsPrivate(db, id: topic) else { return false }
+                    guard let row = try Row.fetchOne(db, sql: "SELECT title FROM thread WHERE id=?", arguments: [topic]),
+                          let title: String = row["title"] else { return false }
+                    return try Self.personalInput(db, topic: topic, title: title) == Data(input.utf8)
+                }
+            }
         }
         let snapshot = ProviderModel.storedSnapshot(model: settings.model, defaults: defaults)
         request.supportedParameters = snapshot?.supportedParameters ?? []

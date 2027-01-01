@@ -531,6 +531,15 @@ final class ProcessingQueue {
     func isKeptPrivate(_ job: Job) throws -> Bool {
         try store.database.queue.read { try isKeptPrivate($0, job) }
     }
+    /// A personal rollup whose source changed after prepare (for example during a local HTTP
+    /// probe) must not send that body. Before prepare, normal queue checks govern the stored body.
+    func isSendSourceCurrent(_ jobID: Int64) throws -> Bool {
+        try store.database.queue.read { db in
+            guard let job = try Self.job(db, id: jobID), job.desired else { return false }
+            guard job.state == "sending", job.kind == "day" || job.kind == "week" else { return true }
+            return try !isObsolete(db, job)
+        }
+    }
     /// A live call writing a conversation's first recap (`ServerFirstRecapReference.isEligible`).
     func isLiveFirstRecap(_ job: Job) throws -> Bool {
         guard job.route == "live" else { return false }
