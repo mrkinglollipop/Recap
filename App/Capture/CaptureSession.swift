@@ -439,7 +439,10 @@ final class CaptureSession: ObservableObject {
         parkConnect()
         restIfDue()
     }
-    deinit { lifecycle.forEach { NotificationCenter.default.removeObserver($0) } }
+    deinit {
+        persistence.cancelPendingButtonActions()
+        lifecycle.forEach { NotificationCenter.default.removeObserver($0) }
+    }
     var fps: Int {
         let now = scheduler.now
         return liveFrameTimes.lazy.filter { now >= $0 && now - $0 < 1_000 }.count
@@ -540,25 +543,63 @@ final class CaptureSession: ObservableObject {
             return false
         }
     }
+    private var nextButtonAction = 0
+    private var nextButtonFeedback = 0
+    private var completedButtonActions: [Int: () -> Void] = [:]
+
     private func performButtonAction(_ action: PendantButtonAction, at time: UInt64, event: Int32) {
         guard connected else { return }
-        do {
-            var succeeded = true
-            switch action {
-            case .bookmark:
-                try persistence.bookmark(at: time)
-                log("bookmark", "Pendant button")
-            case .pauseResume:
-                rules?.check(scheduler.now)
-                suppressPauseHaptic = true
-                succeeded = pauses?.openPause(at: scheduler.now) != nil ? resume(source: .control) : pause(source: .control)
-                suppressPauseHaptic = false
-            case .newConversation: try persistence.newConversation(at: time)
-            case .nothing: break
+        let sequence = nextButtonAction
+        nextButtonAction += 1
+        let connection = connectionGeneration
+        let finish: (Result<Bool, Error>) -> Void = { [weak self] result in
+            guard let self else { return }
+            self.completedButtonActions[sequence] = { [weak self] in
+                self?.finishButtonAction(action, at: time, event: event, connection: connection, result: result)
             }
+            while let completed = self.completedButtonActions.removeValue(forKey: self.nextButtonFeedback) {
+                self.nextButtonFeedback += 1
+                completed()
+            }
+        }
+        switch action {
+        case .bookmark:
+            persistence.enqueuePendantBookmark(at: time) { finish($0.map { true }) }
+        case .pauseResume:
+            rules?.check(scheduler.now)
+            suppressPauseHaptic = true
+            let succeeded = pauses?.openPause(at: scheduler.now) != nil ? resume(source: .control) : pause(source: .control)
+            suppressPauseHaptic = false
+            finish(.success(succeeded))
+        case .newConversation:
+            persistence.enqueueNewConversation(at: time) { finish($0.map { true }) }
+        case .nothing:
+            finish(.success(true))
+        }
+    }
+
+    private func finishButtonAction(_ action: PendantButtonAction, at time: UInt64, event: Int32, connection: Int,
+                                    result: Result<Bool, Error>) {
+        switch result {
+        case .success(let succeeded):
+            if succeeded, action == .bookmark { log("bookmark", "Pendant button") }
             log("pendant_button", "event \(event) action \(action.rawValue) at \(time) \(succeeded ? "ok" : "failed")")
-            if succeeded { playHaptic(event == 2 ? [1, 1] : [1], enabledKey: "pendant.haptic.button", defaultOn: true) }
-        } catch { log("capture_error", "Pendant button \(action.rawValue) failed: \(error)") }
+            if succeeded, connected, connectionGeneration == connection {
+                playHaptic(event == 2 ? [1, 1] : [1], enabledKey: "pendant.haptic.button", defaultOn: true)
+            }
+        case .failure(let error):
+            if error is CancellationError { return }
+            if action == .newConversation { warning = "Couldn’t start a new conversation yet" }
+            log("capture_error", "Pendant button \(action.rawValue) failed: \(error)")
+            log("pendant_button", "event \(event) action \(action.rawValue) at \(time) failed")
+        }
+    }
+
+    private func recoverButtonActions() {
+        persistence.recoverNewConversations { [weak self] error in
+            self?.warning = "Couldn’t start a new conversation yet"
+            self?.log("capture_error", "Pending conversation boundary failed: \(error)")
+        }
     }
     /// The sheet clears an old message when it appears.
     func clearPauseOutcome() { if pauseOutcome != nil { pauseOutcome = nil } }
@@ -671,6 +712,7 @@ final class CaptureSession: ObservableObject {
         let identifier = preferences.string(forKey: key) ?? "recap.capture.\(UUID().uuidString)"
         preferences.set(identifier, forKey: key)
         transport.start(restorationIdentifier: identifier)
+        recoverButtonActions()
     }
     func select(_ identifier: UUID) {
         guard !connected && !connectOutstanding else { return }
@@ -697,6 +739,7 @@ final class CaptureSession: ObservableObject {
     }
     /// The app came to the foreground: the recovery chance in `resume()`, plus a fresh battery level while connected.
     func becameActive() {
+        defer { recoverButtonActions() }
         // Rule boundaries the app slept through land first, at their own times, as in `receive`.
         rules?.check(scheduler.now)
         // R131: then raise the open pause's high-water mark, as `receive` does, so a status read that skipped it stays covered.
@@ -718,6 +761,7 @@ final class CaptureSession: ObservableObject {
         resume()
     }
     func forget() {
+        persistence.cancelPendingButtonActions()
         pairRetryPending = false
         restingSince = nil; saveRest()
         intent = false; preferences.set(false, forKey: "capture.intent"); preferences.removeObject(forKey: "capture.device")
