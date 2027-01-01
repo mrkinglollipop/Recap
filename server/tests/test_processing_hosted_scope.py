@@ -2,7 +2,7 @@
 
 The marker X-Recap-Processing-Scope: hosted opts a request into the isolated hosted scope. Upload, feed,
 results, release and forgets must refuse when the account has no hosted scope instead of falling into
-ordinary processing data. Marked forget affects only the hosted scope; unmarked behavior stays as before.
+ordinary processing data. Ordinary requests never reach hosted storage, including for enrolled accounts.
 """
 import hashlib
 import json
@@ -159,7 +159,7 @@ def test_marked_upload_feed_result_and_release_stay_in_hosted_scope(env):
     feed = client.get('/v1/processing/jobs', headers=mheaders(a)).json()['jobs']
     assert {j['job_id'] for j in feed} == {hosted_job}
     unmarked_feed = client.get('/v1/processing/jobs', headers=headers(a)).json()['jobs']
-    assert {ordinary_job, hosted_job} <= {j['job_id'] for j in unmarked_feed}
+    assert {j['job_id'] for j in unmarked_feed} == {ordinary_job}
 
     # Results and releases marked hosted ignore ordinary jobs and still address hosted ones.
     assert client.get(f'/v1/processing/jobs/{ordinary_job}/result', headers=mheaders(a)).json() == {'error': 'not-found'}
@@ -169,6 +169,8 @@ def test_marked_upload_feed_result_and_release_stay_in_hosted_scope(env):
     finish_job(h, scope, hosted_job, seg)
     result = client.get(f'/v1/processing/jobs/{hosted_job}/result', headers=mheaders(a))
     assert result.status_code == 200 and result.json()['job_id'] == hosted_job
+    assert client.get(f'/v1/processing/jobs/{hosted_job}/result', headers=headers(a)).status_code == 404
+    assert client.get(f'/v1/processing/jobs/{ordinary_job}/result', headers=headers(a)).status_code == 200
     queued = marked_upload(client, a, uid(), opuslog(3000, seed=2))
     released = client.post(f'/v1/processing/jobs/{queued["job"]["job_id"]}/release', json={'reason': 'failed'},
                            headers=mheaders(a))
@@ -211,7 +213,7 @@ def test_marked_forget_affects_only_hosted_scope_and_replay_is_idempotent(env):
                   (a.account_id, seg)) == [(1,)]
 
 
-def test_unmarked_forget_still_applies_to_ordinary_and_hosted_scopes(env):
+def test_unmarked_forget_affects_only_ordinary_scope(env):
     h, client, a = env
     seg, data = uid(), opuslog(3000)
     upload(client, a, seg, data)
@@ -223,11 +225,35 @@ def test_unmarked_forget_still_applies_to_ordinary_and_hosted_scopes(env):
     answer = client.post('/v1/processing/forgets', json=forget, headers=headers(a))
     assert answer.status_code == 200, answer.text
     assert answer.json()['forgets'] == [{'forget_id': 'fr-both', 'state': 'done'}]
-    for account in (a.account_id, scope):
-        assert h.rows('SELECT count(*) FROM processing_segment WHERE account_id=? AND segment_uid=?',
-                      (account, seg)) == [(0,)]
-        assert h.rows('SELECT state FROM processing_forget WHERE account_id=? AND forget_id=?',
-                      (account, 'fr-both')) == [('done',)]
+    assert h.rows('SELECT account_id FROM processing_segment WHERE segment_uid=?', (seg,)) == [(scope,)]
+    assert h.rows('SELECT account_id,state FROM processing_forget WHERE forget_id=?', ('fr-both',)) == [
+        (a.account_id, 'done')]
+
+
+def test_unmarked_upload_after_enrollment_stays_ordinary(env):
+    h, client, a = env
+    enrolled(h, a)
+    seg, data = uid(), opuslog(3000)
+    answer = upload(client, a, seg, data)
+    assert scope_of(h, a) is None
+    assert h.rows('SELECT account_id FROM processing_segment WHERE segment_uid=?', (seg,)) == [(a.account_id,)]
+    assert {j['job_id'] for j in client.get('/v1/processing/jobs', headers=headers(a)).json()['jobs']} == {
+        answer['job']['job_id']}
+    assert client.get('/v1/processing/jobs', headers=mheaders(a)).json()['jobs'] == []
+
+
+def test_opening_hosted_storage_does_not_copy_ordinary_forget_receipts(env):
+    h, client, a = env
+    seg, data = uid(), opuslog(3000)
+    upload(client, a, seg, data)
+    forget = {'forgets': [{'forget_id': 'fr-ordinary', 'segment_uid': seg,
+                           'start_ms': T_START, 'end_ms': T_START + 600_000}]}
+    assert client.post('/v1/processing/forgets', json=forget, headers=headers(a)).json()['forgets'] == [
+        {'forget_id': 'fr-ordinary', 'state': 'done'}]
+    enrolled(h, a)
+    marked_upload(client, a, seg, data)
+    assert h.rows('SELECT account_id FROM processing_forget WHERE forget_id=?', ('fr-ordinary',)) == [(a.account_id,)]
+    assert h.rows('SELECT account_id FROM processing_segment WHERE segment_uid=?', (seg,)) == [(scope_of(h, a),)]
 
 
 def test_marked_routes_keep_the_existing_writer_guard(env):
@@ -315,14 +341,11 @@ def test_marked_duplicate_begin_and_complete_summaries_carry_error_and_pause(env
     job = duplicate.json()['segment']['jobs'][0]
     assert job['error'] == 'quota-exceeded'
     assert job['hosted_pause'] == {'error': 'quota-exceeded', 'reset_at_ms': reset}
-    # Unmarked callers keep the old summary shape.
+    # Unmarked callers cannot complete a hosted upload; their own summaries keep the old shape.
     plain = client.post(base(seg) + f'/uploads/{meta["upload_id"]}/complete', json={}, headers=headers(a))
-    assert plain.status_code == 200
-    assert 'error' not in plain.json()['job'] and 'hosted_pause' not in plain.json()['job']
-    plain = client.post(base(seg) + '/uploads', json=meta, headers=headers(a))
-    assert plain.status_code == 200
-    plain_job = plain.json()['segment']['jobs'][0]
-    assert 'error' not in plain_job and 'hosted_pause' not in plain_job
+    assert plain.status_code == 404
+    ordinary = upload(client, a, seg, data)
+    assert 'error' not in ordinary['job'] and 'hosted_pause' not in ordinary['job']
 
     # A terminal too-long failure is reported by error and has no pause descriptor.
     with db.transaction(h.config.database_path) as conn:
@@ -409,3 +432,23 @@ def test_marked_hosted_audio_round_trip_without_provider(tmp_path):
         assert erased.status_code == 200, erased.text
         assert erased.json()['forgets'][0]['state'] == 'done'
         assert world.audio(scope, seg) is None
+
+
+def test_voiceprint_requests_cannot_read_or_delete_other_scope(env):
+    from test_processing_voices import document, enrollment, pcm, put, put_audio, sample, vector
+
+    h, client, a = env
+    enrolled(h, a)
+    audio = pcm()
+    for scope_headers, revision, person in (({}, 1, '12'), (MARK, 2, '13')):
+        assert put_audio(client, a, 'same', audio, **scope_headers).status_code == 200
+        doc = document([sample('1', vector(0), enrollment=enrollment('same', audio))],
+                       revision=revision, person=person)
+        assert put(client, a, '7', doc, **scope_headers).status_code == 200
+    url = '/v1/processing/voices'
+    assert client.get(url, headers=headers(a)).json()['profiles'] == [{'profile_key': '7', 'revision': 1}]
+    assert client.get(url, headers=mheaders(a)).json()['profiles'] == [{'profile_key': '7', 'revision': 2}]
+    assert client.delete(url + '/profiles/7', headers=headers(a)).json() == {
+        'server_time_ms': h.clock.now_ms(), 'deleted': True}
+    assert client.get(url, headers=mheaders(a)).json()['profiles'] == [{'profile_key': '7', 'revision': 2}]
+    assert h.rows('SELECT account_id FROM processing_enrollment') == [(scope_of(h, a),)]

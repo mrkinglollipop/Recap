@@ -395,3 +395,33 @@ def test_stream_deadline_returns_send_unconfirmed_while_upstream_read_stalls(hos
             assert not done and frames[-1] == {'error': 'send-unconfirmed'}
     finally:
         release.set()
+
+
+def test_release_unsent_refunds_ask_round_without_charge_and_preserves_sent_hold(hosted):
+    from recap_server import hosted_ask, hosted_meter
+
+    h = hosted()
+    owner = _enroll(h)
+    exchange = _exchange()
+    sent_id, unsent_id = str(uuid.uuid4()), str(uuid.uuid4())
+    now = h.clock.now_ms()
+    with db.transaction(h.config.database_path) as conn:
+        hosted_meter.reserve_parts(conn, h.config, owner.account_id, 'ask', exchange, units=1,
+                                   costs={0: 300, 1: 400}, now_ms=now)
+        conn.execute("INSERT INTO hosted_ask_exchange(account_id,id,admitted_at,expires_at,state) "
+                     "VALUES (?,?,?,?,'active')", (owner.account_id, exchange, now, now + DAY_MS))
+        conn.execute('INSERT INTO hosted_job_charge(id,ceiling,deadline) VALUES (?,?,?)',
+                     (sent_id, 300, now + hosted_ask.SEND_MS))
+        conn.execute('INSERT INTO hosted_job_charge(id,ceiling,deadline) VALUES (?,?,?)',
+                     (unsent_id, 400, now - 1))
+        conn.execute("INSERT INTO hosted_ask_round(account_id,exchange_id,round,digest,state,send_id,sent_at,created_at) "
+                     "VALUES (?,?,0,?,'sending',?,?,?)", (owner.account_id, exchange, 'a' * 64, sent_id, now, now))
+        conn.execute("INSERT INTO hosted_ask_round(account_id,exchange_id,round,digest,state,send_id,created_at) "
+                     "VALUES (?,?,1,?,'sending',?,?)", (owner.account_id, exchange, 'b' * 64, unsent_id, now))
+    hosted_jobs.sweep(h.app.state.context)
+    assert h.rows('SELECT id FROM hosted_job_charge ORDER BY id') == [(sent_id,)]
+    with db.transaction(h.config.database_path) as conn:
+        hosted_ask.release_unsent(conn, owner.account_id)
+    assert h.rows('SELECT part,cost_microusd FROM hosted_spend_reservation ORDER BY part') == [(0, None), (1, 0)]
+    assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(0, 300)]
+    assert h.rows('SELECT id FROM hosted_job_charge') == [(sent_id,)]

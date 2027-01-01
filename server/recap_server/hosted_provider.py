@@ -90,7 +90,10 @@ class Upstream:
             return {}
         hosts = list(self.providers)
         return {'provider': {'order': hosts, 'only': hosts, 'allow_fallbacks': False,
-                             'zdr': True, 'data_collection': 'deny'}}
+                             'zdr': True, 'data_collection': 'deny', 'require_parameters': True,
+                             # max_price is USD per million tokens; configured rates are microusd per million.
+                             'max_price': {'prompt': self.input_rate / 1_000_000,
+                                           'completion': self.output_rate / 1_000_000}}}
 
 
 def configured(config):
@@ -99,7 +102,7 @@ def configured(config):
         url = urlsplit(config.hosted_endpoint)
         port = url.port
         providers = config.hosted_providers
-        host = url.hostname or ''
+        host = (url.hostname or '').removesuffix('.')
         openrouter = host == 'openrouter.ai' or host.endswith('.openrouter.ai')
         if (url.scheme != 'https' or not host or url.username is not None or url.password is not None
                 or port not in (None, 443) or url.query or url.fragment or
@@ -114,7 +117,7 @@ def configured(config):
                 not isinstance(providers, tuple) or len(providers) > HOSTED_PROVIDERS_MAX or
                 any(not isinstance(provider, str) or not HOSTED_PROVIDER_SLUG.fullmatch(provider)
                     for provider in providers) or len(set(providers)) != len(providers) or
-                (openrouter and not providers)):
+                (openrouter and (not providers or any(not provider.endswith('/us') for provider in providers)))):
             return None
         key = config.hosted_key_file.read_text(encoding='ascii').strip()
         if not re.fullmatch(r'[!-~]{8,2048}', key):
@@ -715,8 +718,13 @@ def _queued_stream_reply(stream):
 
 
 def _upstream_body(upstream, body, *, kind):
-    payload = {'model': upstream.model, 'reasoning_effort': upstream.effort(kind), 'stream': True,
-               'stream_options': {'include_usage': True}, **json.loads(body)}
+    if upstream.openrouter:
+        # These endpoints advertise OpenRouter's reasoning parameter, and OpenRouter includes usage
+        # automatically. Do not ask require_parameters to match the legacy/direct request fields.
+        options = {'reasoning': {'effort': upstream.effort(kind)}}
+    else:
+        options = {'reasoning_effort': upstream.effort(kind), 'stream_options': {'include_usage': True}}
+    payload = {'model': upstream.model, 'stream': True, **options, **json.loads(body)}
     payload.update(upstream.provider_routing())
     return encode(payload)
 

@@ -26,7 +26,7 @@ def admit_job(conn, config, account_id, job_id, units_ms, now_ms, *, cloud=False
     """
     owner = hosted_invites.owner_for_storage(conn, account_id)
     if owner is None:
-        return None  # ordinary self-hosted processing is unchanged for unenrolled accounts
+        return None  # ordinary processing is unchanged even when its owner is enrolled
     if type(units_ms) is not int or units_ms <= 0:
         return None
     duration = units_ms if dispatched_ms is None else dispatched_ms
@@ -48,9 +48,7 @@ def admit_job(conn, config, account_id, job_id, units_ms, now_ms, *, cloud=False
         if not use_cloud:
             if not config.hosted_enabled:
                 return {'error': 'hosted-disabled', 'reset_at_ms': None}
-            spent, held = conn.execute(
-                'SELECT spent_microusd,reserved_microusd FROM hosted_spend_total WHERE one=1').fetchone()
-            if spent + held >= config.hosted_budget_microusd:
+            if hosted_meter.spending_paused(conn, config):
                 return {'error': 'spending-paused', 'reset_at_ms': None}
             return None
         part = conn.execute("SELECT coalesce(max(part), -1) + 1 FROM hosted_spend_reservation "
