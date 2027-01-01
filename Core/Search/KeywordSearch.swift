@@ -403,7 +403,7 @@ enum SearchPresentation {
         var parts = [group.timeKnown ? "\(ConversationGrouping.dayHeading(date, now: now)) · \(date.formatted(date: .omitted, time: .shortened))" : "Time unknown"]
         if group.showsLength { parts.append(DayLine.length(duration: group.length)) }
         if let place = group.placeName, !place.isEmpty { parts.append(place) }
-        if group.kind == .importFile { parts.append("Added from a file") }
+        if group.kind == .importFile { parts.append("Imported") }
         return parts.joined(separator: " · ")
     }
     /// A line's time on its card: the clock time, or the offset into an import whose time is unknown.

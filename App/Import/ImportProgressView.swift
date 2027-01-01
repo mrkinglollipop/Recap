@@ -4,7 +4,7 @@ struct ImportFlowView: View {
     @ObservedObject var model: ImportsModel
     @Environment(\.dynamicTypeSize) private var typeSize
     var body: some View {
-        if model.screen == .check { ImportCheckView(model: model) }
+        if model.shownScreen == .check { ImportCheckView(model: model) }
         else { progress }
     }
     @ViewBuilder private var progress: some View {
@@ -20,7 +20,7 @@ struct ImportProgressView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Spacer(minLength: 0)
-            switch model.screen {
+            switch model.shownScreen {
             case .getting:
                 Text("Getting the file").font(.title2.bold())
                 ProgressView()
@@ -60,9 +60,11 @@ struct ImportProgressView: View {
             case .deleteFailed:
                 result(title: "Couldn't delete", symbol: "exclamationmark.triangle", text: model.failure)
                 Button { model.close() } label: { Text("Done").frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent)
-            default:
+            case .failed:
                 result(title: "Didn't finish", symbol: "exclamationmark.triangle", text: model.failure)
                 Button { model.close() } label: { Text("Done").frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent)
+            case .check, .none:
+                EmptyView()
             }
             Spacer(minLength: 0)
         }.frame(maxWidth: 440).frame(maxWidth: .infinity)
