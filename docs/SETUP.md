@@ -458,7 +458,7 @@ git pull
 git rev-parse HEAD
 ```
 
-Note the new full 40-character commit. Build it without stopping the current server:
+Note the new full 40-character commit, then:
 
 ```sh
 dc() { docker compose -p recap -f deploy/compose.yaml --env-file /etc/recap/recap.env "$@"; }
@@ -467,21 +467,16 @@ sqlite3 /srv/recap/recap-server.sqlite ".backup '/root/recap-before-NEWRELEASE.s
 sqlite3 /root/recap-before-NEWRELEASE.sqlite 'PRAGMA integrity_check; PRAGMA foreign_key_check;'
 ```
 
-The integrity check must print `ok`, with no foreign-key violations. Rehearse any migration on a copy and check whether the previous release opens the migrated database before proceeding.
-
-Temporarily block **new** connections to Recap at the proxy or its upstream listener without closing existing connections. Let all existing requests finish, including uploads and downloads. Do not stop the API while an upload or database write is in flight; if it cannot drain, reopen ingress and postpone the update. Let any workers that use the same database finish their current jobs and stop them before migrating.
-
-Then stop the API:
+Continue only if the backup prints `ok` with no foreign-key violations. Let active uploads and worker jobs finish. Stop any running workers that share the database before migrating.
 
 ```sh
-dc stop --timeout 90 service
+dc stop service
+# Continue only after a clean stop. Exit 137 means Docker forced the stop.
 docker inspect -f '{{.State.ExitCode}}' recap-service-1
-dc logs --tail 30 service
+dc logs --tail 20 service
 ```
 
-Confirm the current stop logged `Application shutdown complete`, and that Docker did not force-kill the container (exit 137). If shutdown was not clean, restart the previous image and reopen ingress without migrating.
-
-Only after a clean stop:
+Once the current stop has logged `Application shutdown complete`:
 
 ```sh
 chmod 0600 /etc/recap/recap.env
@@ -489,10 +484,8 @@ sed -i 's/^RECAP_RELEASE=.*/RECAP_RELEASE=NEWRELEASE/' /etc/recap/recap.env
 chmod 0400 /etc/recap/recap.env
 dc run --rm --no-deps service migrate
 dc up -d --no-deps service
-dc exec -T service python -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8850/v1/health", timeout=3).close()'
+sleep 20; curl -fsS http://127.0.0.1:8850/v1/health
 ```
-
-Reopen ingress after that health check succeeds, and confirm health over the public URL.
 
 If you use transcription and speaker labels on the server, rebuild and restart the voice worker at the new commit too:
 
@@ -504,7 +497,7 @@ It builds `recap-worker:NEWRELEASE` from the updated checkout and restarts the w
 
 If the template `deploy/recap.caddy.template` changed in the update, repeat step 3.9.
 
-To go back to the previous version, use the same drain steps. If you verified that the previous release can open the migrated database, select the previous commit and image with `RECAP_RELEASE` and run `dc up -d service`. Restore the previous worker if you changed it. If the schemas are incompatible, do not install an older database over live data as a routine rollback: that would discard writes since the backup. Keep the database and WAL intact and use a verified recovery plan.
+To go back, select the previous commit and image with `RECAP_RELEASE` only if you verified that release can open the current database. If the schemas are incompatible, preserve the database and WAL and use a verified recovery plan. Copying an older backup over live data would discard writes since the backup.
 
 ### Update the app
 
