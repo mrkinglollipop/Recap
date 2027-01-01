@@ -70,7 +70,10 @@ final class ConversationGroupingTests: XCTestCase {
     func testCardAccessibilityIncludesImportAndPendingOrEmptyStatus() {
         let pending = RecapConversation(id: "import-a", startMilliseconds: 0, endMilliseconds: 1000, lines: [], importID: 1, timeKnown: false)
         var empty = pending; empty.allSealed = true
-        XCTAssertTrue(pending.accessibilityLabel.contains("Added from a file"))
+        XCTAssertEqual(pending.importLabel, "Imported")
+        var fromClaude = pending; fromClaude.fromClaude = true
+        XCTAssertEqual(fromClaude.importLabel, "From Claude")
+        XCTAssertTrue(pending.accessibilityLabel.contains("Imported"))
         XCTAssertTrue(pending.accessibilityLabel.contains("Transcribing"))
         XCTAssertTrue(empty.accessibilityLabel.contains("No speech found"))
         XCTAssertFalse(empty.accessibilityLabel.contains("Transcribing"))

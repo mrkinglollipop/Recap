@@ -512,7 +512,7 @@ final class KeywordSearchTests: XCTestCase {
         try f.importChunk("Wild boar sighting", f.t(30), importID: importID, segment: 80)
         let group = try XCTUnwrap(f.search.ownerSearch("boar").groups.first)
         XCTAssertFalse(group.timeKnown); XCTAssertFalse(group.showsLength)
-        XCTAssertEqual(SearchPresentation.meta(for: group), "Time unknown · Added from a file")
+        XCTAssertEqual(SearchPresentation.meta(for: group), "Time unknown · Imported")
         XCTAssertEqual(SearchPresentation.lineTime(group.hits[0], in: group), "0:30")
     }
 }

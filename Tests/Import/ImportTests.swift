@@ -685,15 +685,29 @@ final class ImportTests: XCTestCase {
         XCTAssertEqual(ImportDateText.day(now.addingTimeInterval(-86400), now: now, calendar: calendar, locale: locale), "Yesterday")
         XCTAssertTrue(ImportDateText.day(calendar.date(byAdding: .year, value: -1, to: date)!, now: now, calendar: calendar, locale: locale).contains("2025"))
     }
-    @MainActor func testFix1PickerOpeningPreservesOptionalAndFoundEvidence() {
-        for state in ["check-no-date", "check-found", "check-time-cleared"] {
-            let model = ImportsModel.fixture(state), original = model.evidence
-            model.togglePicker(); XCTAssertEqual(model.evidence, original)
-            model.togglePicker(); XCTAssertEqual(model.evidence, original)
-            model.togglePicker(); model.chooseTime(model.pickerDraft)
-            XCTAssertEqual(model.evidence?.source, "owner")
-            model.clearTime(); XCTAssertNil(model.evidence); XCTAssertTrue(model.canAdd)
+    @MainActor func testPickerOpeningChoosesTheShownTimeAndClearTimeReturnsToUnknown() {
+        // With no date, the date and time the picker shows on opening are already the chosen ones.
+        for state in ["check-no-date", "check-time-cleared"] {
+            let model = ImportsModel.fixture(state)
+            XCTAssertNil(model.evidence)
+            model.togglePicker()
+            XCTAssertTrue(model.pickerOpen)
+            let chosen = model.evidence
+            XCTAssertEqual(chosen?.source, "owner")
+            XCTAssertEqual(chosen?.start, model.pickerDraft)
+            model.togglePicker(); XCTAssertFalse(model.pickerOpen); XCTAssertEqual(model.evidence, chosen)
+            model.togglePicker(); XCTAssertEqual(model.evidence?.start, chosen?.start)
+            model.clearTime()
+            XCTAssertNil(model.evidence); XCTAssertFalse(model.pickerOpen); XCTAssertTrue(model.canAdd)
         }
+        // A date found in the file stays as found when the picker opens.
+        let found = ImportsModel.fixture("check-found"), original = found.evidence
+        XCTAssertNotNil(original)
+        found.togglePicker()
+        XCTAssertTrue(found.pickerOpen)
+        XCTAssertEqual(found.evidence, original)
+        XCTAssertEqual(found.pickerDraft, original?.start)
+        found.clearTime(); XCTAssertNil(found.evidence); XCTAssertTrue(found.canAdd)
     }
     func testFix1ImportReplacementOutboxLeavesClosedPendantRevisionAndSummaryUntouched() throws {
         let f = try ImportFixture(), store = ProcessingStore(database: f.storage.database)
