@@ -825,12 +825,14 @@ final class ProcessingQueue {
         }
     }
     private static func hasCalendarLine(_ body: Data) -> Bool {
+        // CALU2: an ALL-DAY line is calendar context too.
+        func calendar(_ text: String) -> Bool { text.contains("\nCALENDAR:") || text.contains("\nALL-DAY:") }
         guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return false }
+        // OwnModelRecapWire carries the whole rendered user input in a top-level string.
+        if let input = object["input"] as? String { return calendar(input) }
         let messages = (object["input"] as? [[String: Any]]) ?? (object["messages"] as? [[String: Any]]) ?? []
         return messages.contains { message in
             guard message["role"] as? String == "user" else { return false }
-            // CALU2: an ALL-DAY line is calendar context too.
-            func calendar(_ text: String) -> Bool { text.contains("\nCALENDAR:") || text.contains("\nALL-DAY:") }
             if let text = message["content"] as? String { return calendar(text) }
             // CTXI2: with photos the content is image blocks then the text.
             let blocks = message["content"] as? [[String: Any]] ?? []
