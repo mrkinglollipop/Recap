@@ -242,6 +242,20 @@ def test_unmarked_upload_after_enrollment_stays_ordinary(env):
     assert client.get('/v1/processing/jobs', headers=mheaders(a)).json()['jobs'] == []
 
 
+def test_opening_hosted_storage_does_not_copy_ordinary_forget_receipts(env):
+    h, client, a = env
+    seg, data = uid(), opuslog(3000)
+    upload(client, a, seg, data)
+    forget = {'forgets': [{'forget_id': 'fr-ordinary', 'segment_uid': seg,
+                           'start_ms': T_START, 'end_ms': T_START + 600_000}]}
+    assert client.post('/v1/processing/forgets', json=forget, headers=headers(a)).json()['forgets'] == [
+        {'forget_id': 'fr-ordinary', 'state': 'done'}]
+    enrolled(h, a)
+    marked_upload(client, a, seg, data)
+    assert h.rows('SELECT account_id FROM processing_forget WHERE forget_id=?', ('fr-ordinary',)) == [(a.account_id,)]
+    assert h.rows('SELECT account_id FROM processing_segment WHERE segment_uid=?', (seg,)) == [(scope_of(h, a),)]
+
+
 def test_marked_routes_keep_the_existing_writer_guard(env):
     h, client, a = env
     enrolled(h, a)

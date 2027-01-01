@@ -129,6 +129,7 @@ def _account(ctx, conn, request, *, writer=True):
 
 
 def processing_account(conn, account, request, *, now_ms):
+    """Resolve one storage scope for an authenticated account, never a fallback between them."""
     if not _hosted(request):
         return account
     from .. import hosted_delete

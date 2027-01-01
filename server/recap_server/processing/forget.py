@@ -25,11 +25,12 @@ import hashlib
 import importlib
 import json
 import logging
+import re
 import struct
 
 from .. import hosted_invites
 from ..errors import conflict, invalid
-from . import keys, queue
+from . import keys, queue, relay
 from . import store as stores
 
 LOG = logging.getLogger(__name__)
@@ -209,6 +210,9 @@ def apply(conn, config, account_id, forget, *, now_ms, remote=None):
         conn.execute("INSERT INTO processing_forget(account_id, forget_id, segment_uid, start_ms, end_ms, whole, state, "
                      "received_at) VALUES (?, ?, ?, ?, ?, 0, 'pending', ?)",
                      (account_id, forget_id, segment_uid, start, end, now_ms))
+        # Fence queued and claimed relay work in the tombstone transaction, even if rewriting must wait.
+        if hosted_invites.owner_for_storage(conn, account_id) is not None:
+            relay.purge_tasks(conn, account_id, segment_uid=segment_uid)
     elif tuple(row) != (segment_uid, start, end):
         raise conflict()
     # The tombstone is kept whatever happens below: one segment's cleanup failure never rolls back the request's other
@@ -289,24 +293,77 @@ def _queue_chunk(conn, account_id, file, location, tier, tag, now_ms, queued):
     queued.extend(stores.queue_chunk(conn, account_id, file, location, tier, now_ms, tag=tag))
 
 
-def _open_uploads(conn, cipher, account_id, segment_uid):
-    """The segment's uploads still `receiving`, as (upload_id, next_index, start_ms, end_ms) from their manifests."""
+CHUNK_FILE = re.compile(r'[0-9]{1,6}\.rcp\Z')
+TEMP_FILE = re.compile(r'\.tmp-[0-9a-f]{32}\Z')
+
+
+def _segment_uploads(conn, cipher, account_id, segment_uid):
+    """List the segment's uploads. Read manifests only for unfinished uploads that may have moved orphan chunks;
+    completed generations are owned by processing_chunk rows, even if an old manifest no longer opens."""
     out = []
-    for upload_id, next_index, manifest in conn.execute(
-            "SELECT upload_id, next_index, manifest FROM processing_upload WHERE account_id = ? AND segment_uid = ? "
-            "AND state = 'receiving' ORDER BY upload_id", (account_id, segment_uid)).fetchall():
-        meta = json.loads(cipher.decrypt(manifest))
-        out.append((upload_id, next_index, int(meta['start_ms']), int(meta['end_ms'])))
+    for upload_id, state, next_index, manifest in conn.execute(
+            "SELECT upload_id, state, next_index, manifest FROM processing_upload WHERE account_id = ? "
+            "AND segment_uid = ? ORDER BY upload_id", (account_id, segment_uid)).fetchall():
+        meta = json.loads(cipher.decrypt(manifest)) if state in ('receiving', 'abandoned') else {}
+        generation = meta.get('generation')
+        out.append({'upload_id': upload_id, 'state': state, 'next_index': next_index,
+                    'generation': None if generation is None else int(generation),
+                    'start_ms': None if meta.get('start_ms') is None else int(meta['start_ms']),
+                    'end_ms': None if meta.get('end_ms') is None else int(meta['end_ms'])})
     return out
 
 
-def _end_upload(conn, account_id, upload_id, next_index, tag, now_ms, queued):
-    """An open upload of a segment deleted whole: its incoming chunks are queued for purge and its row goes, so a
-    later chunk or complete answers `segment-deleted`."""
-    for index in range(next_index):
-        queued.append(stores.queue_purge(conn, account_id, 'local', stores.incoming_path(upload_id, index), now_ms,
-                                         tag=tag))
-    conn.execute('DELETE FROM processing_upload WHERE account_id = ? AND upload_id = ?', (account_id, upload_id))
+def _upload_directory_paths(conn, config, account_id, directory_relative, chunk_path, *, skip_named=False):
+    """Real chunk files in one directory of the segment's uploads. A killed write's temp file is removed here; a
+    `skip_named` chunk is one a live `processing_chunk` row still names, so never part of an upload's leftover."""
+    directory = stores.Store(config).path(account_id, directory_relative).parent
+    try:
+        entries = sorted(directory.iterdir(), key=lambda entry: entry.name)
+    except FileNotFoundError:
+        return []
+    paths, removed = [], False
+    for entry in entries:
+        name = entry.name
+        if TEMP_FILE.fullmatch(name):
+            entry.unlink(missing_ok=True)
+            removed = True
+        elif CHUNK_FILE.fullmatch(name):
+            relative = chunk_path(name)
+            if skip_named and conn.execute('SELECT 1 FROM processing_chunk WHERE account_id = ? AND file = ? LIMIT 1',
+                                           (account_id, relative)).fetchone() is not None:
+                continue
+            paths.append(relative)
+    if removed:
+        stores._fsync_dir(directory)
+    return paths
+
+
+def _upload_paths_on_disk(conn, config, account_id, segment_uid, upload, *, staged, moved):
+    """What an upload really left on disk: its staged incoming chunks (including ones whose `next_index` update did
+    not commit) and chunks it moved into its planned final generation before `complete` committed."""
+    upload_id, generation = upload['upload_id'], upload['generation']
+    paths = []
+    if staged:
+        paths += _upload_directory_paths(conn, config, account_id, stores.incoming_path(upload_id, 0),
+                                         lambda name: f'incoming/{upload_id}/{name}')
+    if moved and generation is not None:
+        paths += _upload_directory_paths(conn, config, account_id, stores.audio_path(segment_uid, generation, 0),
+                                         lambda name: f'audio/{segment_uid}/{generation}/{name}', skip_named=True)
+    return paths
+
+
+def _queue_local_paths(conn, account_id, paths, tag, now_ms, queued):
+    for relative in sorted(set(paths)):
+        queued.append(stores.queue_purge(conn, account_id, 'local', relative, now_ms, tag=tag))
+
+
+def _end_upload(conn, config, account_id, segment_uid, upload, tag, now_ms, queued):
+    """An open upload of a segment deleted whole: every chunk file it really left on disk is queued for purge and its
+    row goes, so a later chunk or complete answers `segment-deleted`."""
+    _queue_local_paths(conn, account_id, _upload_paths_on_disk(conn, config, account_id, segment_uid, upload,
+                                                               staged=True, moved=True), tag, now_ms, queued)
+    conn.execute('DELETE FROM processing_upload WHERE account_id = ? AND upload_id = ?',
+                 (account_id, upload['upload_id']))
 
 
 def _enforce_audio(conn, config, cipher, account_id, segment_uid, ranges, tag, now_ms, remote):
@@ -314,29 +371,45 @@ def _enforce_audio(conn, config, cipher, account_id, segment_uid, ranges, tag, n
                            'WHERE account_id = ? AND segment_uid = ?', (account_id, segment_uid)).fetchone()
     queued = []
     # Incoming chunks have no `processing_chunk` rows (1.3 keeps an open upload's planned generation in its encrypted
-    # manifest); the upload rows name them.
-    uploads = _open_uploads(conn, cipher, account_id, segment_uid)
+    # manifest). A crash can leave a staged file before `next_index` commits, or a chunk moved into the planned final
+    # generation before `complete` commits, with no row naming it. Dead uploads never write again, so purge what they
+    # really left on disk; a killed write's temp file in any upload's incoming directory is removed too.
+    all_uploads = _segment_uploads(conn, cipher, account_id, segment_uid)
+    leftover, staged_on_disk = [], {}
+    for upload in all_uploads:
+        if upload['state'] == 'receiving':
+            staged_on_disk[upload['upload_id']] = bool(_upload_directory_paths(
+                conn, config, account_id, stores.incoming_path(upload['upload_id'], 0),
+                lambda name: f'incoming/{upload["upload_id"]}/{name}'))
+        elif upload['state'] in ('complete', 'superseded'):
+            leftover += _upload_paths_on_disk(conn, config, account_id, segment_uid, upload, staged=True, moved=False)
+        else:
+            leftover += _upload_paths_on_disk(conn, config, account_id, segment_uid, upload, staged=True, moved=True)
+    _queue_local_paths(conn, account_id, leftover, tag, now_ms, queued)
+    uploads = [upload for upload in all_uploads if upload['state'] == 'receiving']
     owner = hosted_invites.owner_for_storage(conn, account_id)
     if owner is not None and owner != account_id:
         # The hosted phone stops the upload as soon as a Forget is recorded. It will not
         # complete an upload to trigger rewriting, so purge overlapping staged chunks now.
         retained = []
-        for upload_id, next_index, up_start, up_end in uploads:
+        for upload in uploads:
+            up_start, up_end = upload['start_ms'], upload['end_ms']
             if not any(start < up_end and end > up_start for start, end in ranges):
-                retained.append((upload_id, next_index, up_start, up_end))
+                retained.append(upload)
             elif not any(start <= up_start and end >= up_end for start, end in ranges):
-                _end_upload(conn, account_id, upload_id, next_index, tag, now_ms, queued)
+                _end_upload(conn, config, account_id, segment_uid, upload, tag, now_ms, queued)
             else:
-                retained.append((upload_id, next_index, up_start, up_end))  # whole deletion records its stronger tombstone below
+                retained.append(upload)  # whole deletion records its stronger tombstone below
         uploads = retained
     if segment is None:
         # Nothing complete is stored. An open upload a range covers whole ends here; any other open upload's chunks
         # may hold audio from before the forget, including chunks not sent yet: its complete calls enforce_segment,
         # which applies this tombstone then, so until it completes (or is abandoned and purged) the forget is not done.
         left = False
-        for upload_id, next_index, up_start, up_end in uploads:
+        for upload in uploads:
+            up_start, up_end = upload['start_ms'], upload['end_ms']
             if any(s <= up_start and e >= up_end for s, e in ranges):
-                _end_upload(conn, account_id, upload_id, next_index, tag, now_ms, queued)
+                _end_upload(conn, config, account_id, segment_uid, upload, tag, now_ms, queued)
                 conn.execute('UPDATE processing_forget SET whole = 1 WHERE account_id = ? AND segment_uid = ? '
                              'AND start_ms <= ? AND end_ms >= ?', (account_id, segment_uid, up_start, up_end))
             else:
@@ -345,8 +418,8 @@ def _enforce_audio(conn, config, cipher, account_id, segment_uid, ranges, tag, n
     seg_start, seg_end, generation, sha256, upload_id, tier, remote_at = segment
     purge_tier = stores.object_tier(tier, remote_at)
     if any(s <= seg_start and e >= seg_end for s, e in ranges):
-        for open_id, next_index, _s, _e in uploads:
-            _end_upload(conn, account_id, open_id, next_index, tag, now_ms, queued)
+        for upload in uploads:
+            _end_upload(conn, config, account_id, segment_uid, upload, tag, now_ms, queued)
         _delete_whole(conn, account_id, segment_uid, purge_tier, tag, now_ms, queued)
         conn.execute('UPDATE processing_forget SET whole = 1 WHERE account_id = ? AND segment_uid = ? '
                      'AND start_ms <= ? AND end_ms >= ?', (account_id, segment_uid, seg_start, seg_end))
@@ -357,7 +430,9 @@ def _enforce_audio(conn, config, cipher, account_id, segment_uid, ranges, tag, n
         return False
     # A partial range with a newer version still uploading: the stored version is rewritten below, and the open
     # upload is masked at its complete; until then its chunks may hold the range's sound.
-    pending_upload = any(next_index > 0 for _u, next_index, _s, _e in uploads)
+    # A known next_index counts even if its files are missing; a staged file on disk counts even before next_index
+    # commits, so a partial Forget cannot report done over a replacement upload's real bytes.
+    pending_upload = any(upload['next_index'] > 0 or staged_on_disk.get(upload['upload_id']) for upload in uploads)
     chunks = conn.execute('SELECT idx, file, location FROM processing_chunk WHERE account_id = ? AND segment_uid = ? '
                           'AND generation = ? ORDER BY idx', (account_id, segment_uid, generation)).fetchall()
     pieces = []

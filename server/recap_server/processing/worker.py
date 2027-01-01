@@ -492,7 +492,7 @@ class JobRunner:
             raise AudioDigestMismatch()
         return bytes(audio)
 
-    def _stage(self, name, loader, use):
+    def _stage(self, name, loader, use, binding=None):
         """One model: load, use, release, then measure memory. The loaded model never outlives its stage."""
         try:
             model = loader()
@@ -502,6 +502,8 @@ class JobRunner:
             kind = error.kind if isinstance(error, cloud_asr.LocalLoadFailed) else type(error).__name__
             raise WorkerFailure('model load: ' + kind) from error
         try:
+            if binding is not None and hasattr(model, 'bind'):
+                model.bind(binding)
             try:
                 out = use(model)  # first: a stamp may say what the use did (cloud_asr.CloudSpeech)
                 return model.stamp, out
@@ -512,6 +514,8 @@ class JobRunner:
             except cloud_asr.LocalLoadFailed as error:  # Parakeet, loaded when a span first needed it
                 raise WorkerFailure('model load: ' + error.kind) from error
         finally:
+            if binding is not None and hasattr(model, 'bind'):
+                model.bind(None)
             model.release()
             del model
             gc.collect()
@@ -528,6 +532,7 @@ class JobRunner:
                 key = self.backend.account_key(conn, account_id)
                 hosted = self.backend.hosted_account(conn, account_id)
                 segment = self.backend.segment_input(conn, key, account_id, job.segment_uid, job.generation)
+                binding = relay.Binding(account_id, job.job_id, job.segment_uid, job.generation) if hosted else None
                 conn.execute('COMMIT')
             finally:
                 conn.close()
@@ -540,8 +545,9 @@ class JobRunner:
             self._check_rss('decode')
             result.check_clock(decoded, start_ms=segment.start_ms, end_ms=segment.end_ms)
             private = [opuslog.Range(int(a), int(b)) for a, b in segment.private]
-            stt, pieces = self._speech(job, key, segment, decoded, forgotten, private, hosted=hosted)
-            voices, batches = self._voices(audio, segment, decoded, forgotten)
+            stt, pieces = self._speech(job, key, segment, decoded, forgotten, private, hosted=hosted,
+                                       binding=binding)
+            voices, batches = self._voices(audio, segment, decoded, forgotten, binding=binding)
             audio = None
             body = result.build(job=job, segment=segment, decoded=decoded, stt=stt, pieces=pieces,
                                 diarization=voices, batches=batches, naming=None,
@@ -566,9 +572,12 @@ class JobRunner:
         finally:
             key = None  # the account's key lives only for its job
 
-    def _voices(self, audio, segment: SegmentInput, decoded, forgotten):
+    def _voices(self, audio, segment: SegmentInput, decoded, forgotten, *, binding=None):
         """Use the relay Mac for the voice stage when its result passes validation; otherwise run it on the server."""
         if self.voice_remote is not None and audio is not None:
+            bound = binding is not None and hasattr(self.voice_remote, 'bind')
+            if bound:
+                self.voice_remote.bind(binding)
             try:
                 remote = self.voice_remote(audio, segment, decoded, forgotten)
             except MemoryError as error:
@@ -576,11 +585,15 @@ class JobRunner:
             except Exception as error:  # noqa: BLE001 - the stage runs here instead; nothing is lost
                 LOG.warning('voices relay failed: %s; done here', type(error).__name__)
                 remote = None
+            finally:
+                if bound:
+                    self.voice_remote.bind(None)
             if remote is not None:
                 return remote
         return self._stage('voices', self.voice_loader, lambda m: diarize.diarize(m, decoded, forgotten))
 
-    def _speech(self, job: Job, key, segment: SegmentInput, decoded, forgotten, private, *, hosted=False):
+    def _speech(self, job: Job, key, segment: SegmentInput, decoded, forgotten, private, *, hosted=False,
+                binding=None):
         """The speech stage, bought at most once per job. Cloud transcription is paid and the voice stage after it can
         fail (a model that will not load, a restart, a crash), which puts the job back in the queue uncharged; so the
         words are saved (sealed, `processing_speech`) the moment they come back, and any later run of the same job
@@ -613,7 +626,8 @@ class JobRunner:
             return model
 
         stt, pieces = self._stage('speech', load_speech,
-                                  lambda m: asr.transcribe(m, decoded, forgotten, private=private))
+                                  lambda m: asr.transcribe(m, decoded, forgotten, private=private),
+                                  binding=binding)
         if cloud and part is not None:
             self._hosted_speech_cost(job, loaded[0] if loaded else None, part)
         try:

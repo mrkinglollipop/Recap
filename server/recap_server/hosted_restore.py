@@ -4,7 +4,8 @@ An older backup must not resurrect erased hosted enrollments, payloads or keys, 
 may already have been sent before the backup. Hosted state is therefore not restored: the snapshot is copied to a
 new database, hosted tables and isolated storage scopes are removed, the epoch rotates, and only then does the copy
 replace the live database. The old live database is checkpointed and kept under a dated name beside it. Ordinary
-Recap data stays as backed up.
+Recap data stays as backed up. The anonymous spending ledger also carries forward from the live database; if its
+balance is unknown, new hosted spending stays paused.
 """
 from contextlib import closing
 from dataclasses import dataclass
@@ -193,8 +194,10 @@ def _cleanup_scopes(config, scopes, *, now_ms, store=None):
 
 
 def discard_staged(directory, *, live_spending=None, live_database=None, now_ms=None):
-    """Discard staged hosted state without rotating the epoch. Pass a ledger read while live is stopped,
-    or the stopped live database path. Without a readable ledger, only explicit operator confirmation can resume spend.
+    """Discard hosted state from a fresh staged backup copy without rotating the epoch.
+
+    Pass a ledger read while live is stopped, or the stopped live database path. Without a readable ledger,
+    only explicit operator confirmation can resume spend.
     """
     config = Config(data_dir=Path(directory))
     if not config.database_path.is_file():

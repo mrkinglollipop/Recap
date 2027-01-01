@@ -342,21 +342,27 @@ def test_restore_preserves_spending_and_uncertain_sends_but_not_unsent_holds(
     assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(expected_spent, 0)]
 
 
-def test_staged_restore_uses_live_spending(hosted_harness, tmp_path):
+@pytest.mark.parametrize('supply_live_ledger', [True, False])
+def test_staged_restore_uses_live_spending_or_remains_paused(hosted_harness, tmp_path, supply_live_ledger):
     h = hosted_harness
     h.account()
     with db.transaction(h.config.database_path) as conn:
         conn.execute('UPDATE hosted_spend_total SET spent_microusd=80 WHERE one=1')
     staged = tmp_path / 'staged'
     staged.mkdir()
+    epoch = h.rows('SELECT epoch FROM server')[0][0]
     _backup(h.config.database_path).rename(staged / h.config.database_path.name)
     with db.transaction(h.config.database_path) as conn:
         # Anonymous holds left by an erased account may still be billed.
         conn.execute('UPDATE hosted_spend_total SET spent_microusd=150,reserved_microusd=20 WHERE one=1')
 
-    hosted_restore.discard_staged(staged, live_database=h.config.database_path)
+    live = h.config.database_path if supply_live_ledger else None
+    hosted_restore.discard_staged(staged, live_database=live)
     with sqlite3.connect(staged / h.config.database_path.name) as conn:
-        assert conn.execute('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total').fetchone() == (170, 0)
+        assert conn.execute('SELECT epoch FROM server').fetchone() == (epoch,)
+        expected = (170, 0, 0) if supply_live_ledger else (80, 0, 1)
+        assert conn.execute('SELECT spent_microusd,reserved_microusd,restore_confirmation_required '
+                            'FROM hosted_spend_total').fetchone() == expected
 
 
 def test_restore_with_unreadable_live_ledger_requires_explicit_spending_confirmation(

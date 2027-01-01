@@ -244,11 +244,79 @@ def raw_public(private: X25519PrivateKey) -> bytes:
 
 
 class RelayFailure(Exception):
-    """`kind` names a condition (not_claimed, declined, no_answer, m1_failed, bad_reply, paused): never text."""
+    """`kind` names a condition (not_claimed, declined, no_answer, m1_failed, bad_reply, paused, inactive):
+    never text."""
 
     def __init__(self, kind: str):
         super().__init__(kind)
         self.kind = kind
+
+
+@dataclass(frozen=True)
+class Binding:
+    """The hosted processing job a relay task belongs to: its isolated account (scope), job, segment and generation.
+    Ordinary self-hosted relay requests carry no binding and stay unowned (NULL columns)."""
+    account_id: str
+    job_id: str
+    segment_uid: str
+    generation: int
+
+
+_OWNER_COLUMNS = ('account_id', 'job_id', 'segment_uid', 'generation')
+_OWNER_TABLES = ('account', 'processing_job', 'processing_segment', 'processing_forget')
+
+
+def _table_names(conn, names):
+    marks = ','.join('?' for _ in names)
+    return {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (" + marks + ')', names)}
+
+
+def _owner_columns(conn):
+    return {row[1] for row in conn.execute('PRAGMA table_info(stt_relay_task)')} >= set(_OWNER_COLUMNS)
+
+
+def _active_clause(conn, alias='t'):
+    """SQL predicate for one relay task alias: unowned ordinary rows are always eligible; a bound hosted row is
+    eligible only while its job is still running on the same segment generation and no pending forget covers it."""
+    if not _owner_columns(conn):
+        return '1'
+    if not _table_names(conn, _OWNER_TABLES) >= set(_OWNER_TABLES):
+        return f'{alias}.account_id IS NULL'
+    return (
+        f'({alias}.account_id IS NULL OR ('
+        f'EXISTS (SELECT 1 FROM processing_job j WHERE j.account_id = {alias}.account_id '
+        f'AND j.job_id = {alias}.job_id AND j.state = \'running\' '
+        f'AND j.segment_uid = {alias}.segment_uid AND j.generation = {alias}.generation) '
+        f'AND EXISTS (SELECT 1 FROM processing_segment s WHERE s.account_id = {alias}.account_id '
+        f'AND s.segment_uid = {alias}.segment_uid AND s.generation = {alias}.generation) '
+        f'AND EXISTS (SELECT 1 FROM account a WHERE a.id = {alias}.account_id) '
+        f'AND NOT EXISTS (SELECT 1 FROM processing_forget f WHERE f.account_id = {alias}.account_id '
+        f'AND f.segment_uid = {alias}.segment_uid AND f.state = \'pending\')))'
+    )
+
+
+def binding_active(conn, binding: Binding) -> bool:
+    """Whether a hosted job may enqueue/claim relay work now."""
+    if not (_owner_columns(conn) and _table_names(conn, _OWNER_TABLES) >= set(_OWNER_TABLES)):
+        return False
+    row = conn.execute(
+        'SELECT 1 FROM (SELECT ? AS account_id, ? AS job_id, ? AS segment_uid, ? AS generation) t WHERE '
+        + _active_clause(conn, 't'),
+        (binding.account_id, binding.job_id, binding.segment_uid, binding.generation)).fetchone()
+    return row is not None
+
+
+def purge_tasks(conn, account_id, *, segment_uid=None) -> int:
+    """Remove sealed relay rows owned by one hosted processing account (hosted scope), or one of its segments.
+    Ordinary unowned rows and other accounts' rows are left alone. Hosted deletion/restore/Forget call this with
+    the scope account id (the processing_job.account_id); a late Mac reply then gets the existing 404."""
+    if not (_table_names(conn, ('stt_relay_task',)) and _owner_columns(conn)):
+        return 0
+    if segment_uid is None:
+        return conn.execute('DELETE FROM stt_relay_task WHERE account_id = ?', (account_id,)).rowcount
+    return conn.execute('DELETE FROM stt_relay_task WHERE account_id = ? AND segment_uid = ?',
+                        (account_id, segment_uid)).rowcount
 
 
 def paused(clock=time.monotonic, agent: str = FIRST) -> bool:
@@ -328,11 +396,12 @@ class RelayClient:
 
     def __init__(self, database_path, settings: RelaySettings, *, agent: 'Agent | None' = None,
                  busy_timeout_ms=10 * 60 * 1000, clock=time.monotonic, wall_ms=None, sleep=None, rest=None,
-                 kind: str = SPEECH):
+                 kind: str = SPEECH, binding: 'Binding | None' = None):
         if kind not in KINDS:
             raise ValueError('kind')
         self.database_path = database_path
         self.kind = kind
+        self.binding = binding
         self.agent = agent or (settings.speech_agents if kind == SPEECH else settings.voice_agents)[0]
         if kind not in self.agent.kinds:
             raise ValueError('this Mac does not do %s' % kind)
@@ -343,6 +412,12 @@ class RelayClient:
         self.wall_ms = wall_ms or (lambda: int(time.time() * 1000))
         self.sleep = sleep or (lambda s: _event(self.name).wait(s))
         self.rest = rest or sleep or time.sleep  # a plain wait: the pause event does not cut it short
+
+    def bind(self, binding: 'Binding | None'):
+        """Bind this client's next requests to one hosted job (None returns it to the ordinary unowned flow)."""
+        if binding is not None and not isinstance(binding, Binding):
+            raise ValueError('binding')
+        self.binding = binding
 
     def available(self) -> bool:
         """This relay agent polled recently, said it is ready, and is not paused."""
@@ -374,12 +449,17 @@ class RelayClient:
         task_id = uuid.uuid4().hex
         reply_private = X25519PrivateKey.generate()
         sealed = seal(self.public_key, payload, b'audio' if self.kind == SPEECH else b'voices', task_id.encode())
+        binding = self.binding
         with db.transaction(self.database_path, busy_timeout_ms=self.busy_timeout_ms) as conn:
-            conn.execute('INSERT INTO stt_relay_task(task_id, created_at, seconds, sealed, reply_key, agent) '
-                         'VALUES (?, ?, ?, ?, ?, ?)', (task_id, self.wall_ms(), float(seconds), sealed,
-                                                       raw_public(reply_private), self.name))
+            if binding is not None and not binding_active(conn, binding):
+                raise RelayFailure('inactive')
+            conn.execute('INSERT INTO stt_relay_task(task_id, created_at, seconds, sealed, reply_key, agent, '
+                         'account_id, job_id, segment_uid, generation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                         (task_id, self.wall_ms(), float(seconds), sealed, raw_public(reply_private), self.name,
+                          binding.account_id if binding else None, binding.job_id if binding else None,
+                          binding.segment_uid if binding else None, binding.generation if binding else None))
         try:
-            return self._wait(task_id, seconds, reply_private)
+            return self._wait(task_id, seconds, reply_private, binding=binding)
         finally:
             try:
                 with db.transaction(self.database_path, busy_timeout_ms=self.busy_timeout_ms) as conn:
@@ -387,7 +467,7 @@ class RelayClient:
             except Exception as error:  # noqa: BLE001 - the API's sweep removes it within the hour
                 LOG.warning('stt relay: could not remove a row (%s)', type(error).__name__)
 
-    def _wait(self, task_id, seconds, reply_private):
+    def _wait(self, task_id, seconds, reply_private, *, binding=None):
         started = self.clock()
         claimed = None
         while True:
@@ -398,6 +478,8 @@ class RelayClient:
                                    'FROM stt_relay_task t '
                                    'LEFT JOIN stt_relay_agent a ON a.name = t.agent WHERE t.task_id = ?',
                                    (task_id,)).fetchone()
+                if row is None and binding is not None and not binding_active(conn, binding):
+                    raise RelayFailure('inactive')  # Erasure is not an agent failure.
             finally:
                 conn.close()
             now = self.clock()
@@ -443,6 +525,12 @@ class Chain:
         self.by_agent = {r.name: {'answered': 0, 'failed': 0, 'declined': 0} for r in self.relays}
         self._lock = threading.Lock()
 
+    def bind(self, binding: 'Binding | None'):
+        """Bind every relay client in this chain to one hosted job, or clear the binding."""
+        for relay in self.relays:
+            if hasattr(relay, 'bind'):
+                relay.bind(binding)
+
     def _count(self, name, agent=None, kind=None):
         with self._lock:
             self.counts[name] += 1
@@ -457,6 +545,9 @@ class Chain:
             try:
                 text, words, model = relay.transcribe(audio, seconds)
             except RelayFailure as error:
+                if error.kind == 'inactive':
+                    LOG.info('stt relay: job no longer active; no more relay spans')
+                    return None
                 if error.kind == 'declined':
                     self._count('relay_failed', relay.name, 'declined')
                     LOG.info('stt relay: %s declined (not ready); next in line', relay.name)
@@ -523,19 +614,22 @@ def claim(conn, now_ms: int, model: str, limit: int, *, mark_seen: bool, agent: 
         conn.execute('DELETE FROM stt_relay_task WHERE created_at < ?', (now_ms - SWEEP_MS,))
     if not ready or limit < 1:
         return []
-    rows = conn.execute('SELECT task_id, seconds, sealed, reply_key FROM stt_relay_task WHERE claimed_at IS NULL '
-                        'AND agent = ? ORDER BY created_at LIMIT ?', (agent, limit)).fetchall()
+    active = _active_clause(conn)
+    rows = conn.execute('SELECT t.task_id, t.seconds, t.sealed, t.reply_key FROM stt_relay_task t '
+                        'WHERE t.claimed_at IS NULL AND t.agent = ? AND ' + active +
+                        ' ORDER BY t.created_at LIMIT ?', (agent, limit)).fetchall()
     for task_id, *_ in rows:
         conn.execute('UPDATE stt_relay_task SET claimed_at = ? WHERE task_id = ?', (now_ms, task_id))
     return [{'id': t, 'seconds': s, 'sealed': _b64(sealed), 'reply_key': _b64(key)} for t, s, sealed, key in rows]
 
 
 def pending(database_path, busy_timeout_ms, agent: str = FIRST) -> int:
-    """Count this agent's unclaimed rows. An idle long poll takes no write lock."""
+    """Count this agent's claimable unclaimed rows. An idle long poll takes no write lock."""
     conn = db.connect(database_path, busy_timeout_ms=busy_timeout_ms)
     try:
-        return conn.execute('SELECT count(*) FROM stt_relay_task WHERE claimed_at IS NULL AND agent = ?',
-                            (agent,)).fetchone()[0]
+        active = _active_clause(conn)
+        return conn.execute('SELECT count(*) FROM stt_relay_task t WHERE t.claimed_at IS NULL '
+                            'AND t.agent = ? AND ' + active, (agent,)).fetchone()[0]
     finally:
         conn.close()
 

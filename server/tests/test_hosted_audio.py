@@ -444,7 +444,6 @@ def test_hosted_feed_cursor_starts_independently_of_ordinary(tmp_path):
 
 
 def test_hosted_scope_keeps_forgets_mirror_audio_and_search_policy_connected(tmp_path):
-    from processing_helpers import headers
     from recap_server import semantic_search, server_audio
 
     with _world(tmp_path) as world:
@@ -500,7 +499,7 @@ def test_hosted_deletion_does_not_change_ordinary_feed_cursor(tmp_path):
         h = world.h
         person = h.account()
         _enroll(person, h)
-        _segment, _data, hosted_job = _capture_job(world, person)
+        _segment, _data, _job = _capture_job(world, person)
         run_job(world)
         scope = _storage(h, person)
         hosted_cursor = h.rows('SELECT max(seq) FROM processing_job_event WHERE account_id=?', (scope,))[0][0]
@@ -516,7 +515,7 @@ def test_hosted_deletion_does_not_change_ordinary_feed_cursor(tmp_path):
 
 
 def test_existing_forget_tombstone_blocks_stale_upload_after_enrollment(tmp_path):
-    from processing_helpers import begin, headers, manifest
+    from processing_helpers import begin, manifest
 
     with _world(tmp_path, hosted_audio_limit_ms=60_000) as world:
         h = world.h
@@ -531,8 +530,7 @@ def test_existing_forget_tombstone_blocks_stale_upload_after_enrollment(tmp_path
         stale = begin(world.client, person, segment, manifest(data, end_ms=T_START + FRAMES * 20))
         assert stale.status_code == 409 and stale.json() == {'error': 'segment-deleted'}
 
-def test_voice_profile_deletes_and_footnote_matching_span_pre_enrollment_and_hosted_scopes(tmp_path):
-    from processing_helpers import headers
+def test_voice_profile_deletion_is_scoped_while_footnote_matches_the_user_library(tmp_path):
     from recap_server import footnote_voices
     from recap_server.processing import store as stores
     from test_processing_voices import document, enrollment, pcm, put, put_audio, sample, span, vector
@@ -589,7 +587,6 @@ def test_voice_profile_deletes_and_footnote_matching_span_pre_enrollment_and_hos
 def test_voice_library_replacement_clears_only_its_scope(tmp_path):
     import json
     import uuid
-    from processing_helpers import headers
     from test_processing_voices import document, put, sample, span, vector
 
     with _world(tmp_path, hosted_audio_limit_ms=60_000) as world:
@@ -620,7 +617,6 @@ def test_voice_library_replacement_clears_only_its_scope(tmp_path):
 
 
 def test_new_hosted_enrollment_audio_is_allocated_in_hosted_scope(tmp_path):
-    from processing_helpers import headers
     from test_processing_voices import document, enrollment, pcm, put, put_audio, sample, vector
 
     with _world(tmp_path) as world:
@@ -760,7 +756,6 @@ def test_local_retry_rechecks_operator_stops(tmp_path):
 
 
 def test_same_enrollment_id_in_both_scopes_survives_other_profile_delete(tmp_path):
-    from processing_helpers import headers
     from test_processing_voices import document, enrollment, pcm, put, put_audio, sample, vector
 
     with _world(tmp_path) as world:
