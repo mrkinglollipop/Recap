@@ -14,7 +14,7 @@ import UIKit
 
     /// The closing sheet keeps showing what it showed; failure copy appears only for a real failure.
     func testClosingKeepsTheLastScreenAndOnlyFailureShowsFailure() async throws {
-        for state in ["check-found", "added", "delete", "deleteFailed", "failed", "getting"] {
+        for state in ["check-found", "added", "delete", "failed", "getting"] {
             let model = ImportsModel.fixture(state)
             let shown = model.screen
             XCTAssertNotNil(shown)
@@ -22,6 +22,9 @@ import UIKit
             XCTAssertNil(model.screen)
             XCTAssertEqual(model.shownScreen, shown)
         }
+        let deleteFailed = ImportsModel.fixture("delete"); deleteFailed.screen = .deleteFailed
+        deleteFailed.close()
+        XCTAssertNil(deleteFailed.screen); XCTAssertEqual(deleteFailed.shownScreen, .deleteFailed)
         let cancelling = ImportsModel.fixture("check-found")
         cancelling.cancel()
         XCTAssertNil(cancelling.screen); XCTAssertEqual(cancelling.shownScreen, .check)

@@ -516,6 +516,8 @@ final class ImportTests: XCTestCase {
             "speaker_hold":"SPK4: job generation and a time only; imports are never held for speaker labels",
             "speaker_hold_job_span":"SPK5: a job id and the span it was queued with only; never written for an import conversation",
             "server_processing":"cloud stage 1: Recap server state per segment; imports are never uploaded, and a row cascades with its segment",
+            "hosted_audio_copy":"hosted audio upload ledger for audio segments only; imports are never uploaded, so no import row is written",
+            "hosted_audio_forget":"hosted audio forget ledger for uploaded audio only; its triggers read only segments listed in hosted_audio_copy",
             "server_forget_outbox":"cloud stage 1: forgets owed to the Recap server; import ranges are never copied (imports never go up)",
             "server_library":"cloud stage 1: one library id for the voiceprint sync; no import content",
             "server_first_recap_handoff":"first-recap live request reservations and digests; a missing conversation invalidates the handoff",
