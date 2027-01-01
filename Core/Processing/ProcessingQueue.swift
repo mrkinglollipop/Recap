@@ -1499,6 +1499,8 @@ final class ProcessingQueue {
                 return try setBack(db, job, counted: false, code: Self.code(OwnModelRecapRetry.waiting, marks), next: next, at: stamp)
             case .failure(.contextLimit):
                 return try fail(db, job, attempts: job.attempts, code: OwnModelRecapRetry.context, at: stamp)
+            case .failure(.thinkingOnly):
+                return try fail(db, job, attempts: job.attempts + 1, code: OwnModelRecapRetry.thinking, at: stamp)
             case .failure(.outputLimit):
                 let cap = job.outputCap ?? prepared.outputCap
                 guard cap <= StructuredRequest.defaultCap(prepared.kind), job.attempts + 1 < Self.maxAttempts else {

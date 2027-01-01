@@ -81,7 +81,7 @@ struct OwnModelAskLoop {
             try checkGate()
             try await client.checkTools(profile.endpoint, key: profile.key, model: model)
             try checkGate()
-            var definitions = AskTools.definitions
+            var definitions = AskTools.personalDefinitions
             func body() throws -> [String: Any] {
                 try OwnModelAskWire.body(request: request, selectedModel: model.id, context: model.context, tools: definitions, prior: prior)
             }
@@ -93,33 +93,52 @@ struct OwnModelAskLoop {
                 _ = try body()
             }
             let offered = Set(definitions.map(\.name))
-            for _ in 0..<12 {
+            for round in 0..<12 {
                 try checkGate()
                 let payload = try body()
                 let current = try attempt()
                 receipt = current
                 await report("Thinking")
                 try checkGate()
-                let response = try await client.chat(profile.endpoint, key: profile.key, body: payload)
+                let response = try await client.chat(profile.endpoint, key: profile.key, body: payload, runtime: model.runtime)
                 try checkGate()
                 try OwnModelClient.requireUnclippedPrompt(response, context: model.context, outputCap: payload["max_tokens"] as? Int ?? 0)
                 let answer = response.message.content ?? ""
-                if response.finishReason == "stop" {
-                    guard !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw OwnModelError.invalidReply }
-                    text = answer
-                    return outcome(.answered, receipt: current)
+                let calls: [OwnModelClient.ChatChoice.ToolCall]
+                let replayText: String?
+                switch response.finishReason ?? "" {
+                case "stop", "length":
+                    if response.message.hasReasoning, answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        throw OwnModelError.thinkingOnly
+                    }
+                    switch OwnModelAskWire.textualCall(answer, offered: offered) {
+                    case .leakage:
+                        throw OwnModelError.invalidReply
+                    case .call(let name, let arguments):
+                        calls = [.init(id: "own-text-\(round + 1)", type: "function",
+                                       function: .init(name: name, arguments: arguments))]
+                        replayText = nil
+                    case .none:
+                        guard response.finishReason == "length" || !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                            throw OwnModelError.invalidReply
+                        }
+                        text = answer
+                        return outcome(response.finishReason == "stop" ? .answered : .incomplete, receipt: current)
+                    }
+                case "tool_calls":
+                    guard let native = response.message.toolCalls, !native.isEmpty else { throw OwnModelError.invalidReply }
+                    calls = native
+                    replayText = response.message.content
+                default:
+                    throw OwnModelError.invalidReply
                 }
-                if response.finishReason == "length" {
-                    text = answer
-                    return outcome(.incomplete, receipt: current)
-                }
-                guard response.finishReason == "tool_calls", let calls = response.message.toolCalls, !calls.isEmpty,
-                      calls.allSatisfy({ $0.type == "function" && !$0.id.isEmpty && offered.contains($0.function.name) }),
+                guard calls.allSatisfy({ $0.type == "function" && !$0.id.isEmpty && offered.contains($0.function.name) }),
                       Set(calls.map(\.id)).count == calls.count else { throw OwnModelError.invalidReply }
                 var outputs: [ProviderToolTurn.Output] = []
                 for call in calls {
                     try checkGate()
-                    let tool = ProviderToolCall(callID: call.id, name: call.function.name, arguments: call.function.arguments)
+                    let tool = AskTools.personalCall(ProviderToolCall(callID: call.id, name: call.function.name,
+                                                                      arguments: call.function.arguments))
                     await report(AskToolLoop.phrase(tool.name))
                     try checkGate()
                     let result = try await tools.runAsync(call: tool, exchangeID: exchangeID, exchangeUID: exchangeUID, state: &state)
@@ -127,7 +146,7 @@ struct OwnModelAskLoop {
                     outputs.append(.init(callID: call.id, output: result))
                     if let step = AskActivity.step(call: tool, output: result) { steps.append(step) }
                 }
-                prior.append(.init(text: response.message.content, calls: calls, outputs: outputs))
+                prior.append(.init(text: replayText, calls: calls, outputs: outputs))
                 close(current, state: .ok)
                 receipt = nil
             }

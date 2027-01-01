@@ -10,7 +10,7 @@ struct OwnModelRecapWire: Codable, Equatable {
     func result(_ kind: ProcessingRequestKind, client: OwnModelClient, profile: OwnModelProfile, cap: Int) async throws -> Data {
         let data = try await client.recap(profile.endpoint, key: profile.key, model: profile.model.id,
                                           context: profile.model.context, system: system, input: input,
-                                          schema: schema, outputCap: cap)
+                                          schema: schema, outputCap: cap, runtime: profile.model.runtime)
         do {
             switch kind {
             case .extract:
@@ -35,6 +35,7 @@ enum OwnModelRecapRetry {
     static let context = "own_model_context"
     static let connection = "own_model_connection"
     static let settings = "own_model_settings"
+    static let thinking = "own_model_thinking"
 
     /// An asleep computer is not a failed generation. A single quick retry, followed by
     /// at most one attempt per fifteen foreground minutes, gives it time to come back.

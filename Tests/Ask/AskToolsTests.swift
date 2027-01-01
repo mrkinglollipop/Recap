@@ -509,4 +509,78 @@ final class AskToolsTests: XCTestCase {
         let open = try AskPrompt(database: f.database).request(question: "What was this?", scope: .conversation(start: MadeFixture.t2 - 60_000, end: MadeFixture.t2 + 600_000), threadID: nil)
         XCTAssertTrue(open.input.contains("Footings review"))
     }
+
+    func testPersonalModelDerivesOptionalReaderFieldsFromOneTableAndKeepsSharedStrictness() throws {
+        let f = try AskToolFixture(); var state = AskTools.State()
+        let sharedRead = try XCTUnwrap(AskTools.definitions.first { $0.name == "read" })
+        XCTAssertEqual(Set(sharedRead.parameters["required"]!.array!.compactMap(\.string)), ["what", "id", "parts", "page"])
+        XCTAssertEqual(sharedRead.parameters["additionalProperties"], .bool(false))
+
+        let personal = AskTools.personalDefinitions
+        for (name, required) in [("search", ["query"]), ("list", ["what"]), ("read", ["what", "id"]), ("sql", ["query"])] {
+            let tool = try XCTUnwrap(personal.first { $0.name == name }, name)
+            XCTAssertEqual(Set(tool.parameters["required"]!.array!.compactMap(\.string)), Set(required), name)
+            XCTAssertEqual(tool.parameters["additionalProperties"], .bool(false), name)
+            _ = try XCTUnwrap(tool.parameters["properties"])
+        }
+        for excluded in ["create_reminder", "create_event", "update_recap", "add_note", "separate_conversation", "combine_conversations"] {
+            XCTAssertNil(personal.first { $0.name == excluded }, excluded)
+        }
+        for kept in ["save_file", "open_files", "set_local_preference"] {
+            let tool = personal.first { $0.name == kept }
+            XCTAssertNotNil(tool, kept)
+            XCTAssertEqual(tool?.parameters, AskTools.definitions.first { $0.name == kept }?.parameters, kept)
+        }
+        // Concrete dispatcher check: every AskLocalAction (including place_import and save_file)
+        // is a confirmation-backed proposal, so it stays offered with strict arguments.
+        for action in AskLocalAction.allCases {
+            XCTAssertNotNil(personal.first { $0.name == action.rawValue }, action.rawValue)
+            XCTAssertFalse(AskTools.personalExcludedTools.contains(action.rawValue), action.rawValue)
+        }
+        let madeBefore = try f.read { try Int.fetchOne($0, sql: "SELECT count(*) FROM made_item") ?? 0 }
+        let proposed = try f.call("save_file", AskToolFixture.save, state: &state)
+        XCTAssertEqual(proposed["status"] as? String, "proposed")
+        XCTAssertEqual(try f.read { try Int.fetchOne($0, sql: "SELECT count(*) FROM made_item") ?? 0 }, madeBefore)
+
+        // Missing optional reader fields get safe defaults and run.
+        let missingRead = ProviderToolCall(callID: "c", name: "read", arguments: #"{"what":"conversation","id":"1"}"#)
+        let normalized = AskTools.personalCall(missingRead)
+        let readArgs = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(normalized.arguments.utf8)) as? [String: Any])
+        XCTAssertEqual(readArgs["parts"] as? [String], [])
+        XCTAssertEqual(readArgs["page"] as? String, "")
+        let readResult = try f.call("read", readArgs, state: &state)
+        XCTAssertNotNil(readResult["conversation"]); XCTAssertNil(readResult["error"])
+
+        // Shared validation still rejects omitted optional keys unless the personal normalizer ran.
+        let strict = try f.call("read", ["what": "conversation", "id": "1"], state: &state)
+        XCTAssertNotNil(strict["error"] as? String)
+
+        // Wrong types, extra keys and missing required keys are preserved, not repaired.
+        let wrong = AskTools.personalCall(.init(callID: "c", name: "read", arguments: #"{"what":"conversation","id":"1","parts":"transcript"}"#))
+        let wrongArgs = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(wrong.arguments.utf8)) as? [String: Any])
+        XCTAssertEqual(wrongArgs["parts"] as? String, "transcript")
+        XCTAssertNotNil(try f.call("read", wrongArgs, state: &state)["error"] as? String)
+
+        let extra = AskTools.personalCall(.init(callID: "c", name: "read", arguments: #"{"what":"conversation","id":"1","extra":"x"}"#))
+        let extraArgs = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(extra.arguments.utf8)) as? [String: Any])
+        XCTAssertEqual(extraArgs["extra"] as? String, "x")
+        XCTAssertNotNil(try f.call("read", extraArgs, state: &state)["error"] as? String)
+
+        let missingRequired = AskTools.personalCall(.init(callID: "c", name: "read", arguments: #"{"what":"conversation"}"#))
+        let missingRequiredArgs = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(missingRequired.arguments.utf8)) as? [String: Any])
+        XCTAssertNil(missingRequiredArgs["id"])
+        XCTAssertNotNil(try f.call("read", missingRequiredArgs, state: &state)["error"] as? String)
+
+        // Confirmation-backed structured action arguments stay strict: normalization does not touch them.
+        let save = ProviderToolCall(callID: "c", name: "save_file", arguments: #"{"title":"Notes","kind":"document","content":"# Deck"}"#)
+        XCTAssertEqual(AskTools.personalCall(save).arguments, save.arguments)
+
+        // list normalizes its filters and still returns conversations; list itself returns no transcript refs.
+        var listState = AskTools.State()
+        let listCall = AskTools.personalCall(.init(callID: "c", name: "list", arguments: #"{"what":"conversations"}"#))
+        let listArgs = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(listCall.arguments.utf8)) as? [String: Any])
+        let listed = try f.call("list", listArgs, state: &listState)
+        XCTAssertNotNil(listed["conversations"]); XCTAssertNil(listed["error"])
+        XCTAssertTrue(listState.refs.isEmpty)
+    }
 }

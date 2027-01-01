@@ -1,9 +1,15 @@
 import Foundation
 
+/// A model server runtime learned from native metadata in this request only. It is never saved
+/// with the selected model, so a restored or moved profile stays untouched until metadata says so.
+enum OwnModelRuntime: String, Sendable, Equatable { case ollama }
+
 struct OwnModelDescription: Codable, Equatable, Identifiable, Sendable {
     let id: String
     var context: Int? = nil
     var toolCalls: Bool? = nil
+    var runtime: OwnModelRuntime? = nil
+    private enum CodingKeys: String, CodingKey { case id, context, toolCalls }
 }
 
 struct OwnModelClient: Sendable {
@@ -31,6 +37,13 @@ struct OwnModelClient: Sendable {
 
     private init(transport: @escaping Transport) { self.transport = transport }
 
+    private func exchange(_ request: URLRequest, _ endpoint: OwnModelEndpoint, _ purpose: Purpose,
+                          recheck: Recheck? = nil) async throws -> (Int, Data) {
+        let (status, data) = try await transport(request, endpoint, purpose, recheck)
+        if status == 502 || status == 503 { throw OwnModelError.unreachable }
+        return (status, data)
+    }
+
     /// Recheck the selected route and privacy at every request, including native metadata,
     /// a synthetic warm-up, and each later turn; the HTTP transport runs the same check again
     /// after a local probe, just before the request is sent.
@@ -49,7 +62,7 @@ struct OwnModelClient: Sendable {
 
     func check(_ endpoint: OwnModelEndpoint, key: String?) async throws -> [OwnModelDescription] {
         let request = Self.request(endpoint.url(for: .models), key: key, timeout: 12)
-        let (status, data) = try await transport(request, endpoint, .check, nil)
+        let (status, data) = try await exchange(request, endpoint, .check)
         if status == 401 || status == 403 { throw OwnModelError.authentication }
         guard status == 200, let list = try? JSONDecoder().decode(ModelList.self, from: data),
               list.object == nil || list.object == "list" else { throw OwnModelError.wrongServer }
@@ -71,6 +84,7 @@ struct OwnModelClient: Sendable {
                   allowWarmup: Bool = false) async throws -> OwnModelDescription {
         guard endpoint.base.path == "/v1" else { return model }
         var result = model
+        result.runtime = nil
         let origin = endpoint.base.deletingLastPathComponent()
         if let lm: LMStudioList = try await optionalMetadata(origin.appending(path: "api/v1/models"), endpoint, key),
            let info = lm.models.first(where: { $0.key == model.id || $0.loadedInstances.contains { $0.id == model.id } }) {
@@ -84,6 +98,7 @@ struct OwnModelClient: Sendable {
             return result
         }
         if let ps: OllamaList = try await optionalMetadata(origin.appending(path: "api/ps"), endpoint, key) {
+            result.runtime = .ollama
             let running = ps.models.filter { $0.name == model.id || $0.model == model.id }
             result.context = running.compactMap { Self.validContext($0.contextLength) }.min() ?? result.context
             if allowWarmup, result.context == nil, running.isEmpty {
@@ -102,12 +117,12 @@ struct OwnModelClient: Sendable {
         return try await chat(endpoint, key: key, body: [
             "model": model.id, "stream": false, "max_tokens": 1,
             "messages": [["role": "user", "content": "OK"]]
-        ])
+        ], runtime: model.runtime)
     }
 
     private func optionalMetadata<T: Decodable>(_ url: URL, _ endpoint: OwnModelEndpoint, _ key: String?) async throws -> T? {
         do {
-            let (status, data) = try await transport(Self.request(url, key: key, timeout: 4), endpoint, .check, nil)
+            let (status, data) = try await exchange(Self.request(url, key: key, timeout: 4), endpoint, .check)
             let decoder = JSONDecoder()
             if T.self == LMStudioList.self { decoder.keyDecodingStrategy = .convertFromSnakeCase }
             return status == 200 ? try? decoder.decode(T.self, from: data) : nil
@@ -124,14 +139,20 @@ struct OwnModelClient: Sendable {
     /// as a text instruction. Compatibility does not depend on structured-output or tool support.
     /// The caller must still run Recap's usual schema and transcript validation before applying it.
     func recap(_ endpoint: OwnModelEndpoint, key: String?, model: String, context: Int?, system: String,
-               input: String, schema: String, outputCap: Int) async throws -> Data {
+               input: String, schema: String, outputCap: Int, runtime: OwnModelRuntime? = nil) async throws -> Data {
         let instructions = Self.recapInstructions(system: system, schema: schema)
         let messages = [["role": "system", "content": instructions], ["role": "user", "content": input]]
         let cap = try Self.outputBudget(context: context, requested: outputCap,
                                         inputTokens: Self.tokenEstimate(instructions) + Self.tokenEstimate(input))
         let body: [String: Any] = ["model": model, "messages": messages, "max_tokens": cap, "stream": false]
-        let reply = try await chat(endpoint, key: key, body: body)
+        let reply = try await chat(endpoint, key: key, body: body, runtime: runtime)
         try Self.requireUnclippedPrompt(reply, context: context, outputCap: cap)
+        let visible = (reply.message.content ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if visible.isEmpty, reply.message.hasReasoning, ["length", "stop"].contains(reply.finishReason ?? "") {
+            // Ollama thinking models count reasoning against the output limit. Doubling the cap
+            // would only buy more thinking, so report this distinctly and fail the job for good.
+            throw OwnModelError.thinkingOnly
+        }
         if reply.finishReason == "length" { throw OwnModelError.outputLimit }
         guard reply.finishReason == "stop", let content = reply.message.content else { throw OwnModelError.invalidReply }
         return try Self.recapObject(content)
@@ -176,14 +197,20 @@ struct OwnModelClient: Sendable {
         return data
     }
 
-    func chat(_ endpoint: OwnModelEndpoint, key: String?, body: [String: Any]) async throws -> ChatChoice {
+    func chat(_ endpoint: OwnModelEndpoint, key: String?, body: [String: Any],
+              runtime: OwnModelRuntime? = nil) async throws -> ChatChoice {
         try Task.checkCancellation()
         var request = Self.request(endpoint.url(for: .chat), key: key, timeout: 300)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var body = body
+        if runtime == .ollama {
+            // Ollama 0.40.26 accepts this on the OpenAI-compatible endpoint to turn thinking off.
+            body["reasoning_effort"] = "none"
+        }
         guard let encoded = try? JSONSerialization.data(withJSONObject: body) else { throw OwnModelError.invalidReply }
         request.httpBody = encoded
-        let (status, data) = try await transport(request, endpoint, .inference, nil)
+        let (status, data) = try await exchange(request, endpoint, .inference)
         guard status == 200 else { throw Self.rejection(status, data: data, tools: body["tools"] != nil) }
         guard let reply = try? JSONDecoder().decode(ChatCompletion.self, from: data),
               var choice = reply.choices.first else { throw OwnModelError.invalidReply }
@@ -273,7 +300,20 @@ struct OwnModelClient: Sendable {
         struct Message: Decodable {
             let content: String?
             let toolCalls: [ToolCall]?
-            enum CodingKeys: String, CodingKey { case content; case toolCalls = "tool_calls" }
+            let reasoning: String?
+            let reasoningContent: String?
+            enum CodingKeys: String, CodingKey {
+                case content
+                case toolCalls = "tool_calls"
+                case reasoning
+                case reasoningContent = "reasoning_content"
+            }
+            var hasReasoning: Bool {
+                [reasoning, reasoningContent].contains { value in
+                    guard let value else { return false }
+                    return !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                }
+            }
         }
         struct ToolCall: Codable, Equatable {
             let id: String
@@ -301,7 +341,7 @@ extension OwnModelClient {
         let response = try await chat(endpoint, key: key, body: [
             "model": model.id, "stream": false, "max_tokens": 256, "tools": [tool], "tool_choice": "auto",
             "messages": [["role": "user", "content": "Call recap_tool_check exactly once. Do not reply in text."]]
-        ])
+        ], runtime: model.runtime)
         guard let calls = response.message.toolCalls, calls.count == 1, let call = calls.first,
               call.type == "function", !call.id.isEmpty, call.function.name == "recap_tool_check",
               let object = (try? JSONSerialization.jsonObject(with: Data(call.function.arguments.utf8))) as? [String: Any],

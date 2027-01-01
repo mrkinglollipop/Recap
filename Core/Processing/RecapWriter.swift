@@ -51,11 +51,13 @@ enum RecapWriter {
     static func ownModelStep(_ error: String?) -> String {
         switch code(error) {
         case OwnModelRecapRetry.context:
-            "Your transcript is saved. Choose a model with a larger context window."
+            "Your transcript is saved. Raise the model’s context window to at least 16K in Ollama or LM Studio, or choose a larger model."
         case OwnModelRecapRetry.connection:
             "Your transcript is saved. Check the connection in AI Settings and try again."
         case OwnModelRecapRetry.settings:
             "Your transcript is saved. Check that the model is available, or choose another one."
+        case OwnModelRecapRetry.thinking:
+            "Your transcript is saved. This model spent its reply on thinking and wrote no answer. Choose a non-thinking model or turn off thinking in your model server."
         case "incomplete":
             "Your transcript is saved. The answer was cut short. Try another model."
         default:

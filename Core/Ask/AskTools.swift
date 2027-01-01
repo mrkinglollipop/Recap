@@ -50,6 +50,54 @@ struct AskTools {
                                            "update_recap", "add_note", "create_follow_up", "update_follow_up", AskWebSearch.name]
     /// Cloud rounds also get Ask's own web search, which AskToolLoop runs (on-device Ask has no web).
     static let cloudDefinitions: [ProviderToolDefinition] = definitions + [AskWebSearch.definition]
+    enum PersonalDefault: Equatable {
+        case string(String)
+        case strings([String])
+    }
+    /// Safe omitted defaults for personal-model reader calls. This single table drives both the
+    /// personal schemas' required lists and the missing-argument normalization; paid and hosted
+    /// definitions keep every property required.
+    static let personalReaderDefaults: [String: [String: PersonalDefault]] = [
+        "search": ["from": .string(""), "to": .string(""), "page": .string(""), "kinds": .strings([])],
+        "list": ["query": .string(""), "from": .string(""), "to": .string(""), "person_id": .string(""),
+                 "topic_id": .string(""), "collection_id": .string(""), "place_id": .string(""), "page": .string("")],
+        "read": ["parts": .strings([]), "page": .string("")],
+        "sql": ["page": .string("")]
+    ]
+    /// Tools that change data immediately without a confirmation card are not offered to personal models.
+    static let personalExcludedTools: Set<String> = Set(["create_reminder", "create_event"]
+        + AskRecapAction.allCases.filter(\.isImmediateOwnerAction).map(\.rawValue))
+    /// The same tool catalogue with safe reader fields optional for personal models.
+    static let personalDefinitions: [ProviderToolDefinition] = definitions.compactMap { (tool: ProviderToolDefinition) -> ProviderToolDefinition? in
+        guard !personalExcludedTools.contains(tool.name) else { return nil }
+        guard let defaults = personalReaderDefaults[tool.name], case .object(var parameters) = tool.parameters,
+              case .array(let required)? = parameters["required"] else { return tool }
+        let optional = Set(defaults.keys)
+        parameters["required"] = .array(required.filter { item in
+            item.string.map { !optional.contains($0) } ?? true
+        })
+        return ProviderToolDefinition(name: tool.name, description: tool.description, parameters: .object(parameters))
+    }
+    /// Fill only missing safe reader fields before a personal-model call executes. Present values,
+    /// wrong types, unknown keys and missing required keys are left for the shared validator.
+    static func personalCall(_ call: ProviderToolCall) -> ProviderToolCall {
+        guard let defaults = personalReaderDefaults[call.name],
+              let data = call.arguments.data(using: .utf8), ProviderRawJSON.isObject(data),
+              var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return call }
+        var changed = false
+        for key in defaults.keys.sorted() where object[key] == nil {
+            guard let value = defaults[key] else { continue }
+            switch value {
+            case .string(let text): object[key] = text
+            case .strings(let items): object[key] = items
+            }
+            changed = true
+        }
+        guard changed, JSONSerialization.isValidJSONObject(object),
+              let encoded = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
+              let arguments = String(data: encoded, encoding: .utf8) else { return call }
+        return ProviderToolCall(callID: call.callID, name: call.name, arguments: arguments)
+    }
     static let definitions: [ProviderToolDefinition] = {
         func definition(_ name: String, _ description: String, _ strings: [String], arrays: [String] = []) -> ProviderToolDefinition {
             var properties = Dictionary(uniqueKeysWithValues: strings.map { ($0, ProviderJSON.object(["type": .string("string")])) })

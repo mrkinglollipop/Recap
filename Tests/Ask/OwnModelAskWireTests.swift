@@ -23,4 +23,86 @@ final class OwnModelAskWireTests: XCTestCase {
             XCTAssertEqual($0 as? OwnModelError, .contextLimit)
         }
     }
+
+    func testPersonalWireUsesPersonalSchemasAndOwnInstructions() throws {
+        let request = AskWireRequest(model: "fixture", instructions: "Shared instructions: web search and immediate edits.", input: "Fixture question")
+        let body = try OwnModelAskWire.body(request: request, selectedModel: "fixture", context: 32768,
+                                            tools: AskTools.personalDefinitions, prior: [])
+        let messages = try XCTUnwrap(body["messages"] as? [[String: Any]])
+        let system = try XCTUnwrap(messages.first?["content"] as? String)
+        XCTAssertTrue(system.contains("Shared instructions"))
+        XCTAssertTrue(system.contains("Personal-model rules"))
+        XCTAssertTrue(system.contains("Do not search or imply web lookup"))
+        XCTAssertTrue(system.contains("[s1]"))
+        let functions = try XCTUnwrap(body["tools"] as? [[String: Any]])
+        let names = Set(functions.compactMap { ($0["function"] as? [String: Any])?["name"] as? String })
+        XCTAssertTrue(names.contains("read")); XCTAssertTrue(names.contains("save_file")); XCTAssertTrue(names.contains("open_files"))
+        for excluded in ["create_reminder", "create_event", "update_recap"] { XCTAssertFalse(names.contains(excluded), excluded) }
+        let read = try XCTUnwrap(functions.first { ($0["function"] as? [String: Any])?["name"] as? String == "read" })
+        let parameters = try XCTUnwrap((read["function"] as? [String: Any])?["parameters"] as? [String: Any])
+        XCTAssertEqual(Set(try XCTUnwrap(parameters["required"] as? [String])), ["what", "id"])
+        XCTAssertEqual(parameters["additionalProperties"] as? Bool, false)
+    }
+
+    func testTextualCallsOnlyRecoverCompleteStandaloneOfferedReaders() throws {
+        let offered: Set<String> = ["read", "search", "list", "sql", "save_file"]
+        func call(_ content: String) -> OwnModelAskWire.TextualCall { OwnModelAskWire.textualCall(content, offered: offered) }
+
+        guard case .call(let name, let arguments) = call(#"  {"name":"read","arguments":{"what":"conversation","id":"1"}}  "#) else {
+            return XCTFail("Expected a standalone read call")
+        }
+        XCTAssertEqual(name, "read")
+        let parsed = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(arguments.utf8)) as? [String: Any])
+        XCTAssertEqual(parsed["what"] as? String, "conversation"); XCTAssertEqual(parsed["id"] as? String, "1")
+
+        guard case .call(let searchName, let searchArguments) = call(#"{"name":"search","parameters":{"query":"banana"}}"#) else {
+            return XCTFail("Expected parameters shape")
+        }
+        XCTAssertEqual(searchName, "search")
+        XCTAssertTrue(searchArguments.contains("banana"))
+
+        let stringArguments = #"{"what":"conversation","id":"1"}"#
+        let encodedString = try JSONSerialization.data(withJSONObject: ["name": "read", "arguments": stringArguments])
+        guard case .call(let stringName, let decodedArguments) = OwnModelAskWire.textualCall(String(decoding: encodedString, as: UTF8.self), offered: offered) else {
+            return XCTFail("Expected JSON-string arguments shape")
+        }
+        XCTAssertEqual(stringName, "read"); XCTAssertEqual(decodedArguments, stringArguments)
+
+        guard case .call(let fencedName, let fencedArguments) = call("```json\n" + #"{"name":"read","arguments":{"what":"conversation","id":"1"}}"# + "\n```") else {
+            return XCTFail("Expected one whole json fence around a complete read call")
+        }
+        XCTAssertEqual(fencedName, "read"); XCTAssertTrue(fencedArguments.contains("conversation"))
+        guard case .call(let bareFenceName, _) = call("```\n" + #"{"name":"search","parameters":{"query":"banana"}}"# + "\n```") else {
+            return XCTFail("Expected one whole bare fence around a complete read call")
+        }
+        XCTAssertEqual(bareFenceName, "search")
+
+        let rejected = [
+            #"{"name":"read","arguments":{"what":"conversation","id":"1"}}"#: Set(["search"]), // unknown to this offer
+            #"{"name":"save_file","arguments":{}}"#: offered, // writes are never synthesized
+            #"{"name":"create_reminder","parameters":{}}"#: offered,
+            #"{"name":"nope","arguments":{}}"#: offered,
+            "I was unable to find it. {\"name\": \"search\", \"parameters\": {\"query\": \"x\"}}",
+            "Here it is: {\"name\":\"read\",\"arguments\":{\"what\":\"conversation\",\"id\":\"1\"}}",
+            #"{"name":"search","parameters":{"query":"x""#,
+            #"{"name":"search","parameters":{}}{"name":"read","arguments":{}}"#,
+            #"[{"name":"read","arguments":{}}]"#,
+            "Here is a fence:\n```json\n{\"name\":\"read\",\"arguments\":{}}\n```",
+            "```json\n{\"name\":\"search\"",
+            "```json\n{\"name\":\"read\",\"arguments\":{\"what\":\"conversation\",\"id\":\"1\"}}",
+            #"{"name":"read","arguments":{"what":"conversation"},"extra":true}"#,
+            #"{"name":"read","arguments":{},"parameters":{}}"#,
+            #"{"name":"read","arguments":[]}"#,
+            #"{"name":"read"}"#
+        ]
+        for (content, names) in rejected {
+            XCTAssertEqual(OwnModelAskWire.textualCall(content, offered: names), .leakage, content)
+        }
+        XCTAssertEqual(call("Dan agreed to bring the deck. [s1]"), .none)
+        XCTAssertEqual(call(#"{"summary":"ok"}"#), .none)
+        XCTAssertEqual(call(#"The "name" and "parameters" fields describe a tool."#), .none)
+        XCTAssertEqual(call("```swift\nlet value = 1\n```"), .none)
+        XCTAssertEqual(call("```json\n{\"name\":\"Alice\"}\n```"), .none)
+        XCTAssertEqual(call("   "), .none)
+    }
 }
