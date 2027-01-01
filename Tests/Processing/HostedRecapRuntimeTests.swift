@@ -33,7 +33,7 @@ import Security
         let jobs = try fixture.jobs(conversation)
         XCTAssertEqual(jobs.map(\.state), ["done"])
         XCTAssertEqual(try fixture.items(conversation).map(\.text), ["Hosted fixture recap"])
-        let detail = try fixture.database.queue.read { db in
+        let detail = try await fixture.database.queue.read { db in
             try fixture.store.recapDetail(db, conversationID: conversation, importID: nil, startTime: t0, endTime: t0 + 5_000)
         }
         XCTAssertEqual(detail.writtenBy, "Written by Recap Cloud")
