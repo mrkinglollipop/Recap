@@ -686,27 +686,50 @@ final class PendantButtonTests: XCTestCase {
         return (base, spacing, base + Int64(max(0, count - 1)) * spacing)
     }
 
-    private func seedLargeLibrary(_ database: RecapDatabase, count: Int, linesPerConversation: Int) throws {
-        let layout = largeLibraryLayout(count: count, linesPerConversation: linesPerConversation)
-        try database.queue.write { conn in
-            for index in 0..<count {
-                let start = layout.base + Int64(index) * layout.spacing
-                try conn.execute(sql: "INSERT INTO segment(start_time,uid) VALUES(?,?)", arguments: [Double(start) / 1000, UUID().uuidString])
-                let segment = conn.lastInsertedRowID
-                for part in 0..<linesPerConversation {
-                    let chunkStart = start + Int64(part) * 10_000
-                    let chunkEnd = chunkStart + 2_000
-                    try conn.execute(sql: "INSERT INTO transcript_chunk(segment_id,start_time,end_time,text,engine) VALUES(?,?,?,'Line','fixture')",
-                                     arguments: [segment, Double(chunkStart) / 1000, Double(chunkEnd) / 1000])
-                    try conn.execute(sql: "INSERT INTO transcript_change(segment_id,kind,start_time,end_time,words_changed,created_at) VALUES(?,'added',?,?,1,0)",
-                                     arguments: [segment, chunkStart, chunkEnd])
-                }
-            }
+    private struct LargeLibrarySetupTimeout: Error, LocalizedError {
+        let completed: Int
+        let count: Int
+        let lines: Int
+        var errorDescription: String? {
+            "Large library fixture setup timed out after 600 seconds at \(completed)/\(count) conversations (\(lines) lines each)"
         }
+    }
+
+    private func seedLargeLibrary(_ database: RecapDatabase, count: Int, linesPerConversation: Int) throws {
+        let setupStart = DispatchTime.now().uptimeNanoseconds
+        let deadline = setupStart &+ UInt64(600) * 1_000_000_000
+        let layout = largeLibraryLayout(count: count, linesPerConversation: linesPerConversation)
         let settings = try AccountSettings(database: database)
         let builder = ConversationBuilder(store: ProcessingStore(database: database), coverage: { _ in nil },
                                           now: { layout.lastStart + 60_000 }, settings: { .current(defaults: settings) })
-        try builder.drain()
+        let batchSize = 20
+        var completed = 0
+        while completed < count {
+            let batchEnd = min(count, completed + batchSize)
+            if DispatchTime.now().uptimeNanoseconds >= deadline {
+                throw LargeLibrarySetupTimeout(completed: completed, count: count, lines: linesPerConversation)
+            }
+            try database.queue.write { conn in
+                for index in completed..<batchEnd {
+                    let start = layout.base + Int64(index) * layout.spacing
+                    try conn.execute(sql: "INSERT INTO segment(start_time,uid) VALUES(?,?)", arguments: [Double(start) / 1000, UUID().uuidString])
+                    let segment = conn.lastInsertedRowID
+                    for part in 0..<linesPerConversation {
+                        let chunkStart = start + Int64(part) * 10_000
+                        let chunkEnd = chunkStart + 2_000
+                        try conn.execute(sql: "INSERT INTO transcript_chunk(segment_id,start_time,end_time,text,engine) VALUES(?,?,?,'Line','fixture')",
+                                         arguments: [segment, Double(chunkStart) / 1000, Double(chunkEnd) / 1000])
+                        try conn.execute(sql: "INSERT INTO transcript_change(segment_id,kind,start_time,end_time,words_changed,created_at) VALUES(?,'added',?,?,1,0)",
+                                         arguments: [segment, chunkStart, chunkEnd])
+                    }
+                }
+            }
+            try builder.drain()
+            completed = batchEnd
+            if DispatchTime.now().uptimeNanoseconds >= deadline {
+                throw LargeLibrarySetupTimeout(completed: completed, count: count, lines: linesPerConversation)
+            }
+        }
     }
 
     func testHapticPatternsStayOrderedAndDisconnectDropsPendingPulses() throws {
