@@ -379,7 +379,7 @@ struct AIModelScreen: View {
     private func refreshOwnModel() {
         let choice = OwnModelSelection(defaults: claude.defaults)
         ownModelActive = provider?.onDeviceOnly == false && choice.id != nil
-        ownModelTitle = ownModelActive ? (try? choice.profile())?.model.id : nil
+        ownModelTitle = ownModelActive ? (try? choice.profile())?.model.id ?? "Your Own Model" : nil
     }
     private func isSelected(_ id: String) -> Bool {
         guard !ownModelActive else { return false }
@@ -413,8 +413,8 @@ struct AIOtherUsesScreen: View {
             } header: { Text("Questions").textCase(nil) } footer: { Text("Higher effort thinks longer and costs more.") }
             Section {
                 ForEach(AIPreferences.Use.allCases) { use in
-                    NavigationLink { AIUseModelScreen(claude: claude, use: use) } label: {
-                        LabeledContent(use.title, value: claude.useModels[use].map(AIModels.title(model:)) ?? "")
+                    NavigationLink { AIUseModelScreen(claude: claude, use: use, provider: provider) } label: {
+                        LabeledContent(use.title, value: (use.usesOwnModel ? ownModelTitle : nil) ?? claude.useModels[use].map(AIModels.title(model:)) ?? "")
                     }.accessibilityIdentifier("ai.use.\(use.rawValue)")
                 }
             } footer: { Text("Fable is used only where you pick it.") }
@@ -436,7 +436,42 @@ struct AIOtherUsesScreen: View {
 struct AIUseModelScreen: View {
     @ObservedObject var claude: ClaudeSettings
     let use: AIPreferences.Use
+    var provider: ProviderSettings? = nil
+    @State private var personalModel: String?
+
     var body: some View {
+        Group {
+            if let provider, let personalModel {
+                List { RecapRows {
+                    Section {
+                        NavigationLink {
+                            OwnModelSetupScreen(provider: provider, selection: OwnModelSelection(defaults: claude.defaults))
+                        } label: {
+                            Label {
+                                SettingsDataRow("Your Own Model", value: personalModel).privacySensitive()
+                            } icon: {
+                                Image(systemName: "server.rack")
+                            }
+                        }
+                        SettingsDataRow("Effort", value: "Set by model")
+                    } footer: { Text(use.footer) }
+                } }.recapGroupedList().listStyle(.insetGrouped)
+            } else {
+                ordinaryModels
+            }
+        }
+        .navigationTitle(use.title).navigationBarTitleDisplayMode(.inline)
+        .onAppear { claude.refresh(); refreshOwnModel() }
+        .onReceive(NotificationCenter.default.publisher(for: OwnModelSelection.changed)) { _ in refreshOwnModel() }
+    }
+
+    private func refreshOwnModel() {
+        guard use.usesOwnModel, provider?.onDeviceOnly == false else { personalModel = nil; return }
+        let selection = OwnModelSelection(defaults: claude.defaults)
+        personalModel = selection.id == nil ? nil : (try? selection.profile())?.model.id ?? "Your Own Model"
+    }
+
+    private var ordinaryModels: some View {
         AIModelList(claude: claude, vendors: use.vendors, selected: { claude.useChoices[use] == $0 },
                     detail: { AIModels.priceLine(model: $0) }, choose: { claude.choose($0, for: use) }) {
             Section {
@@ -449,8 +484,6 @@ struct AIUseModelScreen: View {
                                  selected: claude.useChoices[use] == nil) { claude.choose(nil, for: use) }
             } footer: { Text(use.footer) }
         }
-        .navigationTitle(use.title).navigationBarTitleDisplayMode(.inline)
-        .onAppear { claude.refresh() }
     }
 }
 
@@ -475,6 +508,7 @@ struct AIModelChoiceRow: View {
 }
 
 extension AIPreferences.Use {
+    var usesOwnModel: Bool { self == .summaries || self == .topics || self == .ideas }
     var title: String {
         switch self {
         case .summaries: "Day & Week Summaries"

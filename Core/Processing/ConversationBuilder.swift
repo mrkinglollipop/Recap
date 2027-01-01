@@ -83,8 +83,7 @@ final class ConversationBuilder {
                                effort: AIPreferences.effort(for: .summaries, defaults).rawValue)
             if rollup != Model(provider: settings.provider, model: settings.model, effort: settings.effort) { settings.rollup = rollup }
             if let choice = OwnModelSelection(defaults: defaults).id {
-                // The local model is scoped to recaps and Ask. Rollups keep their independently selected route.
-                settings.rollup = rollup
+                settings.rollup = nil
                 settings.provider = ProcessingProvider.ownModel.rawValue
                 settings.model = OwnModelSelection.modelID(choice)
                 settings.effort = ProcessingEffort.none.rawValue
@@ -95,7 +94,12 @@ final class ConversationBuilder {
 
         /// One of AI › Other Uses: its model, that model's vendor, and its effort
         /// (`AIPreferences.effort(for:)`). No contract versions apply.
-        static func forUse(_ use: AIPreferences.Use, defaults: AccountSettings = .standard) -> JobSettings {
+        static func forUse(_ use: AIPreferences.Use, defaults: AccountSettings = .standard, includeOwnModel: Bool = true) -> JobSettings {
+            if includeOwnModel, use == .summaries || use == .topics || use == .ideas,
+               let id = OwnModelSelection(defaults: defaults).id {
+                return JobSettings(provider: ProcessingProvider.ownModel.rawValue, model: OwnModelSelection.modelID(id),
+                                   effort: ProcessingEffort.none.rawValue)
+            }
             let model = AIPreferences.model(for: use, defaults)
             return JobSettings(provider: (AIModels.vendor(of: model) ?? .anthropic).rawValue, model: model,
                                effort: AIPreferences.effort(for: use, defaults).rawValue)
@@ -137,7 +141,7 @@ final class ConversationBuilder {
             case "day", "week":
                 let base = rollup ?? Model(provider: provider, model: model, effort: effort)
                 return JobSettings(provider: base.provider, model: base.model,
-                                   effort: ["anthropic", "openai", "google"].contains(base.provider) ? base.effort : kind == "week" ? ProcessingEffort.medium.rawValue : ProcessingEffort.low.rawValue,
+                                   effort: ["anthropic", "openai", "google", "own_model"].contains(base.provider) ? base.effort : kind == "week" ? ProcessingEffort.medium.rawValue : ProcessingEffort.low.rawValue,
                                    promptVersion: RollupContract.promptVersion, schemaVersion: RollupContract.schemaVersion)
             default:
                 return self

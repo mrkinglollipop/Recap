@@ -85,7 +85,7 @@ struct OwnModelSetupScreen: View {
                         .privacySensitive()
                 }
             } header: { Text("Models Found").textCase(nil) }
-            footer: { Text("Recap uses this model for new recaps, rewrites, and Ask.") }
+            footer: { Text("Recap uses this model for new recaps, rewrites, summaries, and Ask.") }
             Section {
                 fullWidthButton("Use Model") { activate(endpoint: endpoint, key: checkedKey) }
                     .disabled(selected == nil || provider.manualOnDeviceOnly)
@@ -97,7 +97,7 @@ struct OwnModelSetupScreen: View {
                 Section {
                     SettingsDataRow("Address", value: saved.endpoint.base.absoluteString).privacySensitive()
                     SettingsDataRow("Model", value: saved.model.id).privacySensitive()
-                    SettingsDataRow("Use for", value: "First Recap, Improve With and Ask")
+                    SettingsDataRow("Use for", value: "First Recap, Improve With, Summaries and Ask")
                 } header: { Text(provider.onDeviceOnly ? "On-Device Only Is On" : "In Use").textCase(nil) }
                 footer: { Text(disclosure) }
                 Section {

@@ -392,31 +392,36 @@ actor TemplateIdeaDrafter {
         // AI › Other Uses › Ideas: defaults to Sonnet on Claude unless the owner selects another model.
         let settings = ConversationBuilder.JobSettings.forUse(.ideas, defaults: defaults)
         let model = settings.model
+        let personal = settings.provider == ProcessingProvider.ownModel.rawValue
         let stamp = now(), threshold = SpendThreshold(defaults: defaults).microUSD
         let route = client.claimSummaryRoute(schemaName: "template_idea")
         let hosted: HostedConversationEligibility?
         if case .hosted(let membership) = route { hosted = .init(joinedAt: membership.joinedAt) } else { hosted = nil }
-        let prepared: (String, String, Int64)?
+        let prepared: (String, String, Int64, [String])?
         do {
-            prepared = try await database.queue.write { db -> (String, String, Int64)? in
+            prepared = try await database.queue.write { db -> (String, String, Int64, [String])? in
                 guard let data = try makeInput(db, hosted) else { return nil }
                 let fingerprint = SHA256.hash(data: data + Data((system + model).utf8)).map { String(format: "%02x", $0) }.joined()
                 if let cached = Self.cached(db, key: cacheKey, fingerprint: fingerprint) { throw Cached(draft: cached) }
-                if !route.usesHostedAllowance, try SpendLedger.over(db, now: stamp, timeZone: .current, threshold: threshold,
+                if !route.usesHostedAllowance, !personal, try SpendLedger.over(db, now: stamp, timeZone: .current, threshold: threshold,
                                                  reserved: SpendHolds.inFlight(db)) { return nil }
                 // Counted with the other template calls under Summaries.
                 try db.execute(sql: "INSERT INTO template_result_attempt(started_at,model,provider) VALUES(?,?,?)", arguments: [stamp, model, settings.provider])
-                return (String(decoding: data, as: UTF8.self), fingerprint, db.lastInsertedRowID)
+                return (String(decoding: data, as: UTF8.self), fingerprint, db.lastInsertedRowID,
+                        personal ? try OwnModelSummaryRouter.privateIntervals(db) : [])
             }
         } catch let hit as Cached {
             return hit.draft
         } catch {
             return nil
         }
-        guard let (input, fingerprint, attempt) = prepared else { return nil }
+        guard let (input, fingerprint, attempt, intervals) = prepared else { return nil }
         var request = StructuredRequest(model: model, system: system, input: input, schemaName: "template_idea", schema: Self.schema)
         request.outputCap = 400
         request.provider = ProcessingProvider(rawValue: settings.provider)
+        if personal {
+            request.personalSummaryGate = { [database] in try database.queue.read(OwnModelSummaryRouter.privateIntervals) == intervals }
+        }
         request.effort = .low
         let snapshot = ProviderModel.storedSnapshot(model: model, defaults: defaults)
         request.supportedParameters = snapshot?.supportedParameters ?? []
@@ -433,6 +438,7 @@ actor TemplateIdeaDrafter {
         let paid = failure as? ProviderFailure
         let unsent = reply == nil && ((paid?.error ?? failure as? ProviderError) == .authentication
             || failure.map(HostedSummaryError.releaseWriterClaim) == true
+            || (personal && failure.map(OwnModelSummaryRouter.didNotComplete) == true)
             || (failure is URLError && ProcessingTransport.classify(failure!, cancelled: false) == .offline))
         let draft = reply.flatMap { $0.outcome == .completed ? Self.validated($0.json, name: fallbackName, context: fallbackContext) : nil }
         let ended = now()
@@ -441,7 +447,7 @@ actor TemplateIdeaDrafter {
                 try db.execute(sql: "DELETE FROM template_result_attempt WHERE id=?", arguments: [attempt])
                 return
             }
-            let cost = reply?.cost ?? paid?.cost ?? .unknown, usage = reply?.usage ?? paid?.usage ?? ProviderUsage()
+            let cost = reply?.cost ?? paid?.cost ?? (personal ? OwnModelSummaryRouter.free : .unknown), usage = reply?.usage ?? paid?.usage ?? ProviderUsage()
             try db.execute(sql: "UPDATE template_result_attempt SET ended_at=?,cost_microusd=?,cost_source=?,input_tokens=?,cached_tokens=?,output_tokens=?,reasoning_tokens=?,response_id=? WHERE id=?",
                            arguments: [ended, cost.microUSD, cost.source.rawValue, usage.inputTokens, usage.cachedTokens, usage.outputTokens,
                                        usage.reasoningTokens, reply?.responseID ?? paid?.responseID, attempt])

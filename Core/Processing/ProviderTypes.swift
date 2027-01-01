@@ -62,6 +62,8 @@ struct StructuredRequest {
     var hostedSourceCheck: ((HostedConversationEligibility) throws -> Void)? = nil
     /// Stable across retries of one writer's input; unrelated writers may send identical text.
     var hostedWorkID: String? = nil
+    /// A local privacy check for each request made by the selected personal summary route.
+    var personalSummaryGate: (@Sendable () throws -> Bool)? = nil
     var cacheKey: String { "recap-\(kind.rawValue)-p\(promptVersion)-s\(schemaVersion)" }
     var effectiveEffort: ProcessingEffort { effort ?? (kind == .week ? .medium : .low) }
     var effectiveOutputCap: Int { outputCap ?? (kind == .ask ? 16000 : kind == .extract ? 8000 : 4000) }

@@ -22,7 +22,7 @@ enum OwnModelError: Error, Equatable, LocalizedError {
         case .invalidReply: "This model didn’t return a usable answer. Choose another model or try again."
         case .doesNotUseTools: "This model doesn’t support the tools Ask needs. Choose another model."
         case .privacyChanged: "Privacy settings changed before Ask could finish. Your question is saved; try again."
-        case .selectionChanged: "Your model settings changed or aren’t available. Your question is saved; check AI settings and try again."
+        case .selectionChanged: "Your model settings changed or aren’t available. Check AI settings and try again."
         case .settingsUnavailable: "Couldn’t save your model settings. Try again."
         case .secureConnection: "Recap couldn’t make a secure connection. Check the address and your computer’s certificate."
         }

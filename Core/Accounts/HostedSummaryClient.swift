@@ -475,11 +475,16 @@ final class HostedSummaryRouter: TopicSummaryClient, @unchecked Sendable {
         try? await hosted.jobStore.consumeSummaryResult(id, scope: scope)
     }
 
-    /// Wraps a personal client when this build has a hosted address and a durable storage root; otherwise returns it unchanged.
+    /// Wrap the saved provider-key route for both personal models and eligible hosted builds.
     static func wrap(_ personal: TopicSummaryClient, database: RecapDatabase, defaults: AccountSettings,
                      now: @escaping () -> Int64 = { Int64((Date().timeIntervalSince1970 * 1000).rounded()) },
-                     info: [String: Any] = Bundle.main.infoDictionary ?? [:]) -> TopicSummaryClient {
-        guard let configuration = HostedCloudConfiguration(info: info), let root = database.storageRoot else { return personal }
+                     info: [String: Any] = Bundle.main.infoDictionary ?? [:],
+                     personalCanStart: @escaping @Sendable () async -> Bool = { true }) -> TopicSummaryClient {
+        let onDeviceOnly: @Sendable () -> Bool = { defaults.bool(forKey: "processing.onDeviceOnly") }
+        let selection = OwnModelSelection(defaults: defaults)
+        guard let configuration = HostedCloudConfiguration(info: info), let root = database.storageRoot else {
+            return OwnModelSummaryRouter(next: personal, selection: selection, onDeviceOnly: onDeviceOnly, canStart: personalCanStart)
+        }
         let store = HostedCloudMembershipStore()
         let outbox = HostedSummaryOutbox.directory(in: root)
         let jobStore = storesLock.withLock {
@@ -488,10 +493,10 @@ final class HostedSummaryRouter: TopicSummaryClient, @unchecked Sendable {
             stores[outbox] = store
             return store
         }
-        let onDeviceOnly: @Sendable () -> Bool = { defaults.bool(forKey: "processing.onDeviceOnly") }
         let executor = HostedSummaryExecutor(configuration: configuration, membershipStore: store, jobStore: jobStore,
                                              now: now, onDeviceOnly: onDeviceOnly)
-        return HostedSummaryRouter(personal: personal, hosted: executor, configuration: configuration,
-                                   membershipStore: store, onDeviceOnly: onDeviceOnly)
+        let hosted = HostedSummaryRouter(personal: personal, hosted: executor, configuration: configuration,
+                                         membershipStore: store, onDeviceOnly: onDeviceOnly)
+        return OwnModelSummaryRouter(next: hosted, selection: selection, onDeviceOnly: onDeviceOnly, canStart: personalCanStart)
     }
 }

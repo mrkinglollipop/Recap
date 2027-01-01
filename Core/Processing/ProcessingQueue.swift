@@ -699,7 +699,7 @@ final class ProcessingQueue {
         }
         if job.requestBody == nil {
             let built = job.kind == "extract" ? try buildGeneration(db, job: job, now: stamp, hosted: hosted, joinedAfter: joinedAfter, ownContext: ownContext)
-                                               : try buildRollup(db, job: job, now: stamp, hosted: hosted)
+                                               : try buildRollup(db, job: job, now: stamp, hosted: hosted, ownContext: ownContext)
             guard built,
                   let built = try Self.job(db, id: jobID), built.state == "queued", built.desired,
                   built.part <= built.parts, built.requestBody != nil else { return nil }
@@ -2612,7 +2612,8 @@ final class ProcessingQueue {
     /// whose title or gist went in, every source span of every item, every person and topic
     /// named, and the inputs of the run behind each summary and item that went in (R51 a, R57 a),
     /// each written once. Nothing here sends or writes an attempt.
-    private func buildRollup(_ db: Database, job: Job, now stamp: Int64, hosted: HostedCloudUsage.RequestLimit? = nil) throws -> Bool {
+    private func buildRollup(_ db: Database, job: Job, now stamp: Int64, hosted: HostedCloudUsage.RequestLimit? = nil,
+                             ownContext: Int? = nil) throws -> Bool {
         let rev = try Int64.fetchOne(db, sql: "SELECT rev FROM rollup_input WHERE scope_key=?", arguments: [job.target]) ?? 0
         guard job.inputRev >= rev else {
             try retire(db, generation: job.generation, at: stamp)
@@ -2639,7 +2640,16 @@ final class ProcessingQueue {
         let schema = try JSONDecoder().decode(ProviderJSON.self, from: Data(RollupContract.schema(job.kind).utf8))
         let prompt = RollupContract.prompt(job.kind)
         let schemaName = RollupContract.schemaName(job.kind)
-        if let hosted {
+        if provider == .ownModel {
+            let instructions = OwnModelClient.recapInstructions(system: prompt, schema: RollupContract.schema(job.kind))
+            let estimate = OwnModelClient.tokenEstimate(instructions) + OwnModelClient.tokenEstimate(input)
+            do {
+                _ = try OwnModelClient.outputBudget(context: ownContext, requested: StructuredRequest.defaultCap(kind), inputTokens: estimate)
+            } catch {
+                _ = try fail(db, job, attempts: job.attempts, code: OwnModelRecapRetry.context, at: stamp)
+                return false
+            }
+        } else if let hosted {
             let format = try HostedChatWire.responseFormat(schemaName: schemaName, schema: schema)
             let formatBytes = try HostedChatWire.encodedByteCount(format)
             let fits: (String) -> Bool = { candidate in
@@ -2669,7 +2679,9 @@ final class ProcessingQueue {
             request.reasoning = model.reasoning
         }
         let body: Data
-        if let hosted {
+        if provider == .ownModel {
+            body = try JSONEncoder().encode(OwnModelRecapWire(system: prompt, input: input, schema: RollupContract.schema(job.kind)))
+        } else if let hosted {
             body = try HostedChatWire.body(for: request, maxOutputTokens: hosted.maxOutputTokens)
             guard body.count <= hosted.maxPartBytes,
                   let envelope = try? HostedChatWire.envelope(kind: .summary, requestBodies: [body]),
