@@ -177,6 +177,34 @@ final class TP1CheckpointTests: XCTestCase {
         XCTAssertEqual(replaced.audioSpans.map(\.count), [200])
         XCTAssertEqual(replaced.audioSpans.first?.start, 2_000_000)
     }
+    func testGrowingOpenCaptureDoesNotRewriteTheCountsUntilItCloses() async throws {
+        let (repository, _) = try fixture()
+        let cache = try XCTUnwrap(repository.database.filePath) + "-audio-counts.plist"
+        let cacheURL = URL(fileURLWithPath: cache)
+        let capture = try CaptureStore(directory: repository.root)
+        for frame in 0..<125 {
+            try capture.append(.init(arrivalUnixMilliseconds: 2_000_000 + UInt64(frame * 20),
+                                     packetID: UInt16(frame), source: .live, opus: CaptureSilence.packet))
+        }
+        let url = try XCTUnwrap(capture.segmentURLs().first)
+        try repository.register(url: url)
+        let reader = TranscriptionProgressReader(), start = Date(timeIntervalSince1970: 3_000)
+        let initial = try await reader.read(repository: repository, at: start)
+        let snapshot = try Data(contentsOf: cacheURL)
+
+        try capture.append(.init(arrivalUnixMilliseconds: 2_002_500, packetID: 125, source: .live, opus: CaptureSilence.packet))
+        let grown = try await reader.read(repository: repository, at: start.addingTimeInterval(60))
+        XCTAssertEqual(grown.first(where: { $0.start == 2_000_000 })?.audioSpans.first?.count, 126)
+        XCTAssertEqual(try Data(contentsOf: cacheURL), snapshot, "growing one entry must not rewrite the full cache")
+        let recovered = try await TranscriptionProgressReader().read(repository: repository, at: start.addingTimeInterval(61))
+        XCTAssertEqual(recovered.map(\.audioSpans), grown.map(\.audioSpans), "a relaunch still reconstructs current progress")
+        XCTAssertNotEqual(initial.map(\.audioSpans), grown.map(\.audioSpans))
+
+        try capture.close()
+        _ = try await reader.read(repository: repository, at: start.addingTimeInterval(120))
+        XCTAssertNotEqual(try Data(contentsOf: cacheURL), snapshot, "closing publishes the final count even without a new append")
+    }
+
     func testReplacementExpiryReopensAtLastCheckpointForLocalAndCloud() async throws {
         for provenance in [STTProvenance.parakeet, STTProvenance(engine: "cloud",model: "fake",quantization: "",version: "1",rank: 30)] {
             let (r,_) = try fixture(); try await draft(r)
