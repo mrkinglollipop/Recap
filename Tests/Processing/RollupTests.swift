@@ -129,6 +129,42 @@ final class RollupTests: XCTestCase {
     private let footings: [(String, Int64, Int64)] = [("we need new footings", t0, t0 + 5_000), ("I will send the photos", t0 + 10_000, t0 + 15_000)]
     private let one = extractionJSON(title: "Deck footing plan", gist: "Dan and I agreed on footings", items: [ItemSpec(text: "Footings need 4 inches")])
 
+    func testPersonalDaySummaryUsesItsOwnWireAndAppliesThroughTheRollupValidator() async throws {
+        let kit = try Kit()
+        try kit.extracted(footings, one)
+        let defaults = try AccountSettings(database: kit.f.database)
+        let selection = OwnModelSelection(defaults: defaults, items: FakeArchiveSecItems())
+        try selection.activate(endpoint: OwnModelEndpoint("https://desk.example.com/proxy"),
+                               model: .init(id: "fixture", context: 32768), key: nil)
+        let settings = ConversationBuilder.JobSettings.current(defaults: defaults)
+        let rev = try kit.scope().rev
+        try kit.f.write { db in
+            try ExtractionJobs.queue(db, kind: "day", target: dayKey, rev: rev, reason: "stale",
+                                     settings: settings.forKind("day"), now: kit.f.now, route: "live")
+        }
+        let cloud = FakeProcessingHTTP { _, _ in
+            XCTFail("The selected personal model owns this summary")
+            return (Data(), 500, [:])
+        }
+        let item = try kit.ref("Footings need 4 inches")
+        let client = OwnModelClient { request, _, _ in
+            XCTAssertEqual(request.url?.host(), "desk.example.com")
+            let body = try XCTUnwrap(request.httpBody)
+            XCTAssertTrue(String(decoding: body, as: UTF8.self).contains("Deck footing plan"))
+            return (200, try JSONSerialization.data(withJSONObject: [
+                "choices": [["message": ["content": simpleDay([item])], "finish_reason": "stop"]]
+            ]))
+        }
+        let transport = ProcessingTransport(queue: kit.f.queue, http: cloud, keys: FakeKeys(), pauses: kit.f.pauses,
+                                            isOnDeviceOnly: { false }, now: { kit.f.now }, defaults: defaults,
+                                            ownModel: selection, ownModelClient: client)
+        try await transport.launch()
+        XCTAssertEqual(try kit.latest().state, "done")
+        XCTAssertEqual(try kit.summaryRev(), rev)
+        XCTAssertEqual(try kit.f.count("SELECT COUNT(*) FROM run WHERE provider='own_model' AND kind='day'"), 1)
+        XCTAssertTrue(cloud.uploads.isEmpty)
+    }
+
     /// The golden fixture: A (title, gist, Dan, the Deck topic; a confirmed follow-up with a said
     /// date a week later, a fact, a dropped decision, and a held repeat), B (items, summary
     /// cleared, R58) and C (ambient).

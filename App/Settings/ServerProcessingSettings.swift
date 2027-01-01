@@ -334,7 +334,11 @@ enum ServerProcessingWording {
     }
     /// The live route for `recaps(onDeviceOnly:model:)`.
     static func recaps(_ settings: AccountSettings, keys: ProviderKeyStoring = KeyStore()) -> String {
-        recaps(onDeviceOnly: settings.bool(forKey: "processing.onDeviceOnly"), model: AIPreferences.firstRecapModel(settings, keys: keys))
+        let onDeviceOnly = settings.bool(forKey: "processing.onDeviceOnly")
+        if !onDeviceOnly, OwnModelSelection(defaults: settings).id != nil {
+            return "Your first recap is written on your computer using text, not audio."
+        }
+        return recaps(onDeviceOnly: onDeviceOnly, model: AIPreferences.firstRecapModel(settings, keys: keys))
     }
     /// How to get out of Server only's wait: the same words wherever the wait shows (Transcription, Home, this screen).
     static let waitExit = "choose another option in Where Recap Does Its Work to transcribe them on this iPhone"

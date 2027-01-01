@@ -15,6 +15,7 @@ struct PrivacySettingsScreen: View {
     private var recapAndQuestionDestination: String {
         if settings.onDeviceOnly { return "On iPhone" }
         let defaults = settings.defaults, keys = settings.keys
+        if OwnModelSelection(defaults: defaults).id != nil { return "Your computer" }
         let selected = [AIPreferences.firstRecapVendor(defaults, keys: keys), AIPreferences.vendor(defaults, keys: keys),
                         AIPreferences.askVendor(defaults, keys: keys)]
         var names = AIModels.vendors.filter { vendor in

@@ -152,6 +152,7 @@ struct AccountLocalEraser {
         attempt { try HostedDeletionReceiptStore(items: items).remove() }
         // Provider keys sync through iCloud Keychain; remove every one, including per-account items.
         attempt { try KeyStore(secItems: items).deleteEveryKey() }
+        attempt { try OwnModelSelection.erase(items: items) }
         for service in ["recap.session", "recap.provider-key", "recap.notion-token"] {
             for synced in [false, true] {
                 attempt {

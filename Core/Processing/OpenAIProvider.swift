@@ -146,6 +146,7 @@ enum AIModels {
         return family
     }
     static func title(model: String) -> String {
+        if OwnModelSelection.isModelID(model) { return "Your Own Model" }
         switch vendor(of: model) ?? ModelCatalog.family(of: model) {
         case .openai?: return OpenAIAPI.title(model: model)
         case .google?: return GeminiAPI.title(model: model)
@@ -154,6 +155,7 @@ enum AIModels {
     }
     /// The name a sentence uses: "Claude Haiku 5.5", "GPT-6.2 Sol", "Gemini 4 Hydrogen" (their titles already name them).
     static func fullTitle(model: String) -> String {
+        if OwnModelSelection.isModelID(model) { return "Your Own Model" }
         switch vendor(of: model) {
         case .anthropic?: return "Claude " + ClaudeAPI.title(model: model)
         case .openai?: return OpenAIAPI.title(model: model)

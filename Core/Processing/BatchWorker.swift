@@ -56,7 +56,7 @@ struct BatchRouteState: @unchecked Sendable {
     /// A first recap on Claude follows Claude's verification and Half-Price Catch-Up switch while Improve
     /// With is ChatGPT (whose provider setting would otherwise pick xAI's keys). OpenAI has no batch route.
     func isUsable(for provider: ProcessingProvider) -> Bool {
-        provider != .openai && provider != .google && isUsable(claude: provider == .anthropic)
+        provider != .openai && provider != .google && provider != .ownModel && isUsable(claude: provider == .anthropic)
     }
     private func routeState(claude: Bool) -> State {
         defaults.string(forKey: claude ? Self.claudeRouteKey : Self.routeKey).flatMap(State.init(rawValue:)) ?? .unverified

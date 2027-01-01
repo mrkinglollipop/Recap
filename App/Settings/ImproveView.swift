@@ -34,11 +34,11 @@ struct ImproveView: View {
                                 Text(plan.extractCount > 0 ? "Improve \(plan.extractCount) \(plan.extractCount == 1 ? "Recap" : "Recaps")" : "Rebuild \(plan.rollupCount) \(plan.rollupCount == 1 ? "Summary" : "Summaries")")
                                 Text(estimate(plan)).font(.footnote.weight(.regular)).opacity(0.75)
                             }
-                        }.buttonStyle(SpendButtonStyle()).disabled(model.busy || model.settings.onDeviceOnly || !model.settings.improveKeySaved)
+                        }.buttonStyle(SpendButtonStyle()).disabled(model.busy || model.settings.onDeviceOnly || !model.canImprove(plan))
                             .listRowBackground(Color.clear).listRowInsets(EdgeInsets())
                     } footer: {
                         if model.settings.onDeviceOnly { Text("Turn off On-device only to improve recaps.") }
-                        else if !model.settings.improveKeySaved { Text("Save your API key first.") }
+                        else if !model.canImprove(plan) { Text("Save your API key first.") }
                         else if plan.estimateMicroUSD == nil && plan.extractCount > 0 && !model.threshold.isNoLimit { Text("Updates wait while this runs.") }
                     }
                 }
@@ -52,9 +52,11 @@ struct ImproveView: View {
             }
     }
     static func modelTitle(_ settings: ConversationBuilder.JobSettings) -> String {
-        AIModels.vendor(of: settings.model) == nil ? settings.model : AIModels.title(model: settings.model)
+        if settings.provider == ProcessingProvider.ownModel.rawValue { return "Your Own Model" }
+        return AIModels.vendor(of: settings.model) == nil ? settings.model : AIModels.title(model: settings.model)
     }
     private func estimate(_ plan: ImprovePlan) -> String {
+        if plan.settings.provider == ProcessingProvider.ownModel.rawValue { return "No paid key is used" }
         guard let cost = plan.estimateMicroUSD else { return plan.extractCount > 0 ? "Cost not known yet" : "" }
         return "About \(SpendOverview.dollars(cost))" + (plan.needsExtraConfirmation ? " · over your limit" : plan.route == "batch" && model.context.batchUsable ? " · about a day" : "")
     }
@@ -111,17 +113,23 @@ struct ImproveConfirmSheet: View {
                 Form { RecapRows {
                     if model.changedPlan { Text("Now \(plan.extractCount) recaps. Review before starting.") }
                     Section {
-                        LabeledContent("Cost", value: plan.estimateMicroUSD.map { "about \(SpendOverview.dollars($0))" } ?? "Not known")
+                        LabeledContent("Cost", value: plan.settings.provider == ProcessingProvider.ownModel.rawValue ? "No paid key" :
+                                       plan.estimateMicroUSD.map { "about \(SpendOverview.dollars($0))" } ?? "Not known")
                         if !plan.needsExtraConfirmation {
-                            if plan.route == "batch" && model.context.batchUsable { LabeledContent("Ready In", value: "About a Day") }
-                            else { LabeledContent { Text("Right away") } label: { SpendRowTitle(title: "Starts", subtitle: model.routeReason) } }
+                            if plan.settings.provider == ProcessingProvider.ownModel.rawValue {
+                                LabeledContent("Starts", value: "When your computer answers")
+                            } else if plan.route == "batch" && model.context.batchUsable {
+                                LabeledContent("Ready In", value: "About a Day")
+                            } else {
+                                LabeledContent { Text("Right away") } label: { SpendRowTitle(title: "Starts", subtitle: model.routeReason) }
+                            }
                         }
                     }
                     if plan.needsExtraConfirmation { Label("You’re over your \(SpendUI.limit(model.threshold.microUSD)) limit.", systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }
                     else if plan.estimateMicroUSD == nil && !model.threshold.isNoLimit { Text("Updates wait while this runs.").foregroundStyle(.secondary) }
                     Section {
                         Button(plan.needsExtraConfirmation ? "Improve Anyway" : "Improve \(plan.extractCount) Recaps") { model.queueImprove(confirmed: true) }
-                            .buttonStyle(SpendButtonStyle()).disabled(model.busy || model.settings.onDeviceOnly || !model.settings.improveKeySaved)
+                            .buttonStyle(SpendButtonStyle()).disabled(model.busy || model.settings.onDeviceOnly || !model.canImprove(plan))
                         Button("Cancel") { model.confirming = false }.buttonStyle(SpendButtonStyle(secondary: true))
                     }.listRowBackground(Color.clear).listRowInsets(EdgeInsets())
                     if let error = model.error { Text(error) }

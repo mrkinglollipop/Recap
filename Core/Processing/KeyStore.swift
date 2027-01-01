@@ -5,6 +5,9 @@ enum ProcessingProvider: String, CaseIterable, Codable, Identifiable {
     case xai, openrouter, anthropic, openai
     /// GEM1: Google's Gemini uses the owner's Gemini API keys.
     case google
+    case ownModel = "own_model"
+    /// Cloud menus and provider-account sweeps still list just the existing vendors.
+    static let allCases: [Self] = [.xai, .openrouter, .anthropic, .openai, .google]
     /// DEF1 + R175 (SO-B): recaps and questions always use Claude (`JobSettings.current`), so a saved
     /// Claude key means Claude Opus unless the owner picked another model (Fable 5.2 is one, FABLE1). A missing or
     /// obsolete Claude id resolves to Opus 5.5; questions default to "Same as Recaps".
@@ -19,6 +22,7 @@ enum ProcessingProvider: String, CaseIterable, Codable, Identifiable {
         case .anthropic: return "Claude"
         case .openai: return "OpenAI"
         case .google: return "Google"
+        case .ownModel: return "Your Own Model"
         case .xai: return "xAI"
         case .openrouter: return "OpenRouter"
         }
@@ -28,6 +32,7 @@ enum ProcessingProvider: String, CaseIterable, Codable, Identifiable {
         case .anthropic: return "claude-opus-5-5"
         case .openai: return "gpt-6.2-sol"
         case .google: return "gemini-4-hydrogen"
+        case .ownModel: return "Your Own Model"
         case .xai: return "grok-4.7"
         case .openrouter: return "x-ai/grok-4.7"
         }

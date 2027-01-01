@@ -78,9 +78,11 @@ final class HostedAskTests: XCTestCase {
         try old.queue.close()
 
         var statements: [String] = []
-        let upgraded = try RecapDatabase(path: path, onStatement: { statements.append($0) })
+        let traced = try RecapDatabase(path: path, onStatement: { statements.append($0) }, stopAfter: "hosted-ask-exchanges")
         XCTAssertFalse(statements.contains { $0.lowercased().contains("foreign_key_check") },
                        "An additive migration should not validate every existing foreign key")
+        try traced.queue.close()
+        let upgraded = try RecapDatabase(path: path)
         try upgraded.queue.read { db in
             XCTAssertTrue(try db.columns(in: "ask_exchange").map(\.name).contains("hosted"))
             let rows = try Row.fetchAll(db, sql: "SELECT answer,engine,hosted FROM ask_exchange ORDER BY id")

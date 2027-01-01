@@ -400,6 +400,7 @@ final class ProcessingQueue {
         case .anthropic: return ClaudeProviderAdapter()
         case .openai: return OpenAIProviderAdapter()
         case .google: return GoogleProviderAdapter()
+        case .ownModel: return OwnModelRejectedProvider()
         }
     }
     static func routing(_ error: String?) -> Routing {
@@ -553,11 +554,11 @@ final class ProcessingQueue {
     /// One transaction: builds the request if this generation has none yet (every part at once,
     /// with its `job_input`), inserts the attempt with no outcome and sets `sending`. `gate` is
     /// read inside the transaction: with "On-device only" on nothing changes and nil comes back.
-    func prepare(jobID: Int64, gate: () -> Bool) throws -> Prepared? {
+    func prepare(jobID: Int64, ownContext: Int? = nil, gate: () -> Bool) throws -> Prepared? {
         let heatCost = HeatActivity.begin(); defer { HeatActivity.end("ai_prepare", heatCost) } // CPU per step (cloud-only audit)
         let stamp = now()
         return try store.database.queue.write { db in
-            try prepare(db, jobID: jobID, stamp: stamp, gate: gate)
+            try prepare(db, jobID: jobID, stamp: stamp, gate: gate, ownContext: ownContext)
         }
     }
 
@@ -626,7 +627,7 @@ final class ProcessingQueue {
     }
 
     private func prepare(_ db: Database, jobID: Int64, stamp: Int64, gate: () -> Bool,
-                         hosted: HostedCloudUsage.RequestLimit? = nil, joinedAfter: Int64? = nil) throws -> Prepared? {
+                         hosted: HostedCloudUsage.RequestLimit? = nil, joinedAfter: Int64? = nil, ownContext: Int? = nil) throws -> Prepared? {
         guard gate() else { return nil }
         guard var job = try Self.job(db, id: jobID), Self.kinds.contains(job.kind), job.state == "queued", job.desired,
               job.part <= job.parts, job.nextAttemptAt <= stamp, !Self.routing(job.error).probe else { return nil }
@@ -690,14 +691,15 @@ final class ProcessingQueue {
         }
         // P9 (flow 10): a transcript replacement none of whose parts was ever attempted is held
         // whole while spend is over the threshold, built or not (a local build sends nothing).
-        if job.reason == "transcript_replaced", job.error != "released", try SpendHolds.untouched(db, generation: job.generation),
+        if job.provider != ProcessingProvider.ownModel.rawValue, job.reason == "transcript_replaced", job.error != "released",
+           try SpendHolds.untouched(db, generation: job.generation),
            try holdReplacements(db, SpendHolds.inFlight(db)) {
             try SpendHolds.hold(db, generation: job.generation, now: stamp)
             return nil
         }
         if job.requestBody == nil {
-            let built = job.kind == "extract" ? try buildGeneration(db, job: job, now: stamp, hosted: hosted, joinedAfter: joinedAfter)
-                                               : try buildRollup(db, job: job, now: stamp, hosted: hosted)
+            let built = job.kind == "extract" ? try buildGeneration(db, job: job, now: stamp, hosted: hosted, joinedAfter: joinedAfter, ownContext: ownContext)
+                                               : try buildRollup(db, job: job, now: stamp, hosted: hosted, ownContext: ownContext)
             guard built,
                   let built = try Self.job(db, id: jobID), built.state == "queued", built.desired,
                   built.part <= built.parts, built.requestBody != nil else { return nil }
@@ -705,7 +707,7 @@ final class ProcessingQueue {
         }
         if try keepPrivate(db, job) { return nil }
         guard let provider = ProcessingProvider(rawValue: job.provider), let body = job.requestBody else { return nil }
-        guard try allowPurchase(db, job: job, at: stamp) else { return nil }
+        guard try provider == .ownModel || allowPurchase(db, job: job, at: stamp) else { return nil }
         // A hold marker is needed only while an unsent job can be reconsidered. Once the
         // attempt starts, completion owns the job and the marker must not accumulate.
         try Self.clearRecoveryHold(db, jobID: job.id)
@@ -823,12 +825,14 @@ final class ProcessingQueue {
         }
     }
     private static func hasCalendarLine(_ body: Data) -> Bool {
+        // CALU2: an ALL-DAY line is calendar context too.
+        func calendar(_ text: String) -> Bool { text.contains("\nCALENDAR:") || text.contains("\nALL-DAY:") }
         guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return false }
+        // OwnModelRecapWire carries the whole rendered user input in a top-level string.
+        if let input = object["input"] as? String { return calendar(input) }
         let messages = (object["input"] as? [[String: Any]]) ?? (object["messages"] as? [[String: Any]]) ?? []
         return messages.contains { message in
             guard message["role"] as? String == "user" else { return false }
-            // CALU2: an ALL-DAY line is calendar context too.
-            func calendar(_ text: String) -> Bool { text.contains("\nCALENDAR:") || text.contains("\nALL-DAY:") }
             if let text = message["content"] as? String { return calendar(text) }
             // CTXI2: with photos the content is image blocks then the text.
             let blocks = message["content"] as? [[String: Any]] ?? []
@@ -1446,6 +1450,107 @@ final class ProcessingQueue {
         }
     }
 
+    /// Settles a personal-model attempt on the normal generation/apply path. Nothing here can
+    /// reserve paid work, and the queue keeps the same generation while the computer is away.
+    func receiveOwnModel(_ prepared: Prepared, _ result: Result<Data, OwnModelError>, cancelled: Bool = false) throws -> Receipt {
+        let stamp = now()
+        return try store.database.queue.write { db in
+            guard prepared.provider == .ownModel, let job = try Self.job(db, id: prepared.jobID), job.state == "sending",
+                  try Bool.fetchOne(db, sql: "SELECT ended_at IS NULL FROM job_attempt WHERE id=? AND job_id=?",
+                                    arguments: [prepared.attemptID, job.id]) == true else { return .ignored }
+            guard try !isObsolete(db, job), try !isKeptPrivate(db, job) else {
+                try close(db, prepared.attemptID, outcome: nil, fallback: "unknown", at: stamp)
+                try Self.closedUnsent(db, prepared.attemptID)
+                return try stop(db, job, at: stamp)
+            }
+            let marks = Self.marks(job.error)
+            if !cancelled, case .success(let data) = result, let json = try? JSONDecoder().decode(ProviderJSON.self, from: data),
+               Self.parses(json, kind: prepared.kind) {
+                let finished = StructuredResult(json: json, usage: ProviderUsage(), cost: .init(microUSD: 0, source: .provider),
+                                                responseID: nil, outcome: .completed)
+                try close(db, prepared.attemptID, outcome: .success(finished), fallback: "ok", at: stamp)
+                try db.execute(sql: "UPDATE job SET state='received', response_body=?, error=?, updated_at=? WHERE id=?",
+                               arguments: [try JSONEncoder().encode(json), marks == Marks() ? nil : Self.code("received", marks), stamp, job.id])
+                return .received
+            }
+            try close(db, prepared.attemptID, outcome: nil, fallback: "error", at: stamp)
+            // There is no personal API account or charge. Cancelled and offline sends don't consume retry allowance.
+            try Self.closedUnsent(db, prepared.attemptID)
+            if cancelled {
+                return try setBack(db, job, counted: false, code: Self.code("interrupted", marks),
+                                   next: stamp + OwnModelRecapRetry.waitMilliseconds(previousWait: false), at: stamp)
+            }
+            switch result {
+            case .failure(.unreachable):
+                let waited = OwnModelRecapRetry.isWaiting(job.error)
+                let next = stamp + OwnModelRecapRetry.waitMilliseconds(previousWait: waited)
+                // A sleeping computer is shared by every queued recap on this route; do not
+                // open one failed TCP connection per conversation in a large queue.
+                try delayOwnModelJobs(db, model: job.model, until: next)
+                return try setBack(db, job, counted: false, code: Self.code(OwnModelRecapRetry.waiting, marks), next: next, at: stamp)
+            case .failure(.contextLimit):
+                return try fail(db, job, attempts: job.attempts, code: OwnModelRecapRetry.context, at: stamp)
+            case .failure(.outputLimit):
+                let cap = job.outputCap ?? prepared.outputCap
+                guard cap <= StructuredRequest.defaultCap(prepared.kind), job.attempts + 1 < Self.maxAttempts else {
+                    return try fail(db, job, attempts: job.attempts + 1, code: "incomplete", at: stamp)
+                }
+                return try requeue(db, job, attempts: job.attempts + 1, next: stamp, code: Self.code("incomplete", marks),
+                                   cap: cap * 2, at: stamp)
+            case .failure(.localNetworkDenied), .failure(.secureConnection), .failure(.authentication),
+                 .failure(.publicHTTP), .failure(.invalidAddress), .failure(.wrongServer):
+                return try fail(db, job, attempts: job.attempts, code: OwnModelRecapRetry.connection, at: stamp)
+            case .failure(.settingsUnavailable), .failure(.noModels), .failure(.unavailable):
+                return try fail(db, job, attempts: job.attempts, code: OwnModelRecapRetry.settings, at: stamp)
+            default:
+                return try malformed(db, job, marks, at: stamp)
+            }
+        }
+    }
+
+    func failUnconfiguredOwnModel(_ job: Job, code: String = OwnModelRecapRetry.settings) throws {
+        let stamp = now()
+        try store.database.queue.write { db in
+            guard let current = try Self.job(db, id: job.id), current.provider == ProcessingProvider.ownModel.rawValue,
+                  current.state == "queued", current.desired else { return }
+            if try keepPrivate(db, current) { return }
+            _ = try fail(db, current, attempts: current.attempts, code: code, at: stamp)
+        }
+    }
+
+    func deferOwnModel(_ job: Job) throws {
+        let stamp = now()
+        try store.database.queue.write { db in
+            guard let current = try Self.job(db, id: job.id), current.provider == ProcessingProvider.ownModel.rawValue,
+                  current.state == "queued", current.desired else { return }
+            if try keepPrivate(db, current) { return }
+            let waited = OwnModelRecapRetry.isWaiting(current.error)
+            let next = stamp + OwnModelRecapRetry.waitMilliseconds(previousWait: waited)
+            try delayOwnModelJobs(db, model: job.model, until: next)
+        }
+    }
+
+    private func delayOwnModelJobs(_ db: Database, model: String, until next: Int64) throws {
+        // Replace the waiting reason, not the retry marks on jobs whose earlier reply failed validation.
+        try db.execute(sql: """
+            UPDATE job SET next_attempt_at=MAX(next_attempt_at,?), error=? ||
+                CASE WHEN INSTR(error,';')>0 THEN SUBSTR(error,INSTR(error,';')) ELSE '' END
+              WHERE provider='own_model' AND model=? AND desired=1 AND state='queued'
+            """, arguments: [next, OwnModelRecapRetry.waiting, model])
+    }
+
+    /// Waking the foreground app gives waiting recaps one new chance without removing their
+    /// marker or making the background scheduler poll every time unrelated work runs.
+    func wakeOwnModel() throws {
+        let stamp = now()
+        try store.database.queue.write { db in
+            try db.execute(sql: """
+                UPDATE job SET next_attempt_at=MIN(next_attempt_at,?) WHERE provider='own_model'
+                  AND desired=1 AND state='queued' AND error LIKE 'own_model_waiting%'
+                """, arguments: [stamp])
+        }
+    }
+
     /// Reopen the original attempt description, never reserve a second purchase to retrieve a reply.
     func serverRecapPrepared(_ db: Database, _ part: ServerFirstRecapHandoff.Part) throws -> Prepared? {
         guard let job = try Self.job(db, id: part.jobID), let provider = ProcessingProvider(rawValue: job.provider),
@@ -1866,7 +1971,8 @@ final class ProcessingQueue {
     /// (Improve, the wand, an Ask redo) and every other kind keep `settings`.
     static func routed(_ db: Database, kind: String, reason: String, target: String,
                        _ settings: ConversationBuilder.JobSettings) throws -> ConversationBuilder.JobSettings {
-        guard kind == "extract", !ConversationBuilder.JobSettings.pickedModelReasons.contains(reason),
+        guard kind == "extract", settings.provider != ProcessingProvider.ownModel.rawValue,
+              !ConversationBuilder.JobSettings.pickedModelReasons.contains(reason),
               let model = try RuleProcessingIntervals.recapModel(db, conversation: target), model != settings.model else { return settings }
         return settings.picking(model)
     }
@@ -2060,7 +2166,7 @@ final class ProcessingQueue {
     /// the same line ranges for every live part. Otherwise it waits while a part is in flight,
     /// then restarts the generation whole. Returns false when nothing may be sent now.
     private func buildGeneration(_ db: Database, job: Job, now stamp: Int64,
-                                 hosted: HostedCloudUsage.RequestLimit? = nil, joinedAfter: Int64? = nil) throws -> Bool {
+                                 hosted: HostedCloudUsage.RequestLimit? = nil, joinedAfter: Int64? = nil, ownContext: Int? = nil) throws -> Bool {
         var rows = try Row.fetchAll(db, sql: "SELECT * FROM job WHERE generation=? ORDER BY part", arguments: [job.generation]).map(Job.init)
         func failGeneration(_ code: String) throws -> Bool {
             try db.execute(sql: "UPDATE job SET state='failed', error=?, updated_at=? WHERE generation=? AND state IN ('held','queued') AND part<=parts",
@@ -2240,13 +2346,22 @@ final class ProcessingQueue {
                                                                    responseFormatBytes: hostedResponseFormatBytes)
             builder.tokenLimit = hosted.maxInputTokens + 1
         }
+        if provider == .ownModel {
+            let window = ownContext ?? OwnModelClient.defaultContext
+            let cap = min(1800, window / 4)
+            let instructions = OwnModelClient.recapInstructions(system: ExtractionContract.prompt, schema: ExtractionContract.schema)
+            builder.estimateTokens = OwnModelClient.tokenEstimate
+            builder.separatesRequestFraming = true
+            builder.framingTokens = OwnModelClient.tokenEstimate(instructions) + OwnModelClient.framingReserve
+            builder.tokenLimit = window - cap
+        }
         let parts: [ExtractionInputBuilder.Part]
         do {
             parts = try builder.build(context, identity: .init(target: job.target, inputRevision: job.inputRev, provider: job.provider, model: job.model, effort: job.effort))
         } catch let error as ExtractionInputBuilder.BuildError {
             switch error {
             case .contextTooLarge, .unsplittableLine:
-                return try failGeneration(hosted == nil ? "build_failed" : "hosted_too_large")
+                return try failGeneration(provider == .ownModel ? OwnModelRecapRetry.context : hosted == nil ? "build_failed" : "hosted_too_large")
             case .invalidSource:
                 return try failGeneration("build_failed")
             }
@@ -2289,7 +2404,7 @@ final class ProcessingQueue {
         // each with the part whose lines are nearest. A build is always a new recap or a Redo, so turning the
         // switch on never rewrites a recap. Only identifiers go into the stored body; the JPEG is read at send.
         var partPhotos: [Int: [String]] = [:]
-        if importID == nil, let library = PhotoContext.shared.library, library.canRead {
+        if provider != .ownModel, importID == nil, let library = PhotoContext.shared.library, library.canRead {
             let photoSettings = try AccountSettings(database: store.database)
             if photoSettings.bool(forKey: PhotoPreferences.showKey), photoSettings.bool(forKey: PhotoPreferences.claudeKey) {
                 let chosen = try ConversationPhotos.forClaude(db, conversation: conversationID, library: library)
@@ -2311,7 +2426,10 @@ final class ProcessingQueue {
                 request.reasoning = model.reasoning
             }
             let body: Data
-            if let hosted {
+            if provider == .ownModel {
+                request.outputCap = min(1800, (ownContext ?? OwnModelClient.defaultContext) / 4)
+                body = try JSONEncoder().encode(OwnModelRecapWire(system: request.system, input: request.input, schema: ExtractionContract.schema))
+            } else if let hosted {
                 body = try HostedChatWire.body(for: request, maxOutputTokens: hosted.maxOutputTokens)
                 guard body.count <= hosted.maxPartBytes else { return try failGeneration("hosted_too_large") }
             } else { body = try Self.adapter(provider).body(for: request) }
@@ -2496,7 +2614,8 @@ final class ProcessingQueue {
     /// whose title or gist went in, every source span of every item, every person and topic
     /// named, and the inputs of the run behind each summary and item that went in (R51 a, R57 a),
     /// each written once. Nothing here sends or writes an attempt.
-    private func buildRollup(_ db: Database, job: Job, now stamp: Int64, hosted: HostedCloudUsage.RequestLimit? = nil) throws -> Bool {
+    private func buildRollup(_ db: Database, job: Job, now stamp: Int64, hosted: HostedCloudUsage.RequestLimit? = nil,
+                             ownContext: Int? = nil) throws -> Bool {
         let rev = try Int64.fetchOne(db, sql: "SELECT rev FROM rollup_input WHERE scope_key=?", arguments: [job.target]) ?? 0
         guard job.inputRev >= rev else {
             try retire(db, generation: job.generation, at: stamp)
@@ -2523,7 +2642,16 @@ final class ProcessingQueue {
         let schema = try JSONDecoder().decode(ProviderJSON.self, from: Data(RollupContract.schema(job.kind).utf8))
         let prompt = RollupContract.prompt(job.kind)
         let schemaName = RollupContract.schemaName(job.kind)
-        if let hosted {
+        if provider == .ownModel {
+            let instructions = OwnModelClient.recapInstructions(system: prompt, schema: RollupContract.schema(job.kind))
+            let estimate = OwnModelClient.tokenEstimate(instructions) + OwnModelClient.tokenEstimate(input)
+            do {
+                _ = try OwnModelClient.outputBudget(context: ownContext, requested: StructuredRequest.defaultCap(kind), inputTokens: estimate)
+            } catch {
+                _ = try fail(db, job, attempts: job.attempts, code: OwnModelRecapRetry.context, at: stamp)
+                return false
+            }
+        } else if let hosted {
             let format = try HostedChatWire.responseFormat(schemaName: schemaName, schema: schema)
             let formatBytes = try HostedChatWire.encodedByteCount(format)
             let fits: (String) -> Bool = { candidate in
@@ -2553,7 +2681,9 @@ final class ProcessingQueue {
             request.reasoning = model.reasoning
         }
         let body: Data
-        if let hosted {
+        if provider == .ownModel {
+            body = try JSONEncoder().encode(OwnModelRecapWire(system: prompt, input: input, schema: RollupContract.schema(job.kind)))
+        } else if let hosted {
             body = try HostedChatWire.body(for: request, maxOutputTokens: hosted.maxOutputTokens)
             guard body.count <= hosted.maxPartBytes,
                   let envelope = try? HostedChatWire.envelope(kind: .summary, requestBodies: [body]),

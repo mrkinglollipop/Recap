@@ -91,18 +91,22 @@ struct AskService {
     var semanticSearch: AskSemanticSearch? = nil
     /// Configured only in builds with a hosted address; nil keeps the existing phone/own-key paths.
     var hosted: HostedAskRoute? = nil
+    var ownModel: OwnModelSelection? = nil
+    var ownModelClient = OwnModelClient()
     private func read<T>(_ body: (Database) throws -> T) throws -> T { try database.queue.read(body) }
     private func write<T>(_ body: (Database) throws -> T) throws -> T { try database.queue.write(body) }
     func start(question: String, scope: AskStore.Scope, label: String, threadID: Int64? = nil, attachments: [AskAttachment] = []) throws -> ExchangeID {
         let onDevice = isOnDeviceOnly()
+        let personalID = onDevice ? nil : (ownModel ?? OwnModelSelection(defaults: defaults)).id
         var membership: HostedCloudMembership?
-        if !onDevice, let hosted, let current = try hosted.membershipStore.read(),
+        if !onDevice, personalID == nil, let hosted, let current = try hosted.membershipStore.read(),
            current.active, current.origin == hosted.configuration.origin {
             membership = current
         }
         return try database.queue.write { db in
             let ids = try asks.beginExchange(db, threadID: threadID, question: question, scope: scope, scopeLabel: label,
-                                             engine: onDevice ? "device" : "cloud", attachments: attachments, hosted: membership != nil)
+                                             engine: onDevice ? "device" : "cloud", attachments: attachments, hosted: membership != nil,
+                                             ownModelSelection: personalID)
             return .init(threadID: ids.threadID, id: ids.exchangeID, uid: ids.exchangeUID, membership: membership, submittedOnDevice: onDevice)
         }
     }
@@ -112,8 +116,21 @@ struct AskService {
         var hostedAccountID: String?
         var hostedExchangeID: UUID?
         do {
-            let label = try read { try String.fetchOne($0, sql: "SELECT scope_label FROM ask_exchange WHERE id=? AND uid=?", arguments: [exchange.id, exchange.uid]) ?? "" }
+            guard let row = try read({
+                try Row.fetchOne($0, sql: "SELECT scope_label,question,own_model_selection FROM ask_exchange WHERE id=? AND uid=? AND state='asking'",
+                                 arguments: [exchange.id, exchange.uid])
+            }) else { return .exchangeGone }
+            let label: String = row["scope_label"]
+            let selection = ownModel ?? OwnModelSelection(defaults: defaults)
+            if let selected: String = row["own_model_selection"] {
+                return try await runOwnModel(exchange, selectionID: selected, selection: selection,
+                                             question: row["question"], scope: scope, screenHint: screenHint ?? label, progress: progress)
+            }
             let onDevice = exchange.submittedOnDevice == true || isOnDeviceOnly()
+            if !onDevice, selection.id != nil {
+                // This exchange was started before the owner chose a different destination.
+                return try failOwnModel(exchange, error: .selectionChanged)
+            }
             var hostedContext: HostedAskContext?
             if let membership = exchange.membership, let hosted {
                 if let uuid = UUID(uuidString: exchange.uid), uuid.uuidString.lowercased() == exchange.uid {
@@ -226,6 +243,60 @@ struct AskService {
             return .failed(.transport)
         }
     }
+    private func runOwnModel(_ exchange: ExchangeID, selectionID: String, selection: OwnModelSelection,
+                             question: String, scope: AskStore.Scope, screenHint: String,
+                             progress: @escaping @Sendable (AskToolLoop.Progress) async -> Void) async throws -> AskToolLoop.State {
+        guard let id = UUID(uuidString: selectionID), !isOnDeviceOnly(), selection.id == id,
+              let profile = try? selection.profile(), profile.id == id else {
+            return try failOwnModel(exchange, error: .selectionChanged)
+        }
+        let privacyIntervals = try read(Self.privacyIntervals)
+        let request = try AskPrompt(database: database).request(question: question, scope: scope, threadID: exchange.threadID,
+                                                                 excluding: exchange.id, screenHint: screenHint, ownModelSelection: id)
+        let recapActions = AskRecapActions(database: database, defaults: defaults, keys: keys, onDeviceOnly: isOnDeviceOnly)
+        let tools = AskTools(database: database, asks: asks, recapActions: recapActions, phoneActions: phoneActions, defaults: defaults)
+        let permitted: @Sendable () throws -> Bool = { [database, isOnDeviceOnly] in
+            guard !isOnDeviceOnly(), selection.id == id, (try? selection.profile()?.id) == id else { return false }
+            guard try database.queue.read(Self.privacyIntervals) == privacyIntervals else { throw OwnModelError.privacyChanged }
+            return true
+        }
+        let loop = OwnModelAskLoop(database: database, asks: asks, tools: tools, profile: profile,
+                                   client: ownModelClient, permitsSend: permitted, progress: progress)
+        let reply = await loop.run(exchangeID: exchange.id, exchangeUID: exchange.uid, request: request)
+        let state: AskToolLoop.State
+        switch reply.state {
+        case .answered: state = .answered
+        case .incomplete: state = .incomplete
+        case .cancelled: state = .cancelled
+        case .exchangeGone: state = .exchangeGone
+        case .failed(let error): state = .ownModelFailed(error)
+        }
+        _ = try apply(.init(state: state, text: reply.text, refs: reply.refs, finalAttempt: reply.receipt),
+                      exchange: exchange, engine: "cloud")
+        return state
+    }
+
+    // A private interval can change while the model is preparing a tool call or an answer.
+    // Do not replay prompt history or tool output assembled under the older privacy state.
+    private static func privacyIntervals(_ db: Database) throws -> [String] {
+        try String.fetchAll(db, sql: """
+            SELECT start_time || ':' || COALESCE(end_time,'open') || ':' || private_level
+              FROM rule_processing_interval WHERE private_level IS NOT NULL ORDER BY start_time,end_time,private_level
+            """)
+    }
+
+    private func failOwnModel(_ exchange: ExchangeID, error: OwnModelError) throws -> AskToolLoop.State {
+        try write { db in
+            let id = try asks.beginAttempt(db, exchangeID: exchange.id, exchangeUID: exchange.uid,
+                                           provider: ProcessingProvider.ownModel.rawValue, model: "Your Own Model")
+            try asks.closeAttempt(db, attemptID: id, outcome: .error, usage: ProviderUsage(),
+                                  cost: .init(microUSD: 0, source: .provider), responseID: nil,
+                                  errorDetail: OwnModelAskLoop.errorDetail(error))
+        }
+        _ = try apply(.init(state: .ownModelFailed(error), text: "", refs: [:], finalAttempt: nil),
+                      exchange: exchange, engine: "cloud")
+        return .ownModelFailed(error)
+    }
     static let deviceDisclosure = "Answered on this iPhone with its smaller on-device model. Complex diagrams, documents and sheets may be less detailed."
 
     private func recordHostedFailure(_ failure: HostedAskFailure, exchange: ExchangeID, hostedExchangeID: UUID?) -> AskToolLoop.Outcome {
@@ -260,7 +331,7 @@ struct AskService {
             case .answered: state = "answered"; outcome = .ok
             case .incomplete: state = "incomplete"; outcome = .incomplete
             case .cancelled: state = "cancelled"; outcome = .cancelled
-            case .failed, .hostedFailed, .exchangeGone: state = "failed"; outcome = .error
+            case .failed, .hostedFailed, .ownModelFailed, .exchangeGone: state = "failed"; outcome = .error
             }
             try db.execute(sql: "UPDATE ask_exchange SET state=? WHERE id=? AND uid=?", arguments: [state, exchange.id, exchange.uid])
             // save_file and generated files already point at this exchange, including those kept on Cancel.

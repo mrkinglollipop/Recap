@@ -20,8 +20,13 @@ enum ServerFirstRecapPolicy {
 
     static func dispatchEnabled(_ db: Database,
                                 session: () -> AccountSession? = { try? AccountConfiguration.savedSession() }) throws -> Bool {
-        guard try pilotAdmission(db) == .on else { return false }
+        guard try !hasPersonalModel(db), try pilotAdmission(db) == .on else { return false }
         return try ServerProcessingEngine.modeInForce(db, session: session) == .serverOnly
+    }
+
+    private static func hasPersonalModel(_ db: Database) throws -> Bool {
+        let selected = try AccountSettings.object(db, forKey: OwnModelSelection.settingKey) as? String
+        return selected.flatMap(UUID.init(uuidString:)) != nil
     }
 
     struct DiagnosticSettings {
@@ -32,7 +37,7 @@ enum ServerFirstRecapPolicy {
     /// Resolve preferences and any Keychain access before the caller starts writing a recap.
     static func diagnosticSettings(_ database: RecapDatabase, readBackupKey: (() -> Bool)? = nil) throws -> DiagnosticSettings {
         let (enabled, mode) = try database.queue.read { db in
-            (try pilotAdmission(db) == .on,
+            (try !hasPersonalModel(db) && pilotAdmission(db) == .on,
              // On-Device Only wins over a stored server choice (STT-3): This iPhone only then.
              try ServerProcessingMode.onDeviceOnly(db) ? .iphone
                 : ServerProcessingMode.choice(try AccountSettings.object(db, forKey: ServerProcessingMode.settingKey) as? String))

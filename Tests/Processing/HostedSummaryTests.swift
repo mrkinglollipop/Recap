@@ -48,7 +48,8 @@ final class HostedSummaryTests: XCTestCase {
         let personal = RecordingSummaryClient()
         let router: HostedSummaryRouter
         init(info: [String: Any], active: Bool = true, joinedAt: Int64 = 0, now: @escaping () -> Int64 = { 1_800_000_000_000 },
-             onDeviceOnly: @escaping @Sendable () -> Bool = { false }) throws {
+             onDeviceOnly: @escaping @Sendable () -> Bool = { false },
+             transport: ((FakeHostedServer) -> AccountHTTPTransport)? = nil) throws {
             config = try XCTUnwrap(HostedCloudConfiguration(info: info))
             store = HostedCloudMembershipStore(items: items)
             try store.save(HostedCloudMembership(origin: config.origin,
@@ -56,7 +57,8 @@ final class HostedSummaryTests: XCTestCase {
                 joinedAt: joinedAt, active: active))
             root = FileManager.default.temporaryDirectory.appendingPathComponent("hosted-summary-\(UUID().uuidString)", isDirectory: true)
             jobs = HostedJobStore(root: root)
-            let executor = HostedSummaryExecutor(configuration: config, membershipStore: store, jobStore: jobs, http: server,
+            let executor = HostedSummaryExecutor(configuration: config, membershipStore: store, jobStore: jobs,
+                                                 http: transport?(server) ?? server,
                                                  now: now, onDeviceOnly: onDeviceOnly, pollInterval: .milliseconds(5), timeout: .seconds(2))
             router = HostedSummaryRouter(personal: personal, hosted: executor, configuration: config, membershipStore: store,
                                          onDeviceOnly: onDeviceOnly)
@@ -111,11 +113,12 @@ final class HostedSummaryTests: XCTestCase {
         let defaults = try AccountSettings(database: fixture.database)
         let plain = RecordingSummaryClient()
         let ordinary = HostedSummaryRouter.wrap(plain, database: fixture.database, defaults: defaults, info: [:])
-        XCTAssertTrue(ordinary is RecordingSummaryClient)
+        XCTAssertTrue(ordinary is OwnModelSummaryRouter)
         let root = try XCTUnwrap(fixture.database.storageRoot)
         defer { try? FileManager.default.removeItem(at: root.appendingPathComponent("hosted-summary-jobs", isDirectory: true)) }
         let hosted = HostedSummaryRouter.wrap(plain, database: fixture.database, defaults: defaults, info: configInfo)
-        XCTAssertTrue(hosted is HostedSummaryRouter)
+        XCTAssertTrue(hosted is OwnModelSummaryRouter)
+        XCTAssertTrue((hosted as? OwnModelSummaryRouter)?.next is HostedSummaryRouter)
     }
 
     func testHostedTopicClaimDoesNotFallBackToPersonalAfterLeaving() async throws {
@@ -149,6 +152,29 @@ final class HostedSummaryTests: XCTestCase {
         XCTAssertTrue(h.server.putRequests.isEmpty)
         XCTAssertTrue(h.personal.requests.isEmpty)
     }
+    func testSelectingOwnModelDuringHostedSummaryStopsTheNextHostedCall() async throws {
+        let fixture = try QueueFixture()
+        let defaults = try AccountSettings(database: fixture.database)
+        let selection = OwnModelSelection(defaults: defaults, items: FakeArchiveSecItems())
+        let h = try Harness(info: configInfo, transport: { server in
+            HostedSummaryHook(server: server) {
+                _ = try selection.activate(endpoint: OwnModelEndpoint("https://desk.example.com"),
+                                           model: .init(id: "fixture"), key: nil)
+            }
+        })
+        let router = OwnModelSummaryRouter(next: h.router, selection: selection, onDeviceOnly: { false })
+        do {
+            _ = try await router.summarize(request())
+            XCTFail("Selecting a personal model during a hosted job must stop the next hosted call")
+        } catch let error as HostedSummaryError {
+            XCTAssertEqual(error, .routeChanged)
+        }
+        XCTAssertEqual(h.server.putKinds, ["summary"])
+        XCTAssertEqual(h.server.putIDs.count, 1)
+        XCTAssertEqual(h.server.requests.compactMap { $0.httpMethod }, ["GET", "PUT"], "No lookup or result call after the selection changes")
+        XCTAssertTrue(h.personal.requests.isEmpty)
+    }
+
     // MARK: - Limits
 
     func testPausedSummaryAllowanceUsesExistingWordingAndSendsNothing() async throws {
@@ -553,6 +579,26 @@ private final class HostedOrganizeClient: TopicSummaryClient, @unchecked Sendabl
         try request.hostedSourceCheck?(HostedConversationEligibility(joinedAt: membership.joinedAt))
         return StructuredResult(json: .object(["groups": .array([]), "merge": .array([])]), usage: ProviderUsage(),
                                 cost: ProviderCost(microUSD: 0, source: .priceTable), responseID: "fixture", outcome: .completed)
+    }
+}
+
+private final class HostedSummaryHook: AccountHTTPTransport, @unchecked Sendable {
+    private let server: FakeHostedServer
+    private let activate: () throws -> Void
+    private var activated = false
+
+    init(server: FakeHostedServer, activate: @escaping () throws -> Void) {
+        self.server = server
+        self.activate = activate
+    }
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        let result = try await server.data(for: request)
+        if request.httpMethod == "PUT", !activated {
+            activated = true
+            try activate()
+        }
+        return result
     }
 }
 

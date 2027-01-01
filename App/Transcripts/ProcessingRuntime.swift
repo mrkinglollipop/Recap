@@ -39,6 +39,7 @@ final class ProcessingRuntime {
     private let work: ProcessingWork
     private var observer: NSObjectProtocol?
     private var activeObserver: NSObjectProtocol?
+    private var ownModelObserver: NSObjectProtocol?
     private var recapCancellations: AnyDatabaseCancellable?
     private let center: NotificationCenter?
     /// P7, flow 7: the on-device fallback. Its pass runs after each transport pass from `kick()`
@@ -226,7 +227,7 @@ final class ProcessingRuntime {
         SpendThreshold.settle(defaults: defaults, database: database)  // SO-F: No Limit for new installs only.
         topicSummaries = TopicSummaryService(database: database, defaults: defaults,
             client: HostedSummaryRouter.wrap(CloudTopicSummaryClient(keys: keys, http: TopicSummaryProcessingHTTP(http: http), defaults: defaults),
-                                             database: database, defaults: defaults, now: now), now: now)
+                                             database: database, defaults: defaults, now: now, personalCanStart: isActive), now: now)
         // Related links follow their own model (AI › Other Uses), not the recap model.
         // `RelatedLinksService.refresh` checks its own vendor, the On-device only switch and the key.
         relatedLinks = RelatedLinksService(database: database, defaults: defaults, keys: keys,
@@ -240,10 +241,10 @@ final class ProcessingRuntime {
         }
         profileLearning = ProfileLearningService(database: database, defaults: defaults,
             client: HostedSummaryRouter.wrap(CloudTopicSummaryClient(keys: keys, http: TopicSummaryProcessingHTTP(http: http), defaults: defaults),
-                                             database: database, defaults: defaults, now: now), now: now, isEnabled: learnProfiles)
+                                             database: database, defaults: defaults, now: now, personalCanStart: isActive), now: now, isEnabled: learnProfiles)
         templateResults = TemplateResultService(database: database, defaults: defaults,
             client: HostedSummaryRouter.wrap(CloudTopicSummaryClient(keys: keys, http: TopicSummaryProcessingHTTP(http: http), defaults: defaults),
-                                             database: database, defaults: defaults, now: now), now: now)
+                                             database: database, defaults: defaults, now: now, personalCanStart: isActive), now: now)
         TemplateResultServices.register(templateResults, for: database)
         let queue = ProcessingQueue(store: ProcessingStore(database: database, now: now), uploads: uploads, now: now, authorizeServerRecap: { db, entry in
             try ServerFirstRecapPolicy.allowsReceipt(entry, keys: keys)
@@ -317,12 +318,18 @@ final class ProcessingRuntime {
             let info = note.userInfo as? [String: String] ?? [:]
             Task { @MainActor in self?.settingsChanged(info) }
         }
+        ownModelObserver = NotificationCenter.default.addObserver(forName: OwnModelSelection.changed, object: defaults, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.deleted else { return }
+                self.schedule { [transport = self.transport] in await transport.ownModelSelectionChanged() }
+            }
+        }
         activeObserver = center?.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             // Opening the app should show current Today content, so rewrite a changed day now.
             Task { @MainActor in
                 guard let self, !self.deleted else { return }
                 self.scheduler?.noteOwnerOpened()
-                self.kick()
+                self.kick(retryOwnModel: true)
             }
         }
         // P7: leaving the foreground stops the fallback; the conversation in flight applies nothing.
@@ -348,6 +355,7 @@ final class ProcessingRuntime {
     }
     deinit {
         if let observer { NotificationCenter.default.removeObserver(observer) }
+        if let ownModelObserver { NotificationCenter.default.removeObserver(ownModelObserver) }
         if let activeObserver { center?.removeObserver(activeObserver) }
         if let backgroundObserver { lifecycle.removeObserver(backgroundObserver) }
         paths.cancel()
@@ -405,7 +413,9 @@ final class ProcessingRuntime {
     /// (often with Recap off screen, after a background transcription pass) is not frozen halfway.
     /// When iOS reclaims the time, the same rule as the background refresh applies (BLZ7): off
     /// screen, the call in flight is cancelled and its job saved as queued for the next pass.
-    func kick() {
+    func kick() { kick(retryOwnModel: false) }
+
+    private func kick(retryOwnModel: Bool) {
         guard !deleted else { return }
         balanceRefresh()
         let pass = KickedPass()
@@ -428,6 +438,7 @@ final class ProcessingRuntime {
         }
         enqueue { [work, transport, runner, onDeviceOnly, topicSummaries, relatedLinks, profileLearning] in
             let operation: @Sendable () async -> Void = {
+                if retryOwnModel { await transport.ownModelForegrounded() }
                 await transport.sweepThenRun()
                 guard !Task.isCancelled else { return }
                 await topicSummaries.refreshPending()

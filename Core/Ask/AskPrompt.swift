@@ -64,9 +64,10 @@ struct AskPrompt {
     /// questions asked before joining or in a chat begun with a personal key never travel to the hosted relay.
     func request(question: String, scope: AskStore.Scope, threadID: Int64?, excluding exchangeID: Int64? = nil,
                  model: String = "x-ai/grok-4.7", screenHint: String = "", timeZone: TimeZone = .autoupdatingCurrent,
-                 hostedAfter: Int64? = nil) throws -> AskWireRequest {
+                 hostedAfter: Int64? = nil, ownModelSelection: UUID? = nil) throws -> AskWireRequest {
         try buildRequest(question: question, scope: scope, threadID: threadID, excluding: exchangeID, model: model,
-                         screenHint: screenHint, timeZone: timeZone, hostedAfter: hostedAfter).request
+                         screenHint: screenHint, timeZone: timeZone, hostedAfter: hostedAfter,
+                         ownModelSelection: ownModelSelection).request
     }
 
     /// The hosted request plus every prior answer source it includes, so the loop can recheck them before sending.
@@ -115,7 +116,7 @@ struct AskPrompt {
 
     private func buildRequest(question: String, scope: AskStore.Scope, threadID: Int64?, excluding exchangeID: Int64?,
                               model: String, screenHint: String, timeZone: TimeZone,
-                              hostedAfter: Int64?) throws -> HostedAskRequest {
+                              hostedAfter: Int64?, ownModelSelection: UUID? = nil) throws -> HostedAskRequest {
         try database.queue.read { db in
             let hosted = hostedAfter.map { HostedConversationEligibility(joinedAt: $0) }
             // Only what the sql tool can read: no hidden-only tables and no coordinates (Audit 2 #19).
@@ -144,12 +145,28 @@ struct AskPrompt {
             var historyScopes = HostedAskScopes()
             let store = AskStore(database: database)
             if let threadID {
-                let historySQL = "SELECT id,uid,question,answer,state FROM ask_exchange WHERE thread_id=?"
-                    + (hosted == nil ? "" : " AND asked_at > ? AND hosted=1") + " ORDER BY asked_at,id"
-                let historyArguments: StatementArguments = hostedAfter.map { [threadID, $0] } ?? [threadID]
+                // A personal endpoint can see follow-ups only for its own selection. Changing
+                // the endpoint creates a new UUID; cloud and device history never carry it.
+                let routeFilter: String
+                let historyArguments: StatementArguments
+                if let ownModelSelection {
+                    routeFilter = " AND e.own_model_selection=?"
+                    historyArguments = [threadID, ownModelSelection.uuidString]
+                } else if let hostedAfter {
+                    routeFilter = " AND e.asked_at > ? AND e.hosted=1 AND e.own_model_selection IS NULL"
+                    historyArguments = [threadID, hostedAfter]
+                } else {
+                    routeFilter = " AND e.own_model_selection IS NULL"
+                    historyArguments = [threadID]
+                }
+                let kept = try ownModelSelection.map { _ in try AskKeptPrivate(db) }
+                var included = Set<Int64>()
+                let historySQL = "SELECT e.* FROM ask_exchange e WHERE e.thread_id=?" + routeFilter + " ORDER BY e.asked_at,e.id"
                 for row in try Row.fetchAll(db, sql: historySQL, arguments: historyArguments) {
                     let id: Int64 = row["id"]
                     if let exchangeID, id > exchangeID { continue }
+                    if id != exchangeID, let kept, try Self.isPrivateHistory(db, row: row, kept: kept) { continue }
+                    included.insert(id)
                     // Hosted prompts carry only the current exchange's attachments; older pasted text is not replayed.
                     let files = hosted == nil || id == exchangeID ? try store.attachments(db, exchangeID: id) : []
                     attachments += files
@@ -176,10 +193,10 @@ struct AskPrompt {
                         }
                     }
                 }
-                let filesSQL = "SELECT m.uid,m.title,m.kind FROM made_item m JOIN ask_exchange e ON e.id=m.exchange_id WHERE e.thread_id=? AND m.retained_until IS NULL"
-                    + (hosted == nil ? "" : " AND e.asked_at > ? AND e.hosted=1") + " ORDER BY m.created_at,m.id"
-                let filesArguments: StatementArguments = hostedAfter.map { [threadID, $0] } ?? [threadID]
-                for row in try hosted == nil ? Row.fetchAll(db, sql: filesSQL, arguments: filesArguments) : [] {
+                let filesSQL = "SELECT m.uid,m.title,m.kind,e.id AS owner_id FROM made_item m JOIN ask_exchange e ON e.id=m.exchange_id WHERE e.thread_id=? AND m.retained_until IS NULL"
+                    + routeFilter + " ORDER BY m.created_at,m.id"
+                for row in try hosted == nil ? Row.fetchAll(db, sql: filesSQL, arguments: historyArguments) : [] {
+                    if ownModelSelection != nil, !included.contains(row["owner_id"]) { continue }
                     history += "\nFile: \(row["uid"] as String) · \(row["title"] as String) · \(row["kind"] as String)"
                 }
             }
@@ -208,6 +225,25 @@ struct AskPrompt {
                                          input: "Current date and time: \(Date().formatted(.iso8601))\nScreen hint: \(hint) \(screenHint)\nTHREAD:\n\(history)\nOwner: \(question)", attachments: attachments)
             return .init(request: request, historySources: historySources, historyScopes: historyScopes)
         }
+    }
+
+    private static func isPrivateHistory(_ db: Database, row: Row, kept: AskKeptPrivate) throws -> Bool {
+        guard !kept.intervals.isEmpty else { return false }
+        func privateSpan(_ start: Int64, _ end: Int64) -> Bool {
+            kept.intervals.contains { $0.start <= end && ($0.end.map { $0 > start } ?? true) }
+                || kept.conversations.contains { $0.start <= end && $0.end >= start }
+        }
+        if let start: Int64 = row["scope_start"], let end: Int64 = row["scope_end"], privateSpan(start, end) { return true }
+        if let topic: Int64 = row["scope_topic_id"], kept.topicIDs.contains(topic) { return true }
+        let id: Int64 = row["id"]
+        for input in try Row.fetchAll(db, sql: """
+            SELECT start_time,end_time,topic_id FROM ask_exchange_input WHERE exchange_id=?
+            UNION ALL SELECT start_time,end_time,NULL AS topic_id FROM ask_exchange_source WHERE exchange_id=?
+            """, arguments: [id, id]) {
+            if let start: Int64 = input["start_time"], let end: Int64 = input["end_time"], privateSpan(start, end) { return true }
+            if let topic: Int64 = input["topic_id"], kept.topicIDs.contains(topic) { return true }
+        }
+        return false
     }
 }
 

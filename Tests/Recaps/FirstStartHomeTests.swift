@@ -31,6 +31,17 @@ import FoundationModels
         XCTAssertTrue(help, "A device without the model can still add a key")
     }
 
+    func testExplicitPersonalModelHidesMissingKeyNoticeWithoutAnAPIKey() throws {
+        let items = FakeArchiveSecItems()
+        let defaults = try AccountSettings(database: RecapDatabase(path: ":memory:"))
+        let keys = KeyStore(secItems: items)
+        let apple = SystemLanguageModel.Availability.unavailable(.deviceNotEligible)
+        XCTAssertTrue(try HomeEmptyStart.showsRecapHelp(apple: apple, keys: keys, items: items, defaults: defaults))
+        try OwnModelSelection(defaults: defaults, items: items).activate(endpoint: OwnModelEndpoint("desk.local:1234"),
+                                                                        model: .init(id: "fixture"), key: nil)
+        XCTAssertFalse(try HomeEmptyStart.showsRecapHelp(apple: apple, keys: keys, items: items, defaults: defaults))
+    }
+
     func testSavedServerAddressWithoutSignInStillShowsRecapHelp() throws {
         let items = FakeArchiveSecItems()
         let keys = KeyStore(secItems: items)
