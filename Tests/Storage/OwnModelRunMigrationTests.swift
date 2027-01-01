@@ -235,18 +235,17 @@ final class OwnModelRunMigrationTests: XCTestCase {
                 """, arguments: [f.master.profileID, f.key.keyID, f.master.keyCheck, f.key.ordinal])
             return try dataSnapshot(db)
         }
-        try old.queue.close()
-
         var configuration = Configuration()
         configuration.foreignKeysEnabled = false
         let damaged = try DatabaseQueue(path: build17, configuration: configuration)
         try damaged.ownModelSyncWrite { db in
             try db.execute(sql: "INSERT INTO audio_offload(segment_id,audio_path,sha256,freed_at) VALUES(99999,'legacy-missing','',0)")
         }
-        let snapshotCopy = try DatabaseQueue(path: snapshot.path, configuration: configuration)
-        try damaged.backup(to: snapshotCopy)
-        try snapshotCopy.close()
         try damaged.close()
+        // The real backup writes a standalone SQLite file, not a WAL-mode copy that
+        // would need sidecars when Restore first checks it on a read-only connection.
+        try old.backup(to: snapshot)
+        try old.queue.close()
 
         let compressed = snapshot.appendingPathExtension("lzfse")
         try ArchiveFiles.compress(snapshot, to: compressed)
