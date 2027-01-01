@@ -49,9 +49,29 @@ final class SB9SplitPresentationTests: XCTestCase {
         }
         XCTAssertEqual(owners, ["ToggleOnlySplitView.swift"])
         XCTAssertEqual(splits, ["ToggleOnlySplitView.swift"], "Every split view in the app goes through the toggle-only adapter")
-        let adapter = try String(contentsOf: app.appendingPathComponent("Recaps/ToggleOnlySplitView.swift"), encoding: .utf8)
-        XCTAssertEqual(adapter.components(separatedBy: "shown.toggle()").count - 1, 1)
-        XCTAssertEqual(adapter.components(separatedBy: "shown = ").count - 1, 1, "No assignment to the saved choice besides its default")
-        XCTAssertTrue(adapter.contains("@AppStorage(\"recaps.sidebarShown\") private var shown = true"))
+    }
+
+    @MainActor func testSlowPreferenceReadDoesNotBlockInitialPresentationOrWriteBack() async {
+        let reading = expectation(description: "stored preference read started")
+        let release = DispatchSemaphore(value: 0)
+        let written = expectation(description: "explicit toggle writes new choice")
+        let preference = SidebarPreference(read: {
+            reading.fulfill()
+            XCTAssertEqual(release.wait(timeout: .now() + 3), .success, "The read blocked the main actor")
+            return false
+        }, write: { shown in
+            XCTAssertTrue(shown)
+            written.fulfill()
+        })
+        let load = Task { await preference.hydrate() }
+        await fulfillment(of: [reading], timeout: 5)
+        XCTAssertEqual(SplitPresentation.visibility(shown: preference.shown), .all)
+        XCTAssertFalse(preference.loaded)
+        release.signal()
+        await load.value
+        XCTAssertEqual(SplitPresentation.visibility(shown: preference.shown), .detailOnly)
+        preference.toggle()
+        await fulfillment(of: [written], timeout: 5)
+        XCTAssertEqual(SplitPresentation.visibility(shown: preference.shown), .all)
     }
 }
