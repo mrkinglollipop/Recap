@@ -82,7 +82,7 @@ import UniformTypeIdentifiers
     static func liveService(storage: RecapStorage) -> AskService {
         let network = AskNetwork()
         let semanticSearch = AskSemanticSearch {
-            guard let session = AccountCoordinator.shared?.session,
+            guard let session = AccountCoordinator.shared?.ordinarySession,
                   let generation = MirrorUploader.shared?.askSearchConsent(for: session) else { return nil }
             return .init(session: session, consentGeneration: generation)
         }

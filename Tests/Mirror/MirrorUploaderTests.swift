@@ -63,6 +63,24 @@ final class MirrorUploaderTests: XCTestCase {
         }
         XCTFail(reason)
     }
+    @MainActor func testOrdinaryMirrorBindsAndHostedSessionCannotInheritItsConsent() async throws {
+        let f = try Fixture(); defer { f.uploader.stop() }
+        await f.uploader.bind(f.session)
+        f.uploader.setEnabled(true)
+        try await eventually { f.uploader.enabled && !f.uploader.busy }
+
+        var hosted = f.session
+        hosted.issuingOrigin = URL(string: "https://cloud.example.com")
+        await f.uploader.bind(hosted)
+        XCTAssertFalse(f.uploader.enabled)
+        let sent = f.http.attempts
+        await f.uploader.requestEnable()
+        XCTAssertEqual(f.http.attempts, sent)
+
+        await f.uploader.bind(f.session)
+        XCTAssertTrue(f.uploader.enabled, "Hosted sign-in must not erase the ordinary account's choice.")
+    }
+
     @MainActor func testOffByDefaultThenUploadsOnlyAfterRealProcessingAndEditsReupload() async throws {
         let f = try Fixture(); defer { f.uploader.stop() }
         await f.uploader.bind(f.session)

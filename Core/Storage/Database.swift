@@ -26,6 +26,7 @@ final class RecapDatabase {
         configuration.prepareDatabase { db in
             try db.execute(sql: "PRAGMA secure_delete = ON")
             db.add(function: ServerFirstRecapPilot.function(firstRecapAdmission))
+            db.add(function: ServerForgetOutbox.wireUIDFunction)
             try Self.protectDatabaseFiles(path: path)
             if let onStatement { db.trace { onStatement($0.description) } }
         }
@@ -1180,7 +1181,10 @@ final class RecapDatabase {
         // Cloud stage 1 (track 1.6): the phone's Recap server bookkeeping and its forget outbox (ServerProcessingSchema).
         migrator.registerMigration(ServerProcessingSchema.migration) { try ServerProcessingSchema.migrate($0) }
         migrator.registerMigration(ServerProcessingSchema.enrollmentForgetMigration) { try ServerProcessingSchema.migrateEnrollmentForget($0) }
-        migrator.registerMigration(HostedAudioStorage.migration) { try HostedAudioStorage.migrate($0) }
+        migrator.registerMigration(HostedAudioStorage.migration, foreignKeyChecks: .immediate) { try HostedAudioStorage.migrate($0) }
+        migrator.registerMigration(HostedAudioStorage.uploadConflictMigration, foreignKeyChecks: .immediate) {
+            try HostedAudioStorage.migrateUploadConflicts($0)
+        }
         // LCL2: per recording segment, that Cloud could not be reached for some of its audio, so this iPhone
         // wrote it and Cloud gets it once it can be reached (OfflineCloudRetry). Phone-local bookkeeping:
         // a new empty table, no existing row is read or changed; it cascades with its segment.
@@ -1342,6 +1346,10 @@ final class RecapDatabase {
         // table's CHECK constraint are untouched, and older libraries keep hosted = 0.
         migrator.registerMigration("hosted-ask-exchanges", foreignKeyChecks: .immediate) { db in
             try db.execute(sql: "ALTER TABLE ask_exchange ADD COLUMN hosted INTEGER NOT NULL DEFAULT 0")
+        }
+        // Keep foreign keys on for each repair, without rechecking unrelated historical damage at commit.
+        migrator.registerMigration(CustodyRecordingIdentity.migration, foreignKeyChecks: .immediate) {
+            try CustodyRecordingIdentity.migrate($0)
         }
         if let migration { try migrator.migrate(opened, upTo: migration) } else { try migrator.migrate(opened) }
         // R38 (P10): before anything else touches the database. Never fails the open.

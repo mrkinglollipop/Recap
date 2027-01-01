@@ -11,6 +11,9 @@ final class FakeProcessingServer: ServerProcessingAPI {
     var down = false
     /// Only upload requests fail (a 507 `disk-low` while polls still answer).
     var uploadsDown = false
+    var expireUploadIDs = false
+    private(set) var attemptedUploadIDs: [String] = []
+    private var expiredUploadIDs: Set<String> = []
     var beginRefusal: ServerProcessingError?
     var forgetsUnreachable = false
     var failJobsAfter: Int64?
@@ -61,6 +64,8 @@ final class FakeProcessingServer: ServerProcessingAPI {
     func capabilities() async throws -> ServerProcessingWire.Capabilities { try gate("capabilities"); return capabilitiesAnswer }
     func beginUpload(segmentUID: String, manifest: ServerProcessingWire.Manifest, cellular: Bool) async throws -> ServerProcessingWire.UploadStatus {
         try gate("begin", upload: true)
+        attemptedUploadIDs.append(manifest.uploadId)
+        if expireUploadIDs { expiredUploadIDs.insert(manifest.uploadId) }
         if let beginRefusal { throw beginRefusal }
         if let uploadGate { await uploadGate() }
         if let known = manifests[manifest.uploadId], known != manifest { throw ServerProcessingError.answer(status: 409, code: "conflict") }
@@ -71,6 +76,7 @@ final class FakeProcessingServer: ServerProcessingAPI {
     }
     func putChunk(segmentUID: String, uploadID: String, index: Int, bytes: Data, cellular: Bool) async throws -> ServerProcessingWire.UploadStatus {
         try gate("chunk", upload: true)
+        if expiredUploadIDs.contains(uploadID) { throw ServerProcessingError.answer(status: 409, code: "conflict") }
         guard index == received[uploadID, default: []].count else { throw ServerProcessingError.answer(status: 409, code: "conflict") }
         received[uploadID, default: []].append(bytes)
         afterChunk?()

@@ -191,7 +191,7 @@ struct SharedTranscriptView: View {
             playing.toggle()
             return
         }
-        guard !loading, let token = AccountCoordinator.shared?.session?.token else { return }
+        guard !loading, let token = AccountCoordinator.shared?.ordinarySession?.token else { return }
         loading = true; failed = false
         work = Task {
             do {

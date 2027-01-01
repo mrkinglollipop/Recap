@@ -290,6 +290,11 @@ enum ArchiveRestoreError: Error, Equatable {
                 try importJournal(plain, into: database)
             }
             try Self.resetDeviceState(database, session: captured, key: key, master: master, epoch: state.epoch, now: now(), clearAudioPaths: true)
+            // Keep a deletion inventory before replaying the journal. Cutover merges it again
+            // from the previous database to catch later uploads, but the staged inventory survives
+            // even if that database cannot be opened after restart.
+            let hostedRecords = try? await live.queue.read { try HostedAudioStorage.RestoreRecords($0) }
+            try await database.queue.write { try HostedAudioStorage.carryForRestore(hostedRecords, to: $0) }
             try Self.replay(database: database, root: work)
             let final = try await backend.state(); try current(captured)
             guard final.writer, final.epoch == state.epoch else { throw ArchiveRestoreError.changed }

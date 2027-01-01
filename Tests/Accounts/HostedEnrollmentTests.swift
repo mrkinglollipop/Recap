@@ -114,7 +114,7 @@ import XCTest
         XCTAssertTrue(f.remote.bodies.isEmpty)
     }
 
-    func testAccountAPIsUseTheSavedIssuerAndOrdinaryServerChoiceStillWins() async throws {
+    func testOrdinaryAccountAPIsNeverUseTheSavedHostedIssuer() throws {
         let hosted = try XCTUnwrap(HostedCloudConfiguration(info: info)).origin
         let bundled = URL(string: "https://recap.example.org")!
         let items = FakeArchiveSecItems()
@@ -130,21 +130,20 @@ import XCTest
         try sessions.save(fixture)
         XCTAssertEqual(destination(.build), bundled)
         let http = FakeAccountHTTP()
-        http.responses = [(200, #"{"keys":[],"current":null,"objects":[]}"#),
-                          (200, #"{"accountId":"fixture-account","writer":true,"deletion":{},"events":[]}"#)]
         var choice = RecapServerChoice.State.build
         let account = RecapAccountTransport(http: http, selectedServer: { destination(choice) })
         var enrolled = fixture
         enrolled.issuingOrigin = hosted
         try sessions.save(enrolled)
-        _ = try await account.registry(token: enrolled.token)
-        _ = try await account.overview(token: enrolled.token)
-        XCTAssertEqual(http.requests.map { $0.url?.host }, [hosted.host, hosted.host])
+        XCTAssertEqual(account.baseURL, AccountConfiguration.unreachableServerURL)
+        XCTAssertNil(try sessions.read()?.ordinaryAccountSession)
         choice = .chosen("custom.example.org")
-        XCTAssertEqual(account.baseURL, URL(string: "https://custom.example.org"))
+        XCTAssertEqual(account.baseURL, AccountConfiguration.unreachableServerURL)
         try sessions.save(fixture)
+        XCTAssertEqual(account.baseURL, URL(string: "https://custom.example.org"))
         try membership.save(HostedCloudMembership(origin: hosted, session: fixture, joinedAt: 1, active: false))
-        XCTAssertEqual(destination(.build), hosted, "A legacy saved hosted bearer remains issuer-bound after leaving.")
+        XCTAssertEqual(destination(.build), AccountConfiguration.unreachableServerURL,
+                       "A legacy saved hosted bearer stays isolated after leaving.")
         try sessions.remove()
         XCTAssertEqual(destination(.build), bundled, "A retained membership alone never diverts an ordinary account transport.")
     }
@@ -175,6 +174,17 @@ import XCTest
         XCTAssertEqual(hosted.bodies.count, 2)
         XCTAssertTrue(f.remote.bodies.isEmpty)
         XCTAssertEqual(f.model.session?.issuingOrigin, configuration.origin)
+    }
+
+    func testHostedSetupNeverNeedsAnArchiveKeyOrRestore() async throws {
+        let f = try Fixture()
+        let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
+        _ = try await f.model.joinHosted(code: "Fixture-Code", anchor: UIWindow(), configuration: configuration)
+        XCTAssertEqual(f.model.step, .profileDetails)
+        try f.model.saveProfile(name: "Fixture", color: "Cyan")
+        XCTAssertEqual(f.model.step, .ready)
+        let archiveKey = try await f.db.queue.read { try String.fetchOne($0, sql: "SELECT account_key_id FROM profile WHERE id=1") }
+        XCTAssertNil(archiveKey)
     }
 
     func testJoiningLiftsAutomaticOnDeviceOnlyButKeepsAManualChoice() async throws {
@@ -251,11 +261,11 @@ import XCTest
         XCTAssertEqual(apple.authorizations, 1)
     }
 
-    func testRetryAfterLostEnrollmentOverviewRecoversOnlyAnEmptyAccount() async throws {
+    func testRetryAfterLostEnrollmentOverviewDoesNotCheckForAnOrdinaryBackup() async throws {
         let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
         let nonce = #"{"nonce":"fixture-raw-nonce","expiresAt":9999999999999}"#
         let overview = #"{"accountId":"fixture-account","writer":true,"deletion":{},"events":[]}"#
-        for objectCount in [0, 1] {
+        do {
             let items = FakeArchiveSecItems()
             let sessions = AccountSessionStore(items: items)
             let membership = HostedCloudMembershipStore(items: items)
@@ -264,7 +274,7 @@ import XCTest
                 (200, nonce), (200, #"{"token":"fixture-first","accountId":"fixture-account","created":true}"#),
                 (503, #"{"error":"busy"}"#), (204, ""),
                 (200, nonce), (200, #"{"token":"fixture-retry","accountId":"fixture-account","created":false}"#),
-                (200, overview), (200, #"{"keys":[],"objects":[{"keyId":"fixture","count":\#(objectCount)}]}"#)
+                (200, overview)
             ]
             let hosted = RecapAccountTransport(baseURL: configuration.origin, http: http)
             let model = AccountCoordinator(database: try RecapDatabase(path: ":memory:"), sessions: sessions,
@@ -280,8 +290,8 @@ import XCTest
             XCTAssertNil(try sessions.read())
             XCTAssertNil(try membership.read())
             _ = try await model.joinHosted(code: "Fixture-Code", anchor: UIWindow(), configuration: configuration)
-            XCTAssertEqual(model.step, objectCount == 0 ? .profileDetails : .restoreRequired)
-            XCTAssertEqual(http.requests.last?.url?.path, "/v1/me/keys")
+            XCTAssertEqual(model.step, .profileDetails)
+            XCTAssertEqual(http.requests.last?.url?.path, "/v1/me")
             XCTAssertEqual(http.requests.last?.value(forHTTPHeaderField: "Authorization"), "Bearer fixture-retry")
         }
     }
@@ -374,18 +384,18 @@ import XCTest
         XCTAssertEqual(library, ["Fixture Name", "41"])
     }
 
-    func testReplacementInvitationResumesUnfinishedProfileOnlyWhenTheServerHasNoBackup() async throws {
+    func testReplacementInvitationResumesUnfinishedProfileWithoutCheckingForBackup() async throws {
         let configuration = try XCTUnwrap(HostedCloudConfiguration(info: info))
         let nonce = #"{"nonce":"fixture-raw-nonce","expiresAt":9999999999999}"#
         let overview = #"{"accountId":"fixture-account","writer":true,"deletion":{},"events":[]}"#
-        for objectCount in [0, 1] {
+        do {
             let f = try Fixture()
             let first = try await f.model.joinHosted(code: "Old-Code", anchor: UIWindow(), configuration: configuration)
             try await completeHostedDeletion(f, first)
             let http = FakeAccountHTTP()
             http.responses = [
                 (200, nonce), (200, #"{"token":"fixture-retry","accountId":"fixture-account","created":false}"#),
-                (200, overview), (200, #"{"keys":[],"objects":[{"keyId":"fixture","count":\#(objectCount)}]}"#)
+                (200, overview)
             ]
             let hosted = RecapAccountTransport(baseURL: configuration.origin, http: http)
             let reopened = AccountCoordinator(database: f.db, sessions: AccountSessionStore(items: f.items),
@@ -393,8 +403,8 @@ import XCTest
                 defaults: UserDefaults(suiteName: UUID().uuidString)!, hostedMembership: HostedCloudMembershipStore(items: f.items),
                 hostedTransport: { _ in hosted })
             _ = try await reopened.joinHosted(code: "Fresh-Code", anchor: UIWindow(), configuration: configuration)
-            XCTAssertEqual(reopened.step, objectCount == 0 ? .profileDetails : .restoreRequired)
-            XCTAssertEqual(http.requests.last?.url?.path, "/v1/me/keys")
+            XCTAssertEqual(reopened.step, .profileDetails)
+            XCTAssertEqual(http.requests.last?.url?.path, "/v1/me")
         }
     }
 

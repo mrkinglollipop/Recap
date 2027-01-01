@@ -43,8 +43,12 @@ struct AccountURLSession: AccountHTTPTransport {
         if let timeout { configuration.timeoutIntervalForResource = timeout }
         session = URLSession(configuration: configuration, delegate: NoAccountRedirects(), delegateQueue: nil)
     }
-    func data(for request: URLRequest) async throws -> (Data, URLResponse) { try await session.data(for: request) }
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        try AccountConfiguration.requireReachableServer(request)
+        return try await session.data(for: request)
+    }
     func download(for request: URLRequest, into target: URL) async throws -> URLResponse {
+        try AccountConfiguration.requireReachableServer(request)
         let (temp, response) = try await session.download(for: request)
         defer { try? FileManager.default.removeItem(at: temp) }
         try ArchiveFiles.directory(target.deletingLastPathComponent())
@@ -103,7 +107,8 @@ enum AccountConfiguration {
     static func enabled(info: [String: Any]) -> Bool {
         info["RecapSignInWithApple"] as? Bool == true && info["RecapServerEnabled"] as? Bool == true
     }
-    /// Account clients follow the ordinary server choice or the issuer of the saved hosted session.
+    /// Ordinary clients never use a hosted bearer or its issuer. Hosted operations pin their own
+    /// origin explicitly; this sentinel also prevents an accidental fallback to a bundled server.
     static var serverURL: URL {
         resolveServerURL(choice: RecapServerChoice.state, bundled: bundledServerURL) {
             try savedSession()?.issuingOrigin
@@ -112,10 +117,10 @@ enum AccountConfiguration {
 
     static func resolveServerURL(choice: RecapServerChoice.State, bundled: URL,
                                  issuingOrigin: () throws -> URL?) -> URL {
+        do { guard try issuingOrigin() == nil else { return unreachableServerURL } }
+        catch { return unreachableServerURL }
         switch choice {
-        case .build:
-            do { return try issuingOrigin() ?? bundled }
-            catch { return unreachableServerURL }
+        case .build: return bundled
         case .chosen(let host): return URL(string: "https://" + host) ?? unreachableServerURL
         case .unreadable: return unreachableServerURL
         }
@@ -130,7 +135,13 @@ enum AccountConfiguration {
         return session
     }
 
-    /// Where account calls go while the chosen server can't be read: ".invalid" never resolves, so nothing leaves.
+    static func ordinarySession() throws -> AccountSession? { try savedSession()?.ordinaryAccountSession }
+
+    static func requireReachableServer(_ request: URLRequest) throws {
+        if request.url?.host() == unreachableServerURL.host() { throw AccountError.unavailable }
+    }
+
+    /// Reject ordinary account calls locally when the server choice or account is unavailable.
     static let unreachableServerURL = URL(string: "https://server-choice-unreadable.invalid")!
     /// The public app-only configuration uses this placeholder instead of an account server.
     static let placeholderServerHost = "recap.example.com"
