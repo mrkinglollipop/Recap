@@ -207,7 +207,7 @@ def test_config_needs_a_data_dir_and_hides_it():
         Config.from_env({'RECAP_DATA_DIR': 'd', 'RECAP_PORT': 'eighty'})
 
 
-def test_serve_runs_one_worker_with_no_access_log(harness, monkeypatch):
+def test_serve_runs_one_worker_with_no_access_log_and_a_bounded_shutdown(harness, monkeypatch):
     seen = {}
     monkeypatch.setenv('RECAP_DATA_DIR', str(harness.data_dir))
     monkeypatch.delenv('RECAP_HOST', raising=False)
@@ -216,7 +216,7 @@ def test_serve_runs_one_worker_with_no_access_log(harness, monkeypatch):
     monkeypatch.setattr(uvicorn, 'run', lambda app, **kwargs: seen.update(kwargs))
     cli.main(['serve'])
     assert seen == {'host': '127.0.0.1', 'port': 8850, 'access_log': False, 'workers': 1,
-                    'proxy_headers': True, 'forwarded_allow_ips': '172.30.0.1'}
+                    'proxy_headers': True, 'forwarded_allow_ips': '172.30.0.1', 'timeout_graceful_shutdown': 30}
 
 
 def test_the_commands_refuse_without_a_data_dir(monkeypatch, tmp_path):
