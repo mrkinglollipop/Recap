@@ -14,16 +14,27 @@ struct HostedAskLoop {
     private static let maximumRounds = 12
     private static let hostedModel = "Recap Cloud"
 
-    func run(exchangeID: Int64, exchangeUID: String, request: AskWireRequest, scope: AskStore.Scope) async -> AskToolLoop.Outcome {
+    func run(exchangeID: Int64, exchangeUID: String, request: AskWireRequest, scope: AskStore.Scope,
+             historySources: [AskStore.Anchor] = [],
+             rebuildRequest: (() throws -> (request: AskWireRequest, historySources: [AskStore.Anchor]))? = nil) async -> AskToolLoop.Outcome {
         var prior: [ProviderToolTurn] = [], state = AskTools.State(), text = "", steps: [AskActivity.Step] = []
         var active: Int64?, activeReceipt: AskToolLoop.Receipt?
         var streaming = false, rounds = 0
+        var currentRequest = request
+        var historyAnchors = historySources
         let toolDefinitions = tools.availableDefinitions
         let eligibility = HostedConversationEligibility(joinedAt: hosted.joinedAt)
-        let omittedOlder = (try? read { db in
+        let hasOlderConversations = (try? read { db in
             try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM conversation WHERE start_time<=? AND state!='merged')",
                               arguments: [hosted.joinedAt])
         }) == true
+        let isFirstAnswered = (try? read { db in
+            try Bool.fetchOne(db, sql: """
+                SELECT NOT EXISTS(SELECT 1 FROM ask_exchange e JOIN ask_exchange current ON current.id=?
+                    WHERE e.thread_id=current.thread_id AND e.id<current.id AND e.hosted=1 AND e.state='answered')
+                """, arguments: [exchangeID])
+        }) == true
+        let showOlderNotice = hasOlderConversations && isFirstAnswered
 
         func recheckEvidence() throws {
             try AskPrompt(database: database).checkHostedScope(scope, joinedAt: hosted.joinedAt)
@@ -36,6 +47,9 @@ struct HostedAskLoop {
                 for anchor in state.refs.values {
                     guard try eligibility.safeSpan(db, start: anchor.startTime, end: anchor.endTime, segment: anchor.segmentID) else { throw changed }
                 }
+                for anchor in historyAnchors {
+                    guard try eligibility.safeSpan(db, start: anchor.startTime, end: anchor.endTime, segment: anchor.segmentID) else { throw changed }
+                }
             }
         }
         let maxTokens = max(1, min(16_000, hosted.limit.maxOutputTokens))
@@ -43,7 +57,7 @@ struct HostedAskLoop {
 
         func outcome(_ value: AskToolLoop.State, _ receipt: AskToolLoop.Receipt? = nil) -> AskToolLoop.Outcome {
             let displayed: String
-            if case .answered = value, omittedOlder {
+            if case .answered = value, showOlderNotice {
                 displayed = HostedConversationEligibility.beforeJoinNotice + "\n\n" + text
             } else { displayed = text }
             return .init(state: value, text: displayed, refs: state.refs, finalAttempt: receipt, hostedExchangeID: hostedExchangeID)
@@ -88,8 +102,8 @@ struct HostedAskLoop {
         func preparedBody() throws -> Data {
             let functions = try HostedAskWire.functionTools(toolDefinitions)
             func check() throws -> (Bool, Data) {
-                let messages = try HostedAskWire.messages(request: request, priorTurns: prior)
-                let body = try HostedAskWire.body(request: request, priorTurns: prior, tools: toolDefinitions, maxTokens: maxTokens)
+                let messages = try HostedAskWire.messages(request: currentRequest, priorTurns: prior)
+                let body = try HostedAskWire.body(request: currentRequest, priorTurns: prior, tools: toolDefinitions, maxTokens: maxTokens)
                 return (HostedAskWire.fits(body: body, messages: messages, tools: functions, limit: hosted.limit), body)
             }
             var (fits, body) = try check()
@@ -123,6 +137,11 @@ struct HostedAskLoop {
                     throw HostedAskFailure(message: "Recap Cloud is off. Your question was stopped.", notice: nil)
                 }
                 guard try read(exists) else { return outcome(.exchangeGone) }
+                if let rebuildRequest {
+                    let rebuilt = try rebuildRequest()
+                    currentRequest = rebuilt.request
+                    historyAnchors = rebuilt.historySources
+                }
                 let body = try preparedBody()
                 active = try write { db in
                     guard try exists(db) else { throw AskStore.StoreError.notFound }

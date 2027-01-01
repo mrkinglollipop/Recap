@@ -148,23 +148,34 @@ struct AskService {
                     return result.state
                 }
             }
-            var request = try AskPrompt(database: database).request(question: question, scope: scope, threadID: exchange.threadID,
-                                                                     excluding: exchange.id, model: model, screenHint: screenHint ?? label,
-                                                                     hostedAfter: hostedContext?.joinedAt)
-            request.snapshot = snapshot
-            if hostedContext != nil {
-                request.instructions += HostedAskWire.note
-                // Hosted v1 is text only: text attachments inline, photos and audio stay on the phone.
-                request.input = request.inlinedInput
-                request.attachments = []
-            } else if provider == .anthropic {
-                // R175 + GPT1 + GEM2: questions use Claude, OpenAI or Gemini, with their own model ("Same as Recaps" by
-                // default) and effort.
-                request.model = AIPreferences.askModel(defaults, keys: keys)
-                request.provider = AIModels.vendor(of: request.model, defaults: defaults) ?? .anthropic
-                request.effort = AIModels.effort(ClaudePreferences.effort(defaults, ask: true), for: request.model)
-                if request.provider != .anthropic { request.snapshot = nil }
+            func makeRequest() throws -> (request: AskWireRequest, historySources: [AskStore.Anchor]) {
+                if let hostedContext {
+                    let built = try AskPrompt(database: database).hostedRequest(question: question, scope: scope, threadID: exchange.threadID,
+                                                                                excluding: exchange.id, model: model, screenHint: screenHint ?? label,
+                                                                                joinedAt: hostedContext.joinedAt)
+                    var request = built.request
+                    request.snapshot = snapshot
+                    request.instructions += HostedAskWire.note
+                    // Hosted v1 is text only: text attachments inline, photos and audio stay on the phone.
+                    request.input = request.inlinedInput
+                    request.attachments = []
+                    return (request, built.historySources)
+                }
+                var request = try AskPrompt(database: database).request(question: question, scope: scope, threadID: exchange.threadID,
+                                                                         excluding: exchange.id, model: model, screenHint: screenHint ?? label)
+                request.snapshot = snapshot
+                if provider == .anthropic {
+                    // R175 + GPT1 + GEM2: questions use Claude, OpenAI or Gemini, with their own model ("Same as Recaps" by
+                    // default) and effort.
+                    request.model = AIPreferences.askModel(defaults, keys: keys)
+                    request.provider = AIModels.vendor(of: request.model, defaults: defaults) ?? .anthropic
+                    request.effort = AIModels.effort(ClaudePreferences.effort(defaults, ask: true), for: request.model)
+                    if request.provider != .anthropic { request.snapshot = nil }
+                }
+                return (request, [])
             }
+            let initialRequest = try makeRequest()
+            let request = initialRequest.request
             let recapActions = AskRecapActions(database: database, defaults: defaults, keys: keys, onDeviceOnly: { isOnDeviceOnly() })
             var tools = AskTools(database: database, asks: asks, recapActions: recapActions, phoneActions: phoneActions, defaults: defaults)
             let result: AskToolLoop.Outcome
@@ -175,7 +186,8 @@ struct AskService {
             if let hostedContext {
                 tools.hostedEligibility = .init(joinedAt: hostedContext.joinedAt)
                 result = await HostedAskLoop(database: database, asks: asks, tools: tools, http: http, hosted: hostedContext, progress: progress)
-                    .run(exchangeID: exchange.id, exchangeUID: exchange.uid, request: request, scope: scope)
+                    .run(exchangeID: exchange.id, exchangeUID: exchange.uid, request: request, scope: scope,
+                         historySources: initialRequest.historySources, rebuildRequest: { try makeRequest() })
             } else if onDevice {
                 let context = AskDeviceTools(tools: tools, exchangeID: exchange.id, uid: exchange.uid)
                 do {

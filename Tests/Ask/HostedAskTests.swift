@@ -33,6 +33,15 @@ final class HostedAskTests: XCTestCase {
         .init(chunks: [try HostedAskFakeServer.delta(text), try HostedAskFakeServer.finish("stop"), HostedAskFakeServer.done])
     }
 
+    private func partialResult(_ text: String) throws -> HostedAskFakeServer.Round {
+        .init(chunks: [try HostedAskFakeServer.delta(text), try HostedAskFakeServer.finish("length"), HostedAskFakeServer.done])
+    }
+
+    private func userContent(_ body: [String: Any]) throws -> String {
+        let messages = try XCTUnwrap(body["messages"] as? [[String: Any]])
+        return try XCTUnwrap(messages.first { $0["role"] as? String == "user" }?["content"] as? String)
+    }
+
     private func toolRound(_ call: String, _ arguments: String) throws -> HostedAskFakeServer.Round {
         var chunks: [Data] = []
         let half = arguments.index(arguments.startIndex, offsetBy: arguments.count / 2)
@@ -137,6 +146,11 @@ final class HostedAskTests: XCTestCase {
         XCTAssertTrue(server.requests.allSatisfy { $0.url?.host == "cloud.example.com" }, "No personal provider is called")
         let first = try XCTUnwrap(server.putBodies.first)
         XCTAssertEqual((first["messages"] as? [[String: Any]])?.compactMap { $0["role"] as? String }, ["system", "user"])
+        let system = try XCTUnwrap((first["messages"] as? [[String: Any]])?.first?["content"] as? String)
+        XCTAssertTrue(system.contains("Time zone:"))
+        XCTAssertFalse(system.contains("DATABASE:"), "Hosted v1 has no sql tool, so its schema stays off the wire")
+        XCTAssertFalse(system.contains("sqlite_master"))
+        XCTAssertFalse(system.contains("Times are wall-clock milliseconds"))
         let names = try XCTUnwrap((first["tools"] as? [[String: Any]])?.compactMap { ($0["function"] as? [String: Any])?["name"] as? String })
         XCTAssertTrue(names.contains("read")); XCTAssertTrue(names.contains("save_file"))
         XCTAssertFalse(names.contains(AskWebSearch.name), "Hosted v1 does not offer Ask web search")
@@ -435,6 +449,170 @@ final class HostedAskTests: XCTestCase {
         }
         XCTAssertEqual(failure.message, "Recap Cloud’s AI provider declined this request. Try again.")
         XCTAssertEqual(server.putPaths.count, 1)
+    }
+
+    // MARK: - Hosted chat context, current speakers and recap titles
+
+    func testHostedFollowUpReplaysEarlierQuestionAndEligibleAnswer() async throws {
+        let fixture = try AskToolFixture(), server = HostedAskFakeServer()
+        server.rounds = [try toolRound("read", try AskTools.json(AskToolFixture.read)),
+                         try textResult("First hosted answer [s1]."), try textResult("Second hosted answer")]
+        let service = makeService(fixture, server, try route(try joined(at: 4_500)))
+        let first = try service.start(question: "First hosted question", scope: .everything, label: "Everything")
+        guard case .answered = await service.run(first, question: "First hosted question", scope: .everything) else {
+            return XCTFail("Expected first hosted answer")
+        }
+        let second = try service.start(question: "Second hosted question", scope: .everything, label: "Everything", threadID: first.threadID)
+        guard case .answered = await service.run(second, question: "Second hosted question", scope: .everything) else {
+            return XCTFail("Expected second hosted answer")
+        }
+        let wire = try userContent(XCTUnwrap(server.putBodies[2]))
+        XCTAssertTrue(wire.contains("First hosted question"), "A prior hosted question in the same chat is replayable")
+        XCTAssertTrue(wire.contains("First hosted answer"), "An answer with persisted eligible sources travels with the follow-up")
+        XCTAssertTrue(wire.contains("Second hosted question"))
+        XCTAssertFalse(wire.contains("[a1]"), "Citation markers are stripped from history")
+    }
+
+    func testHostedContinueAfterCutOffSendsOriginalQuestionAndEligiblePartialResponse() async throws {
+        let fixture = try AskToolFixture(), server = HostedAskFakeServer()
+        server.rounds = [try toolRound("read", try AskTools.json(AskToolFixture.read)),
+                         try partialResult("Partial hosted answer [s1]."), try textResult("Finished hosted answer")]
+        let service = makeService(fixture, server, try route(try joined(at: 4_500)))
+        let first = try service.start(question: "Cut off question", scope: .everything, label: "Everything")
+        guard case .incomplete = await service.run(first, question: "Cut off question", scope: .everything) else {
+            return XCTFail("Expected a cut-off answer")
+        }
+        let saved = try XCTUnwrap(fixture.asks.exchanges(threadID: first.threadID).first { $0.uid == first.uid })
+        XCTAssertEqual(saved.state, "incomplete")
+        let continued = try service.start(question: "Continue", scope: .everything, label: "Everything", threadID: first.threadID)
+        guard case .answered = await service.run(continued, question: "Continue", scope: .everything) else {
+            return XCTFail("Expected continued hosted answer")
+        }
+        let wire = try userContent(XCTUnwrap(server.putBodies[2]))
+        XCTAssertTrue(wire.contains("Cut off question"))
+        XCTAssertTrue(wire.contains("Partial hosted answer"))
+        XCTAssertTrue(wire.contains("Owner: Continue"))
+        let old = try XCTUnwrap(fixture.asks.exchanges(threadID: first.threadID).first { $0.uid == first.uid })
+        XCTAssertEqual(old.state, "incomplete", "Continue leaves the cut-off exchange as it was")
+        let new = try XCTUnwrap(fixture.asks.exchanges(threadID: first.threadID).first { $0.uid == continued.uid })
+        XCTAssertNotEqual(new.id, old.id)
+        XCTAssertEqual(new.state, "answered")
+    }
+
+    func testHostedTranscriptAndSearchIncludeCurrentSpeakerNames() throws {
+        let fixture = try AskToolFixture()
+        try fixture.database.queue.write { db in
+            try db.execute(sql: "UPDATE person SET name='Dana' WHERE id=2")
+            try db.execute(sql: """
+                INSERT INTO speaker_turn(segment_id,start_time,end_time,batch_start,batch_label,person_id,assignment,confidence)
+                VALUES(1,?,? ,?,'S1',2,'owner',1)
+                """, arguments: [MadeFixture.t1, MadeFixture.t1 + 5_000, MadeFixture.t1])
+        }
+        var tools = fixture.tools
+        tools.hostedEligibility = HostedConversationEligibility(joinedAt: 4_500)
+        var state = AskTools.State()
+        let readText = try tools.run(call: .init(callID: "c", name: "read", arguments: try AskTools.json(AskToolFixture.read)),
+                                     exchangeID: fixture.exchange.id, exchangeUID: fixture.exchange.uid, state: &state)
+        let lines = try XCTUnwrap(try AskToolFixture.object(Data(readText.utf8))["lines"] as? [[String: Any]])
+        XCTAssertEqual(lines.first?["speaker"] as? String, "Dana", "The owner's current speaker name travels, not a cached label")
+        XCTAssertTrue((lines.first?["text"] as? String)?.contains("Dana:") == true)
+        let searchText = try tools.run(call: .init(callID: "s", name: "search",
+                                                   arguments: try AskTools.json(["query": "banana", "kinds": [], "from": "", "to": "", "page": ""])),
+                                       exchangeID: fixture.exchange.id, exchangeUID: fixture.exchange.uid, state: &state)
+        let hits = try XCTUnwrap(try AskToolFixture.object(Data(searchText.utf8))["hits"] as? [[String: Any]])
+        let hit = try XCTUnwrap(hits.first { ($0["kind"] as? String) == "transcript" })
+        XCTAssertEqual(hit["speaker"] as? String, "Dana")
+        XCTAssertTrue((hit["snippet"] as? String)?.contains("Dana:") == true)
+    }
+
+    func testHostedListAndSearchReturnRecapTitleOnlyForEligibleRecordedRun() throws {
+        let fixture = try AskToolFixture()
+        try fixture.database.queue.write { db in
+            try db.execute(sql: "UPDATE run SET target='1', input_rev=0 WHERE id=1")
+            try db.execute(sql: """
+                INSERT INTO run(id,job_id,kind,target,input_rev,provider,model,prompt_version,schema_version,origin,finished_at)
+                VALUES(2,NULL,'extract','999',0,'apple_fm','fm',1,1,'device',0);
+                UPDATE summary SET run_id=2 WHERE scope='conversation' AND scope_key='2';
+                """)
+        }
+        var tools = fixture.tools
+        tools.hostedEligibility = HostedConversationEligibility(joinedAt: 4_500)
+        var state = AskTools.State()
+        let listArgs: [String: Any] = ["what": "conversations", "query": "", "from": "", "to": "", "person_id": "",
+                                       "topic_id": "", "collection_id": "", "place_id": "", "page": ""]
+        let listText = try tools.run(call: .init(callID: "l", name: "list", arguments: try AskTools.json(listArgs)),
+                                     exchangeID: fixture.exchange.id, exchangeUID: fixture.exchange.uid, state: &state)
+        let conversations = try XCTUnwrap(try AskToolFixture.object(Data(listText.utf8))["conversations"] as? [[String: Any]])
+        XCTAssertEqual(conversations.first { ($0["id"] as? Int64) == 1 }?["title"] as? String, "Deck planning")
+        XCTAssertNil(conversations.first { ($0["id"] as? Int64) == 2 }?["title"])
+        XCTAssertTrue(state.hostedSummaryRuns.contains(1), "A returned title is tracked for the round recheck")
+
+        let searchText = try tools.run(call: .init(callID: "s", name: "search",
+                                                   arguments: try AskTools.json(["query": "Deck", "kinds": ["summary"], "from": "", "to": "", "page": ""])),
+                                       exchangeID: fixture.exchange.id, exchangeUID: fixture.exchange.uid, state: &state)
+        let hits = try XCTUnwrap(try AskToolFixture.object(Data(searchText.utf8))["hits"] as? [[String: Any]])
+        XCTAssertTrue(hits.contains { ($0["kind"] as? String) == "summary" && ($0["title"] as? String) == "Deck planning" })
+        let missingText = try tools.run(call: .init(callID: "s2", name: "search",
+                                                    arguments: try AskTools.json(["query": "Footings", "kinds": ["summary"], "from": "", "to": "", "page": ""])),
+                                        exchangeID: fixture.exchange.id, exchangeUID: fixture.exchange.uid, state: &state)
+        let missing = try XCTUnwrap(try AskToolFixture.object(Data(missingText.utf8))["hits"] as? [[String: Any]])
+        XCTAssertTrue(missing.isEmpty, "A recap title from an unknown recorded run stays out of hosted search")
+    }
+
+    func testHostedOlderHistoryNoticeAppearsOnlyOnFirstAnsweredMessage() async throws {
+        let fixture = try AskToolFixture(), server = HostedAskFakeServer()
+        try await fixture.database.queue.write { db in
+            try db.execute(sql: "INSERT INTO conversation(id,start_time,end_time,day,state) VALUES(99,1000,2000,'2026-01-01','closed')")
+        }
+        server.rounds = [try textResult("First hosted reply"), try textResult("Second hosted reply")]
+        let service = makeService(fixture, server, try route(try joined(at: 4_500)))
+        let first = try service.start(question: "First notice question", scope: .everything, label: "Everything")
+        guard case .answered = await service.run(first, question: "First notice question", scope: .everything) else {
+            return XCTFail("Expected first hosted answer")
+        }
+        let firstSaved = try XCTUnwrap(fixture.asks.exchanges(threadID: first.threadID).first { $0.uid == first.uid })
+        XCTAssertTrue(firstSaved.answer.contains(HostedConversationEligibility.beforeJoinNotice))
+        let second = try service.start(question: "Second notice question", scope: .everything, label: "Everything", threadID: first.threadID)
+        guard case .answered = await service.run(second, question: "Second notice question", scope: .everything) else {
+            return XCTFail("Expected second hosted answer")
+        }
+        let secondSaved = try XCTUnwrap(fixture.asks.exchanges(threadID: first.threadID).first { $0.uid == second.uid })
+        XCTAssertEqual(secondSaved.answer, "Second hosted reply")
+    }
+
+    func testForgottenOrPrivateSourceBetweenHostedQuestionsKeepsEarlierAnswerOffTheWire() async throws {
+        for forget in [true, false] {
+            let fixture = try AskToolFixture(), server = HostedAskFakeServer()
+            server.rounds = [try toolRound("read", try AskTools.json(AskToolFixture.read)),
+                             try textResult("Earlier marker answer [s1]."),
+                             try toolRound("read", try AskTools.json(AskToolFixture.read)),
+                             try textResult("Follow-up answer")]
+            let service = makeService(fixture, server, try route(try joined(at: 4_500)))
+            let first = try service.start(question: "First marker question", scope: .everything, label: "Everything")
+            guard case .answered = await service.run(first, question: "First marker question", scope: .everything) else {
+                return XCTFail("Expected first hosted answer")
+            }
+            let saved = try XCTUnwrap(fixture.asks.exchanges(threadID: first.threadID).first { $0.uid == first.uid })
+            XCTAssertEqual(saved.sources.count, 1)
+            try await fixture.database.queue.write { db in
+                if forget {
+                    try db.execute(sql: "INSERT INTO forgotten_range(segment_id,start_time,end_time,local_audio) VALUES(1,?,?,'none')",
+                                   arguments: [MadeFixture.t1, MadeFixture.t1 + 5_000])
+                } else {
+                    try db.execute(sql: "INSERT INTO rule_processing_interval(rule_id,start_time,end_time,private_level,priority) VALUES('fixture-private',?,?,'noCloudAIOrClaude',0)",
+                                   arguments: [MadeFixture.t1 - 60_000, MadeFixture.t1 + 1_200_000])
+                }
+            }
+            let second = try service.start(question: "Second marker question", scope: .everything, label: "Everything", threadID: first.threadID)
+            guard case .answered = await service.run(second, question: "Second marker question", scope: .everything) else {
+                return XCTFail("Expected follow-up hosted answer")
+            }
+            let wire = try userContent(XCTUnwrap(server.putBodies[2]))
+            let secondRound = String(decoding: try JSONSerialization.data(withJSONObject: XCTUnwrap(server.putBodies[3])), as: UTF8.self)
+            XCTAssertTrue(wire.contains("First marker question"), "Questions stay replayable after their source is forgotten or private")
+            XCTAssertFalse(wire.contains("Earlier marker answer"), "The earlier answer must not leave when one of its sources is gone")
+            XCTAssertFalse(secondRound.contains("banana"), "The forgotten or private line must not leave through tools either")
+        }
     }
 }
 

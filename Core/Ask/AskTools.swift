@@ -235,12 +235,8 @@ struct AskTools {
                 result["lines"] = try transcript(db, conversation: id, state: &state)
             }
             if parts.isEmpty || parts.contains("summary"),
-               let cached = try Row.fetchOne(db, sql: "SELECT body,run_id FROM summary WHERE scope='conversation' AND scope_key=?",
-                                             arguments: [String(id)]),
-               let run: Int64 = cached["run_id"],
-               try eligibility.includes(db, ProcessingQueue.recordedInputs(db, run: run)) {
-                state.hostedSummaryRuns.insert(run)
-                result["summary"] = [["body": cached["body"] as String]]
+               let body = try hostedSummaryBody(db, conversation: id, eligibility: eligibility, state: &state) {
+                result["summary"] = [["body": body]]
             }
             return result
         case "list":
@@ -253,18 +249,23 @@ struct AskTools {
                 SELECT id,start_time,end_time,day FROM conversation c
                 WHERE \(HostedConversationEligibility.eligibleConversationSQL) ORDER BY start_time DESC,id DESC
                 """, arguments: ["joinedAt": eligibility.joinedAt])
-            let result: [[String: Any]] = rows.compactMap { row in
+            var result: [[String: Any]] = []
+            for row in rows {
                 let day: String = row["day"]
-                guard (from.isEmpty || from <= day), (to.isEmpty || to >= day) else { return nil }
+                guard (from.isEmpty || from <= day), (to.isEmpty || to >= day) else { continue }
                 let id: Int64 = row["id"]
                 state.hostedConversations.insert(id)
-                return ["id": id, "start": date(row["start_time"]), "end": date(row["end_time"]), "day": day]
+                var item: [String: Any] = ["id": id, "start": date(row["start_time"]), "end": date(row["end_time"]), "day": day]
+                if let body = try hostedSummaryBody(db, conversation: id, eligibility: eligibility, state: &state),
+                   let title = SearchTitle.summaryTitle(body: body) { item["title"] = title }
+                result.append(item)
             }
             return ["conversations": result]
         case "search":
             let query = args["query"] as? String ?? "", kinds = args["kinds"] as? [String] ?? []
             let from = args["from"] as? String ?? "", to = args["to"] as? String ?? ""
             var hits: [[String: Any]] = []
+            var transcripts: [Int64: [ProcessingStore.TranscriptLine]] = [:]
             for hit in try KeywordSearch(database: database).lines(db, matchingAny: [query], within: .everything, limit: nil) {
                 let kind = hit.importUID == nil ? "transcript" : "import"
                 guard kinds.isEmpty || kinds.contains(kind),
@@ -275,13 +276,55 @@ struct AskTools {
                 state.hostedConversations.insert(id)
                 let anchor = AskStore.Anchor(segmentID: hit.anchor.segmentID, startTime: hit.anchor.start,
                                              endTime: hit.anchor.end, quote: hit.anchor.quote)
-                hits.append(["kind": kind, "id": id, "conversation_id": id, "ref": state.reference(anchor), "snippet": anchor.quote])
+                var result: [String: Any] = ["kind": kind, "id": id, "conversation_id": id, "ref": state.reference(anchor), "snippet": anchor.quote]
+                if let speaker = try hostedSpeaker(db, conversation: id, anchor: anchor, cache: &transcripts) {
+                    result["speaker"] = speaker
+                    result["snippet"] = "\(speaker): \(anchor.quote)"
+                }
+                hits.append(result)
+            }
+            if (kinds.isEmpty || kinds.contains("summary")), !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let rows = try Row.fetchAll(db, sql: """
+                    SELECT c.id AS id,c.start_time AS start,c.day AS day,s.body AS body
+                    FROM conversation c JOIN summary s ON s.scope='conversation' AND s.scope_key=CAST(c.id AS TEXT)
+                    WHERE \(HostedConversationEligibility.eligibleConversationSQL) AND s.run_id IS NOT NULL
+                      AND instr(lower(COALESCE(json_extract(s.body,'$.title'),'')),lower(:query))>0
+                    ORDER BY c.start_time DESC,c.id DESC
+                    """, arguments: ["joinedAt": eligibility.joinedAt, "query": query])
+                for row in rows {
+                    let id: Int64 = row["id"]
+                    let day: String = row["day"]
+                    guard (from.isEmpty || from <= day), (to.isEmpty || to >= day) else { continue }
+                    guard let body = try hostedSummaryBody(db, conversation: id, eligibility: eligibility, state: &state),
+                          let title = SearchTitle.summaryTitle(body: body) else { continue }
+                    state.hostedConversations.insert(id)
+                    hits.append(["kind": "summary", "id": id, "conversation_id": id, "title": title, "time": date(row["start"]), "ref": "", "snippet": title])
+                }
             }
             return ["hits": hits]
         default: return ["error": "This tool isn’t available in Recap Cloud."]
         }
     }
 
+    /// The owner's current speaker name for one eligible line, from the transcript's own current labels, never cached metadata.
+    private func hostedSpeaker(_ db: Database, conversation: Int64, anchor: AskStore.Anchor,
+                               cache: inout [Int64: [ProcessingStore.TranscriptLine]]) throws -> String? {
+        let lines: [ProcessingStore.TranscriptLine]
+        if let saved = cache[conversation] { lines = saved } else {
+            lines = try ConversationTranscript.read(db, conversationID: conversation, store: ProcessingStore(database: database))?.lines ?? []
+            cache[conversation] = lines
+        }
+        return lines.first { $0.segmentID == anchor.segmentID && $0.startTime == anchor.start && $0.endTime == anchor.end }?.speaker
+            ?? lines.first { $0.segmentID == anchor.segmentID && $0.startTime <= anchor.start && $0.endTime >= anchor.end }?.speaker
+    }
+    /// A recap body or title may leave only when the run that wrote it still reads eligible inputs (the same check read uses).
+    private func hostedSummaryBody(_ db: Database, conversation: Int64, eligibility: HostedConversationEligibility, state: inout State) throws -> String? {
+        guard let cached = try Row.fetchOne(db, sql: "SELECT body,run_id FROM summary WHERE scope='conversation' AND scope_key=?", arguments: [String(conversation)]),
+              let run: Int64 = cached["run_id"],
+              try eligibility.includes(db, ProcessingQueue.recordedInputs(db, run: run)) else { return nil }
+        state.hostedSummaryRuns.insert(run)
+        return cached["body"] as String
+    }
     private func query(_ db: Database, _ query: String, state: inout State) throws -> [String: Any] {
         let statement = try db.makeStatement(sql: query)
         // EXPLAIN output names the sandbox's inner views.
@@ -344,7 +387,12 @@ struct AskTools {
         if let hostedEligibility {
             return try transcript.lines.compactMap { source in
                 guard try hostedEligibility.safeSpan(db, start: source.startTime, end: source.endTime, segment: source.segmentID) else { return nil }
-                return line(.init(segmentID: source.segmentID, startTime: source.startTime, endTime: source.endTime, quote: source.text), state: &state)
+                var output = line(.init(segmentID: source.segmentID, startTime: source.startTime, endTime: source.endTime, quote: source.text), state: &state)
+                if let speaker = source.speaker {
+                    output["speaker"] = speaker
+                    output["text"] = "[\(output["ref"] as! String)] \(date(source.startTime)): \(speaker): \(source.text)"
+                }
+                return output
             }
         }
         let place = try String.fetchOne(db, sql: "SELECT \(PlaceStore.displayNameSQL) FROM conversation c JOIN place p ON p.id=c.place_id WHERE c.id=?", arguments: [conversation])
