@@ -32,6 +32,7 @@ struct AskTools {
         var contextInputs: [AskContextInput] = []
         // Snapshot from before the current round's tool results are delivered.
         var fileInputs: [AskContextInput] = []
+        var fileRefs: [String: AskStore.Anchor]?
         func personalInputs(initial: [AskContextInput]) -> [AskContextInput] {
             initial + contextInputs + refs.values.map(AskContextInput.init(anchor:))
         }
@@ -260,7 +261,7 @@ struct AskTools {
                     guard let decoded = Data(base64Encoded: args["content"] as! String) else { return try Self.json(["error": "Invalid base64"]) }; bytes = decoded
                 } else { bytes = Data((args["content"] as! String).utf8) }
                 guard kind == .file || String(data: bytes, encoding: .utf8) != nil else { return try Self.json(["error": "Rendered files require UTF-8 text"]) }
-                let rewrite = AskCitations.rewrite(String(data: bytes, encoding: .utf8) ?? "", refs: state.refs)
+                let rewrite = AskCitations.rewrite(String(data: bytes, encoding: .utf8) ?? "", refs: state.fileRefs ?? state.refs)
                 let filename = args["filename"] as! String, title = args["title"] as! String
                 let format: String = [.document: "md", .sheet: "csv", .chart: "chart", .diagram: "mmd"][kind] ?? URL(fileURLWithPath: filename).pathExtension.lowercased()
                 let uid = try AskLocalActions(database: database).proposeFile(.init(kind: kind.rawValue, title: title, spec: kind == .file ? "" : rewrite.text, format: format, filename: filename, bytes: kind == .file ? bytes : nil, sources: kind == .file ? [] : rewrite.sources), exchangeID: exchangeID, exchangeUID: exchangeUID, inputs: state.fileInputs)

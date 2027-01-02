@@ -98,18 +98,19 @@ final class ServerForgetOutbox {
     /// has an upload id is covered the same way without another upload. This late check requires actual
     /// recording closure and no unfinished reversible connector delete, and writes only the personal
     /// outbox, never `hosted_audio_forget` (an older hosted copy has its own #51 route).
-    static func enqueueUnownedKeepOnlyRecordings(_ db: Database) throws -> [(segment: Int64, forgetID: String, inserted: Bool)] {
+    static func enqueueUnownedKeepOnlyRecordings(_ db: Database, requireServerCopy: Bool = false) throws -> [(segment: Int64, forgetID: String, inserted: Bool)] {
         let recordings = try Row.fetchAll(db, sql: """
             SELECT s.id,s.uid,CAST(round(s.start_time*1000) AS INTEGER) AS start,p.consumed_through_ms AS end
             FROM segment s JOIN transcription_progress p ON p.segment_id=s.id
             JOIN server_processing sp ON sp.segment_id=s.id
             WHERE s.import_id IS NULL AND s.kind='audio'
               AND sp.hosted_origin IS NULL
+              AND (NOT ? OR sp.upload_id IS NOT NULL OR sp.job_id IS NOT NULL)
               AND (sp.state IN ('phone','keep_only') OR (sp.state='released' AND sp.upload_id IS NOT NULL))
               AND s.end_time IS NOT NULL AND p.sealed=1 AND p.consumed_through_ms IS NOT NULL
               AND EXISTS(SELECT 1 FROM forgotten_range f WHERE f.segment_id=s.id)
               AND NOT EXISTS(SELECT 1 FROM forgotten_range f WHERE f.segment_id=s.id AND f.connector_source_sha256 IS NOT NULL)
-            """, arguments: []).compactMap { row -> Recording? in
+            """, arguments: [requireServerCopy]).compactMap { row -> Recording? in
                 guard let uid: String = row["uid"] else { return nil }
                 let start: Int64 = row["start"], end: Int64 = row["end"]
                 guard start >= 0, end > start else { return nil }

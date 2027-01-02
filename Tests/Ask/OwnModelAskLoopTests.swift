@@ -72,9 +72,9 @@ import GRDB
         XCTAssertEqual(stored, "A fixture question that must not be sent")
     }
 
-    func testTextualReadCallDefaultsOptionalFieldsReplaysPairAndPersistsRealSource() async throws {
+    func testGroundedRouteRejectsTextualToolCallWithoutExecutingOrDisplayingIt() async throws {
         let fixture = try QueueFixture()
-        let text = "A fixture line for the textual reader source"
+        let text = "The fixture project approved the green awning."
         let conversation = try fixture.conversation([(text, t0, t0 + 5_000)])
         let defaults = try AccountSettings(database: fixture.database)
         let selection = OwnModelSelection(defaults: defaults, items: FakeArchiveSecItems())
@@ -83,51 +83,27 @@ import GRDB
         let asks = AskStore(database: fixture.database)
         let sends = Box(0)
         let client = OwnModelClient { request, _, _ in
-            if let reply = fixtureToolCheckReply(request) { return reply }
             sends.value += 1
             let raw = try XCTUnwrap(request.httpBody)
             let body = try XCTUnwrap(JSONSerialization.jsonObject(with: raw) as? [String: Any])
-            let messages = try XCTUnwrap(body["messages"] as? [[String: Any]])
-            let last = try XCTUnwrap(messages.last)
-            func completion(_ content: String, _ reason: String) throws -> (Int, Data) {
-                (200, try JSONSerialization.data(withJSONObject: ["choices": [["message": ["content": content], "finish_reason": reason]]]))
-            }
-            if sends.value == 1 {
-                let tools = try XCTUnwrap(body["tools"] as? [[String: Any]])
-                let names = Set(tools.compactMap { ($0["function"] as? [String: Any])?["name"] as? String })
-                XCTAssertTrue(names.contains("read")); XCTAssertTrue(names.contains("save_file"))
-                XCTAssertFalse(names.contains("create_reminder")); XCTAssertFalse(names.contains("update_recap"))
-                XCTAssertEqual(last["role"] as? String, "user")
-                let content = "{\"name\":\"read\",\"parameters\":{\"what\":\"conversation\",\"id\":\"\(conversation)\"}}"
-                return try completion(content, "stop")
-            }
-            XCTAssertEqual(last["role"] as? String, "tool")
-            XCTAssertEqual(last["tool_call_id"] as? String, "own-text-1")
-            XCTAssertTrue((last["content"] as? String)?.contains(text) == true)
-            let assistant = try XCTUnwrap(messages.dropLast().last)
-            XCTAssertEqual(assistant["role"] as? String, "assistant")
-            XCTAssertTrue(assistant["content"] is NSNull)
-            let calls = try XCTUnwrap(assistant["tool_calls"] as? [[String: Any]])
-            XCTAssertEqual(calls.first?["id"] as? String, "own-text-1")
-            let function = try XCTUnwrap(calls.first?["function"] as? [String: Any])
-            XCTAssertEqual(function["name"] as? String, "read")
-            return try completion("Read it [s1]", "stop")
+            XCTAssertNil(body["tools"])
+            XCTAssertTrue(String(decoding: raw, as: UTF8.self).contains(text))
+            let content = "{\"name\":\"read\",\"parameters\":{\"what\":\"conversation\",\"id\":\"\(conversation)\"}}"
+            return (200, try JSONSerialization.data(withJSONObject: ["choices": [["message": ["content": content], "finish_reason": "stop"]]]))
         }
         let service = AskService(database: fixture.database, asks: asks, http: NeverCloudHTTP(), keys: FakeKeys(),
                                  defaults: defaults, ownModel: selection, ownModelClient: client)
-        let question = "What did we say?"
+        let question = "What awning was approved?"
         let exchange = try service.start(question: question, scope: .everything, label: "")
-        let state = await service.run(exchange, question: question, scope: .everything)
-        guard case .answered = state else { return XCTFail("Expected the textual reader call to answer: \(state)") }
+        guard case .ownModelFailed(.invalidReply) = await service.run(exchange, question: question, scope: .everything) else {
+            return XCTFail("A textual tool call is not a grounded personal answer")
+        }
         let row = try XCTUnwrap(asks.exchanges(threadID: exchange.threadID).last)
-        XCTAssertTrue(row.answer.contains("[a1]")); XCTAssertFalse(row.answer.contains("\"name\""))
-        XCTAssertEqual(row.sources.count, 1)
-        XCTAssertEqual(row.sources.first?.quote, text)
-        XCTAssertEqual(row.sources.first?.segmentID, 1)
-        XCTAssertEqual(try fixture.count("SELECT count(*) FROM ask_exchange_input WHERE exchange_id=? AND kind='context' AND segment_id=1", [exchange.id]), 1,
-                       "Own-model Ask records its tool input as context")
+        XCTAssertEqual(sends.value, 1)
+        XCTAssertEqual(row.question, question)
+        XCTAssertTrue(row.answer.isEmpty)
+        XCTAssertTrue(row.sources.isEmpty)
     }
-
     func testTextualReadCallOnLengthStillRunsTheReaderAndAnswers() async throws {
         let fixture = try QueueFixture()
         let text = "A fixture line for a length textual call"

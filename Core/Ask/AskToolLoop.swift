@@ -447,6 +447,7 @@ struct AskToolLoop {
                 if round.calls.isEmpty { return outcome(.answered, receipt) }
                 var outputs: [ProviderToolTurn.Output] = []
                 state.fileInputs = roundInputs
+                state.fileRefs = state.refs
                 for call in round.calls {
                     try Task.checkCancellation()
                     guard try read(exists) else { try close(receipt, .ok); return outcome(.exchangeGone) }

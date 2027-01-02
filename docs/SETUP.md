@@ -33,7 +33,7 @@ You can use LM Studio, Ollama, or another server that provides OpenAI-compatible
 
 Recap sends text for first recaps, rewrites, day and week summaries, topic summaries, template requests, and Ask to the address you enter. Your model receives text, not recordings. This does not change your transcription, backup, or Related Links settings. If your computer is unavailable, the recap waits; Recap does not fall back to a paid key or Recap Cloud. Wake the computer and reopen Recap to try again. If the conversation and recap instructions cannot fit the model’s context window, Recap shows a failure instead of saving a recap from silently shortened text.
 
-Ask requires OpenAI-style function tools. A model can write recaps without supporting Ask. If Ask can’t use the model, it keeps your question so you can choose another model or try again.
+For Ask, Recap finds relevant passages on your iPhone and sends them to your model to answer and cite. Your model doesn’t need function tools. Personal Ask answers questions about recordings; it doesn’t run actions or use attachments. If it can’t answer, Recap keeps your question.
 
 ### Optional: cloud AI
 

@@ -24,7 +24,7 @@ final class AskStore {
     enum AttemptOutcome: String, Equatable { case ok, incomplete, error, unknown, cancelled }
 
     /// A cited line, as the context map holds it. Its ref is given by the store, in order.
-    struct Anchor: Equatable, Codable {
+    struct Anchor: Equatable, Codable, Sendable {
         var segmentID: Int64
         var startTime: Int64
         var endTime: Int64
@@ -338,6 +338,26 @@ final class AskStore {
         }
     }
 
+    /// Store the proposal's inputs, not whatever the exchange has learned since.
+    /// The marker distinguishes a known empty set from a pre-snapshot file.
+    static func recordFileInputs(_ db: Database, uid: String, inputs: [AskContextInput]) throws {
+        guard let id = try Int64.fetchOne(db, sql: """
+            SELECT m.id FROM made_item m JOIN ask_exchange e ON e.id=m.exchange_id WHERE m.uid=? AND e.hosted=0
+            """, arguments: [uid]) else { return }
+        try db.execute(sql: "UPDATE made_item SET inputs_recorded=1 WHERE id=?", arguments: [id])
+        var seen = Set<AskContextInput>()
+        for input in inputs where seen.insert(input).inserted {
+            try db.execute(sql: """
+                INSERT INTO made_item_input(made_item_id,start_time,end_time,segment_id,person_id,topic_id)
+                SELECT :file,:start,:end,:segment,:person,:topic
+                WHERE (:segment IS NULL OR EXISTS(SELECT 1 FROM segment WHERE id=:segment))
+                  AND (:person IS NULL OR EXISTS(SELECT 1 FROM person WHERE id=:person))
+                  AND (:topic IS NULL OR EXISTS(SELECT 1 FROM thread WHERE id=:topic))
+                """, arguments: ["file": id, "start": input.startTime, "end": input.endTime, "segment": input.segmentID,
+                                 "person": input.personID, "topic": input.topicID])
+        }
+    }
+
     @discardableResult
     func cancelExchange(_ db: Database, exchangeID: Int64, exchangeUID: String) throws -> Bool {
         try setState(db, id: exchangeID, uid: exchangeUID, state: "cancelled")
@@ -415,16 +435,22 @@ final class AskStore {
           OR EXISTS(SELECT 1 FROM main.ask_exchange_input i WHERE i.exchange_id=e.id AND i.segment_id IS NOT NULL))
         """
 
-    /// Scope from older rows is a fallback only. An explicit lane, on either an
-    /// exchange or its file, is not overridden by coincident wall-clock times.
-    private static let scopeFallback = """
-        (e.scope_start < f.end_time AND f.start_time < MAX(e.scope_end,e.scope_start+1)
-          AND NOT \(hasSegmentLaneEvidence))
+    /// An older scope records no lane. If the same time could have named an
+    /// imported conversation, it cannot prove use of a pendant recording.
+    static let scopeOverlapsImport = """
+        EXISTS(SELECT 1 FROM main.conversation c WHERE c.import_id IS NOT NULL AND c.state!='merged'
+          AND c.start_time<MAX(e.scope_end,e.scope_start+1) AND e.scope_start<MAX(c.end_time,c.start_time+1))
         """
 
-    private static let fileHasSegmentLaneEvidence = """
-        (EXISTS(SELECT 1 FROM main.made_item_source s WHERE s.made_item_id=m.id)
-          OR EXISTS(SELECT 1 FROM main.made_item_input i WHERE i.made_item_id=m.id AND i.segment_id IS NOT NULL))
+    private static let scopeFallback = """
+        (e.scope_start < f.end_time AND f.start_time < MAX(e.scope_end,e.scope_start+1)
+          AND NOT \(hasSegmentLaneEvidence) AND NOT \(scopeOverlapsImport))
+        """
+
+    static let fileHasOwnEvidence = """
+        (m.inputs_recorded=1
+          OR EXISTS(SELECT 1 FROM main.made_item_source s WHERE s.made_item_id=m.id)
+          OR EXISTS(SELECT 1 FROM main.made_item_input i WHERE i.made_item_id=m.id))
         """
 
     /// `f` holds the forgotten capture range. Explicitly recorded inputs are
@@ -485,7 +511,7 @@ final class AskStore {
             try files.formUnion(Int64.fetchAll(db, sql: """
                 WITH p AS (SELECT value AS id FROM json_each(?)), t AS (SELECT value AS id FROM json_each(?))
                 SELECT m.id FROM made_item m
-                WHERE m.origin_person_id IN p OR m.origin_topic_id IN t
+                WHERE (NOT \(fileHasOwnEvidence) AND (m.origin_person_id IN p OR m.origin_topic_id IN t))
                    OR EXISTS(SELECT 1 FROM made_item_input i WHERE i.made_item_id=m.id
                              AND (i.person_id IN p OR i.topic_id IN t))
                 """, arguments: entities))
@@ -499,10 +525,9 @@ final class AskStore {
         try db.execute(sql: """
             UPDATE made_item AS m SET forget_pending=json_insert(COALESCE(forget_pending,'[]'),'$[#]',?)
             WHERE (id IN (SELECT value FROM json_each(?))
-                OR exchange_id IN (SELECT value FROM json_each(?))
-                OR (exchange_id IN (SELECT value FROM json_each(?)) AND NOT \(fileHasSegmentLaneEvidence)))
+                OR (exchange_id IN (SELECT value FROM json_each(?)) AND NOT \(fileHasOwnEvidence)))
               AND NOT EXISTS(SELECT 1 FROM ask_exchange e WHERE e.id=m.exchange_id AND e.hosted=1)
-            """, arguments: [mark, ForgetSteps.jsonArray(files), ForgetSteps.jsonArray(exchanges), ForgetSteps.jsonArray(fallbackExchanges)])
+            """, arguments: [mark, ForgetSteps.jsonArray(files), affectedExchanges])
     }
 
     /// The connector's Undo restores the original forgotten-range rows in its transaction.

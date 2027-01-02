@@ -36,6 +36,7 @@ struct AskLocalPlan: Codable {
     var before: String
     var after: String
     var file: File?
+    var fileInputs: [AskContextInput]?
     var fileUID: String?
     var fingerprint: String?
     var priorTitle: String?
@@ -110,7 +111,8 @@ struct AskLocalActions {
             guard file.bytes != nil, !file.filename.isEmpty, file.filename == URL(fileURLWithPath: file.filename).lastPathComponent, ![".", ".."].contains(file.filename) else { throw AskStore.StoreError.invalidInput }
         } else { _ = try MadeSpec.decode(kind: kind, spec: file.spec, specVersion: 2) }
         return try database.queue.write { db in
-            let plan = AskLocalPlan(before: "No file", after: "Create “\(file.title)” · \(file.format.uppercased()) · \(file.bytes?.count ?? file.spec.utf8.count) bytes · Local only", file: file, plannedAt: now())
+            var plan = AskLocalPlan(before: "No file", after: "Create “\(file.title)” · \(file.format.uppercased()) · \(file.bytes?.count ?? file.spec.utf8.count) bytes · Local only", file: file, plannedAt: now())
+            plan.fileInputs = inputs
             let uid = try insert(db, kind: .createFile, title: file.title, plan: plan, exchangeID: exchangeID, exchangeUID: exchangeUID)
             try AskService.persistContextInputs(db, exchangeID: exchangeID, inputs: inputs)
             return uid
@@ -192,16 +194,12 @@ struct AskLocalActions {
                         throw AskRecapError.reason("A cited part of this file was forgotten. Ask to create it again from the remaining transcript.")
                     }
                 }
-                plan.fileUID = try store.addMadeItem(db, exchangeID: action.exchangeID, exchangeUID: try String.fetchOne(db, sql: "SELECT uid FROM ask_exchange WHERE id=?", arguments: [action.exchangeID])!, kind: madeKind, title: file.title, spec: file.spec, specVersion: 2, sources: file.sources, format: file.format, filename: file.filename, content: file.bytes)
-                // The confirmed file can outlive an interrupted or cleared exchange.
-                // Keep its recorded inputs on the file as well as the original citations.
-                try db.execute(sql: """
-                    INSERT INTO made_item_input(made_item_id,start_time,end_time,segment_id,person_id,topic_id)
-                    SELECT m.id,i.start_time,i.end_time,i.segment_id,i.person_id,i.topic_id
-                    FROM made_item m JOIN ask_exchange_input i ON i.exchange_id=m.exchange_id
-                    JOIN ask_exchange e ON e.id=m.exchange_id
-                    WHERE m.uid=? AND e.hosted=0 AND i.kind='context'
-                    """, arguments: [plan.fileUID])
+                let fileUID = try store.addMadeItem(db, exchangeID: action.exchangeID, exchangeUID: try String.fetchOne(db, sql: "SELECT uid FROM ask_exchange WHERE id=?", arguments: [action.exchangeID])!, kind: madeKind, title: file.title, spec: file.spec, specVersion: 2, sources: file.sources, format: file.format, filename: file.filename, content: file.bytes)
+                if let inputs = plan.fileInputs {
+                    try AskStore.recordFileInputs(db, uid: fileUID, inputs: inputs)
+                }
+                plan.fileUID = fileUID
+                plan.fileInputs = nil
                 plan.file = nil
             } else {
                 guard let fileUID = plan.fileUID, try store.fileFingerprint(db, uid: fileUID) == plan.fingerprint else { throw AskRecapError.reason("This file changed or vanished. Nothing changed; ask again.") }

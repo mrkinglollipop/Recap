@@ -972,14 +972,12 @@ final class TranscriptRepository {
                 card.ownerSignal = row["owner_signal"]
                 if card.quietSignal || card.ownerSignal == ConversationImportance.noise { card.quietDetails = try Self.keyDetails(db, conversationID: id) }
                 card.isOpen = (row["state"] as String) == "open"
-                // When a first recap fails for good, its row shows that failure just like the recap page does.
+                // When a first recap is waiting or failed, its row shows that state just like the recap page does.
                 // Only rows with no recap pay for the read.
                 if !card.isOpen, !card.isAmbient, (row["summary_body"] as String?) == nil {
                     var written = ProcessingStore.RecapDetail()
                     try ProcessingStore.writer(db, conversation: id, into: &written)
-                    card.recapFailed = written.failure != nil
-                    card.waitingOnRecapServer = written.waitingOnRecapServer
-                    card.waitingOnOwnModel = written.waitingOnOwnModel
+                    written.applyUnwrittenRecapStatus(to: &card)
                 }
                 if !card.isOpen { card.voices = try VoiceFill.status(db, speakers: voiceStore, conversationID: id, end: end, now: stamp) }
                 card.ongoingChain = chainOf[id]
@@ -999,7 +997,7 @@ final class TranscriptRepository {
                 guard unwrittenImports.contains(importID), importServerStatus[importID] == nil else { continue }
                 var status = ProcessingStore.RecapDetail()
                 try ProcessingStore.writer(db, conversation: row["id"], into: &status)
-                if status.waitingOnRecapServer || status.failure != nil { importServerStatus[importID] = status }
+                if status.hasUnwrittenRecapStatus { importServerStatus[importID] = status }
             }
             return (chunks.filter { !claimed.contains($0.id) }, segments, imports, cards, importBookmarks, importServerStatus)
         }
@@ -1018,9 +1016,7 @@ final class TranscriptRepository {
             if card.importID == nil { card.isOpen = true }
             if let importID = card.importID, let row = snapshot.4.first(where: { ($0["import_id"] as Int64) == importID }) {
                 card.conversationID = row["id"]; card.bookmarked = row["bookmarked"]; card.placeName = row["place_name"]
-                card.waitingOnRecapServer = snapshot.5[importID]?.waitingOnRecapServer == true
-                card.waitingOnOwnModel = snapshot.5[importID]?.waitingOnOwnModel == true
-                card.recapFailed = snapshot.5[importID]?.failure != nil
+                if let status = snapshot.5[importID] { status.applyUnwrittenRecapStatus(to: &card) }
             }
             return card
         }

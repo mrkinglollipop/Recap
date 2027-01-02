@@ -106,6 +106,42 @@ final class AskToolLoopTests: XCTestCase {
         XCTAssertEqual(forgotten.answer, AskStore.removedAnswer)
     }
 
+    func testConfirmedFileKeepsOnlyTheInputsFromItsProposal() async throws {
+        let f = try AskToolFixture()
+        try f.write { db in
+            try db.execute(sql: "INSERT INTO transcript_chunk(segment_id,start_time,end_time,text,engine) VALUES(2,?,?,?, 'fixture')",
+                           arguments: [Double(MadeFixture.t2) / 1_000, Double(MadeFixture.t2 + 5_000) / 1_000, "An unrelated second passage"])
+        }
+        var file = AskToolFixture.save
+        file["content"] = "# Deck\nThe banana plan."
+        let later = ["what": "conversation", "id": "2", "parts": ["summary"], "page": ""] as [String: Any]
+        let http = AskFakeHTTP([
+            AskToolFixture.response(calls: [AskToolFixture.function("read", AskToolFixture.read)]),
+            AskToolFixture.response(calls: [AskToolFixture.function("save_file", file)]),
+            AskToolFixture.response(calls: [AskToolFixture.function("read", later)]),
+            AskToolFixture.response(text: "The final answer also used the second conversation.")
+        ])
+        let service = f.service(http)
+        guard case .answered = await service.run(f.exchange, question: "Tell me", scope: .everything) else {
+            return XCTFail("Expected an answered exchange with two separate inputs")
+        }
+        try f.confirmFiles()
+        let saved = try XCTUnwrap(f.asks.madeItems().first)
+        let repository = try TranscriptRepository(database: f.database, root: f.made.root, rewriteAfterCommit: false)
+        let store = ProcessingStore(database: f.database)
+        let builder = ConversationBuilder(store: store, coverage: { try repository.coverage(in: $0) }, settings: { .current() })
+        let forget = ProcessingForget(database: f.database, repository: repository, builder: builder, store: store, settings: { .current() },
+                                      stopPlayback: { _ in }, cancelTransfers: {}, root: f.made.root, temporaryDirectory: f.made.temporary)
+        let second = try forget.ranges(start: MadeFixture.t2 - 60_000, end: MadeFixture.t2 + 600_000)
+        XCTAssertTrue(try forget.commit(ranges: second).deletedConversations.contains(2))
+        XCTAssertEqual(try f.asks.exchanges(threadID: f.exchange.threadID).first?.answer, AskStore.removedAnswer)
+        XCTAssertNotNil(try f.asks.madeItem(uid: saved.uid))
+
+        let first = try forget.ranges(start: MadeFixture.t1 - 60_000, end: MadeFixture.t1 + 1_200_000)
+        XCTAssertTrue(try forget.commit(ranges: first).deletedConversations.contains(1))
+        XCTAssertNil(try f.asks.madeItem(uid: saved.uid))
+    }
+
     func testRecoveryKeepsInputsOfUncitedFileWithoutAnAnswer() async throws {
         let f = try AskToolFixture()
         var file = AskToolFixture.save

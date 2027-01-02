@@ -2,7 +2,7 @@ import Foundation
 import GRDB
 
 /// A known input carried by a personal, on-device or own-model Ask request, stored as ask_exchange_input context.
-struct AskContextInput: Hashable {
+struct AskContextInput: Hashable, Codable {
     let startTime: Int64?
     let endTime: Int64?
     let segmentID: Int64?
@@ -48,8 +48,10 @@ struct AskContextInput: Hashable {
             if let person: Int64 = row["person_id"] { inputs.append(.person(person)) }
             if let topic: Int64 = row["topic_id"] { inputs.append(.topic(topic)) }
         }
-        if let owner = try Int64.fetchOne(db, sql: "SELECT exchange_id FROM made_item WHERE id=?", arguments: [madeItemID]) {
-            inputs += try AskPrompt.inheritedInputs(db, exchangeID: owner, allowScopeFallback: !inputs.contains { $0.segmentID != nil })
+        if let owner = try Int64.fetchOne(db, sql: """
+            SELECT m.exchange_id FROM made_item m WHERE m.id=? AND NOT \(AskStore.fileHasOwnEvidence)
+            """, arguments: [madeItemID]) {
+            inputs += try AskPrompt.inheritedInputs(db, exchangeID: owner)
         }
         return inputs
     }
@@ -307,7 +309,7 @@ struct AskPrompt {
 
     /// What a replayed personal history exchange carried. Old exchanges contribute only rows that exist:
     /// their citations, recorded inputs and scope, never guessed tool evidence.
-    fileprivate static func inheritedInputs(_ db: Database, exchangeID: Int64, allowScopeFallback: Bool = true) throws -> [AskContextInput] {
+    fileprivate static func inheritedInputs(_ db: Database, exchangeID: Int64) throws -> [AskContextInput] {
         var inputs: [AskContextInput] = []
         for row in try Row.fetchAll(db, sql: "SELECT segment_id,start_time,end_time FROM ask_exchange_source WHERE exchange_id=? ORDER BY start_time,end_time,segment_id,ref", arguments: [exchangeID]) {
             inputs.append(.span(start: row["start_time"], end: row["end_time"], segment: row["segment_id"]))
@@ -322,10 +324,10 @@ struct AskPrompt {
         }
         if let row = try Row.fetchOne(db, sql: """
             SELECT scope_start,scope_end,scope_topic_id,scope_person_id,
-              \(AskStore.hasSegmentLaneEvidence) AS has_lane
+              \(AskStore.hasSegmentLaneEvidence) AS has_lane, \(AskStore.scopeOverlapsImport) AS overlaps_import
             FROM ask_exchange e WHERE e.id=?
             """, arguments: [exchangeID]) {
-            if allowScopeFallback, !(row["has_lane"] as Bool),
+            if !(row["has_lane"] as Bool), !(row["overlaps_import"] as Bool),
                let start: Int64 = row["scope_start"], let end: Int64 = row["scope_end"] {
                 inputs.append(.span(start: start, end: end))
             }

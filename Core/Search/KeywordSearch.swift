@@ -39,6 +39,24 @@ struct KeywordSearch: @unchecked Sendable {
     enum Scope: Equatable {
         case everything
         case spans([Span])
+        /// Pendant time spans and the import lanes (by `outside_import.uid`) selected together, so a scoped
+        /// untimed import is found through its lane rather than its zero-width card span.
+        case scoped(spans: [Span], importUIDs: [String])
+    }
+    /// Opt-in exclusions for personal Ask candidates, applied to the raw chunk row before ORDER BY and LIMIT.
+    /// Private ranges mirror AskKeptPrivate's intervals and kept conversation descendants (inclusive end, same lane).
+    struct PersonalExclusions {
+        struct Interval {
+            let start: Int64
+            let end: Int64?
+        }
+        struct ConversationRange {
+            let start: Int64
+            let end: Int64
+            let importID: Int64?
+        }
+        let privateIntervals: [Interval]
+        let privateConversations: [ConversationRange]
     }
 
     // MARK: owner search
@@ -110,14 +128,25 @@ struct KeywordSearch: @unchecked Sendable {
     }
     static func key(_ hit: Hit) -> String { "\(hit.anchor.segmentID)-\(hit.anchor.start)" }
 
-    func lines(for question: String, within scope: Scope, limit: Int?) throws -> [Hit] {
+    /// `includingOverlappingChunks` opts in to also reading chunks whose raw start is before a span but whose
+    /// time range crosses it, bounded by `TranscriptCut.lookback`: the right-hand pieces of an owner Separate
+    /// live inside their chunk's original row. `dateWindows` limits candidates to chunks whose time range can
+    /// hold a line in those windows, before ORDER BY and LIMIT. Callers that do not opt in keep the exact-start rule.
+    func lines(for question: String, within scope: Scope, limit: Int?, includingOverlappingChunks: Bool = false,
+               dateWindows: [Span]? = nil, personalExclusions: PersonalExclusions? = nil) throws -> [Hit] {
         guard let match = Self.questionMatch(question), Self.usable(scope), Self.usable(limit) else { return [] }
-        return try database.queue.read { try Self.fetchHits($0, match: match, scope: scope, order: .rank, limit: limit) }
+        return try database.queue.read { try Self.fetchHits($0, match: match, scope: scope, order: .rank, limit: limit,
+                                                             includingOverlappingChunks: includingOverlappingChunks,
+                                                             dateWindows: dateWindows, personalExclusions: personalExclusions) }
     }
     /// The same read inside a write transaction the caller already holds, so it sees that transaction's own rows.
-    func lines(_ db: Database, for question: String, within scope: Scope, limit: Int?) throws -> [Hit] {
+    func lines(_ db: Database, for question: String, within scope: Scope, limit: Int?,
+               includingOverlappingChunks: Bool = false, dateWindows: [Span]? = nil,
+               personalExclusions: PersonalExclusions? = nil) throws -> [Hit] {
         guard let match = Self.questionMatch(question), Self.usable(scope), Self.usable(limit) else { return [] }
-        return try Self.fetchHits(db, match: match, scope: scope, order: .rank, limit: limit)
+        return try Self.fetchHits(db, match: match, scope: scope, order: .rank, limit: limit,
+                                  includingOverlappingChunks: includingOverlappingChunks, dateWindows: dateWindows,
+                                  personalExclusions: personalExclusions)
     }
     /// Terms the caller already chose. Stop words and short terms are kept (the caller decides); a term
     /// may hold spaces and is then one phrase.
@@ -131,8 +160,12 @@ struct KeywordSearch: @unchecked Sendable {
     }
 
     private static func usable(_ scope: Scope) -> Bool {
-        if case .spans(let spans) = scope { return spans.contains { $0.end > $0.start } }
-        return true
+        switch scope {
+        case .everything: return true
+        case .spans(let spans): return spans.contains { $0.end > $0.start }
+        case .scoped(let spans, let importUIDs):
+            return spans.contains { $0.end > $0.start } || !importUIDs.isEmpty
+        }
     }
     private static func usable(_ limit: Int?) -> Bool { limit.map { $0 > 0 } ?? true }
 
@@ -242,7 +275,8 @@ struct KeywordSearch: @unchecked Sendable {
           ORDER BY o.start_time DESC,o.end_time DESC,o.id LIMIT 1)
         """
     private static func fetchHits(_ db: Database, match: String, scope: Scope, order: Order, limit: Int?,
-                                  owners: OwnerFilter? = nil) throws -> [Hit] {
+                                  owners: OwnerFilter? = nil, includingOverlappingChunks: Bool = false,
+                                  dateWindows: [Span]? = nil, personalExclusions: PersonalExclusions? = nil) throws -> [Hit] {
         var sql = """
             SELECT t.segment_id,
               CAST(round(t.start_time*1000) AS INTEGER) AS start_ms,
@@ -255,17 +289,110 @@ struct KeywordSearch: @unchecked Sendable {
               AND (s.import_id IS NULL OR EXISTS(SELECT 1 FROM outside_import r WHERE r.id=s.import_id AND r.state='ready'))
             """
         var arguments: StatementArguments = [match]
-        if case .spans(let spans) = scope {
-            let json = "[" + spans.filter { $0.end > $0.start }.map { "[\($0.start),\($0.end)]" }.joined(separator: ",") + "]"
+        func timePredicate(_ spans: [Span], overlap: Bool) -> (predicate: String, json: String)? {
+            let active = spans.filter { $0.end > $0.start }
+            guard !active.isEmpty else { return nil }
+            let json = "[" + active.map { "[\($0.start),\($0.end)]" }.joined(separator: ",") + "]"
+            let exact = """
+                (t.start_time >= (json_extract(sp.value,'$[0]') - 1)/1000.0
+                  AND t.start_time < (json_extract(sp.value,'$[1]') + 1)/1000.0
+                  AND CAST(round(t.start_time*1000) AS INTEGER) >= json_extract(sp.value,'$[0]')
+                  AND CAST(round(t.start_time*1000) AS INTEGER) < json_extract(sp.value,'$[1]'))
+                """
+            let overlapping = """
+                (t.start_time >= (json_extract(sp.value,'$[0]') - \(TranscriptCut.lookback) - 1)/1000.0
+                  AND t.start_time < json_extract(sp.value,'$[0]')/1000.0
+                  AND t.end_time > (json_extract(sp.value,'$[0]') - 1)/1000.0
+                  AND CAST(round(t.start_time*1000) AS INTEGER) < json_extract(sp.value,'$[0]')
+                  AND CAST(round(t.end_time*1000) AS INTEGER) > json_extract(sp.value,'$[0]'))
+                """
+            let predicate = overlap ? "(\(exact) OR \(overlapping))" : exact
+            return (predicate, json)
+        }
+        switch scope {
+        case .everything:
+            break
+        case .spans(let spans):
+            if let time = timePredicate(spans, overlap: includingOverlappingChunks) {
+                sql += """
+
+                      AND EXISTS(SELECT 1 FROM json_each(?) sp WHERE \(time.predicate))
+                    """
+                arguments += [time.json]
+            }
+        case .scoped(let spans, let importUIDs):
+            let time = timePredicate(spans, overlap: includingOverlappingChunks)
+            let uids = Array(Set(importUIDs)).sorted()
+            if let time, !uids.isEmpty {
+                let uidJSON = String(decoding: try JSONEncoder().encode(uids), as: UTF8.self)
+                sql += """
+
+                      AND ((s.import_id IS NULL AND EXISTS(SELECT 1 FROM json_each(?) sp WHERE \(time.predicate)))
+                        OR s.import_id IN (SELECT id FROM outside_import WHERE uid IN (SELECT value FROM json_each(?))))
+                    """
+                arguments += [time.json]
+                arguments += [uidJSON]
+            } else if let time {
+                sql += """
+
+                      AND s.import_id IS NULL
+                      AND EXISTS(SELECT 1 FROM json_each(?) sp WHERE \(time.predicate))
+                    """
+                arguments += [time.json]
+            } else if !uids.isEmpty {
+                let uidJSON = String(decoding: try JSONEncoder().encode(uids), as: UTF8.self)
+                sql += """
+
+                      AND s.import_id IN (SELECT id FROM outside_import WHERE uid IN (SELECT value FROM json_each(?)))
+                    """
+                arguments += [uidJSON]
+            } else {
+                sql += "\n  AND 0"
+            }
+        }
+        if let dateWindows {
+            if let date = timePredicate(dateWindows, overlap: true) {
+                sql += """
+
+                      AND EXISTS(SELECT 1 FROM json_each(?) sp WHERE \(date.predicate))
+                    """
+                arguments += [date.json]
+            } else {
+                sql += "\n  AND 0"
+            }
+        }
+        if let personal = personalExclusions {
+            let rawStart = "CAST(round(t.start_time*1000) AS INTEGER)"
+            let rawEnd = "CAST(round(t.end_time*1000) AS INTEGER)"
             sql += """
 
-                  AND EXISTS(SELECT 1 FROM json_each(?) sp
-                    WHERE t.start_time >= (json_extract(sp.value,'$[0]') - 1)/1000.0
-                      AND t.start_time < (json_extract(sp.value,'$[1]') + 1)/1000.0
-                      AND CAST(round(t.start_time*1000) AS INTEGER) >= json_extract(sp.value,'$[0]')
-                      AND CAST(round(t.start_time*1000) AS INTEGER) < json_extract(sp.value,'$[1]'))
+                  AND (s.import_id IS NULL OR i.local_only=0)
+                  AND (s.import_id IS NOT NULL OR NOT EXISTS(SELECT 1 FROM conversation c WHERE c.id=\(lineOwnerSQL) AND NOT \(ConversationOperations.shownSQL)))
+                  AND NOT EXISTS(SELECT 1 FROM forgotten_range f WHERE f.segment_id=t.segment_id
+                    AND f.start_time<(CASE WHEN \(rawEnd)>\(rawStart) THEN \(rawEnd) WHEN \(rawStart)=9223372036854775807 THEN \(rawStart) ELSE \(rawStart)+1 END)
+                    AND f.end_time>\(rawStart))
                 """
-            arguments += [json]
+            if !personal.privateIntervals.isEmpty {
+                let json = "[" + personal.privateIntervals.map { "[\($0.start),\($0.end.map(String.init) ?? "null")]" }.joined(separator: ",") + "]"
+                sql += """
+
+                      AND NOT EXISTS(SELECT 1 FROM json_each(?) iv
+                        WHERE json_extract(iv.value,'$[0]')<=\(rawEnd)
+                          AND (json_extract(iv.value,'$[1]') IS NULL OR json_extract(iv.value,'$[1]')>\(rawStart)))
+                    """
+                arguments += [json]
+            }
+            if !personal.privateConversations.isEmpty {
+                let json = "[" + personal.privateConversations.map { "[\($0.start),\($0.end),\($0.importID.map(String.init) ?? "null")]" }.joined(separator: ",") + "]"
+                sql += """
+
+                      AND NOT EXISTS(SELECT 1 FROM json_each(?) kc
+                        WHERE json_extract(kc.value,'$[2]') IS s.import_id
+                          AND json_extract(kc.value,'$[0]')<=\(rawEnd)
+                          AND json_extract(kc.value,'$[1]')>=\(rawStart))
+                    """
+                arguments += [json]
+            }
         }
         if let only = owners?.only {
             // An import line never belongs to a pendant conversation (R118), so it is never in the set.

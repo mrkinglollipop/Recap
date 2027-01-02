@@ -141,13 +141,42 @@ final class AskConversationForgetTests: ForgetTestCase {
         _ = try fixture.commit(start, end)
         let ask = AskStore(database: fixture.database)
         XCTAssertEqual(try ask.exchanges(threadID: 1).map(\.answer), ["Import answer"])
-        XCTAssertEqual(try ask.exchanges(threadID: 2).map(\.answer), [AskStore.removedAnswer])
+        // Forget's builder materializes the ready import at these same times.
+        XCTAssertEqual(try fixture.count("SELECT count(*) FROM conversation WHERE import_id=1"), 1)
+        XCTAssertEqual(try ask.exchanges(threadID: 2).map(\.answer), ["Scope answer"])
         XCTAssertEqual(try ask.exchanges(threadID: 3).map(\.answer), [AskStore.removedAnswer])
         XCTAssertNotNil(try ask.madeItem(uid: "import-answer-file"))
         XCTAssertNotNil(try ask.madeItem(uid: "direct-import-file"))
         XCTAssertNil(try ask.madeItem(uid: "pendant-file"))
         let inherited = try AskPrompt(database: fixture.database).personalRequest(question: "Follow up", scope: .everything, threadID: 1)
         XCTAssertFalse(inherited.contextInputs.contains { $0.segmentID == nil && $0.startTime == start && $0.endTime == end })
+    }
+
+    func testLegacyTimeOnlyScopeIsUsedWhenNoImportOverlaps() throws {
+        for ambiguous in [false, true] {
+            let fixture = try ForgetFixture()
+            _ = try fixture.conversation([(marker, start, end)])
+            try fixture.write { db in
+                if ambiguous {
+                    try db.execute(sql: """
+                        INSERT INTO outside_import(id,uid,kind,door,recorded_at,time_source,time_known,state,created_at)
+                            VALUES(1,'fixture-import','text','paste',?,'now',1,'ready',?);
+                        INSERT INTO conversation(id,start_time,end_time,day,state,import_id)
+                            VALUES(2,?,?,'2026-11-03','closed',1);
+                        """, arguments: [start, start, start, end])
+                }
+                try db.execute(sql: """
+                    INSERT INTO ask_thread(id,title,created_at,updated_at) VALUES(1,'Legacy thread',1,1);
+                    INSERT INTO ask_exchange(id,uid,thread_id,scope_kind,scope_start,scope_end,question,answer,state,asked_at)
+                        VALUES(1,'unknown-lane',1,'conversation',?,?,'Legacy question','Legacy answer','answered',1);
+                    """, arguments: [start, end])
+            }
+            _ = try fixture.commit(start, end)
+            let ask = AskStore(database: fixture.database)
+            XCTAssertEqual(try ask.exchanges(threadID: 1).map(\.answer), [ambiguous ? "Legacy answer" : AskStore.removedAnswer])
+            let followUp = try AskPrompt(database: fixture.database).personalRequest(question: "Follow up", scope: .everything, threadID: 1)
+            XCTAssertFalse(followUp.contextInputs.contains { $0.startTime == start && $0.endTime == end })
+        }
     }
 
     private func seed(_ fixture: ForgetFixture) throws {

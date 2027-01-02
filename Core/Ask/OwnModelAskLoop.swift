@@ -141,6 +141,7 @@ struct OwnModelAskLoop {
                       Set(calls.map(\.id)).count == calls.count else { throw OwnModelError.invalidReply }
                 var outputs: [ProviderToolTurn.Output] = []
                 state.fileInputs = state.personalInputs(initial: initialInputs)
+                state.fileRefs = state.refs
                 for call in calls {
                     try checkGate()
                     let tool = AskTools.personalCall(ProviderToolCall(callID: call.id, name: call.function.name,

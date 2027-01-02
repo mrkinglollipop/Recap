@@ -1385,6 +1385,9 @@ final class RecapDatabase {
                 ALTER TABLE made_item ADD COLUMN forget_pending TEXT;
                 """)
         }
+        migrator.registerMigration("ask-file-input-snapshots") { db in
+            try db.execute(sql: "ALTER TABLE made_item ADD COLUMN inputs_recorded INTEGER NOT NULL DEFAULT 0 CHECK(inputs_recorded IN (0,1))")
+        }
         if let migration { try migrator.migrate(opened, upTo: migration) } else { try migrator.migrate(opened) }
         // R38 (P10): before anything else touches the database. Never fails the open.
         openReport = Self.overwriteDeletedText(opened)
