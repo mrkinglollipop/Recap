@@ -34,7 +34,8 @@ enum ClaudeConnectorDelete {
                     let hulls = try engine.steps.step1(db, ranges: [evidence.range], sourceSHA256: evidence.sourceSHA256) { hull in
                         guard hull.start == hull.chosenStart, hull.end == hull.chosenEnd else { throw ambiguous }
                     }
-                    let outcome = try engine.steps.apply(db, hulls: hulls, journal: true)
+                    let outcome = try engine.steps.apply(db, hulls: hulls, journal: true,
+                                                         reversibleConnector: evidence.sourceSHA256 != nil)
                     // Keep the range-only server Forget here: Undo can restore the original local
                     // recording before the rewrite lands, and cannot withdraw a whole server purge.
                     try finish(db)

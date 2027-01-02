@@ -358,6 +358,7 @@ enum ClaudeEdits {
         }
         let required = kind == "create_reminder" && undo.ownerChangedDuringExternalApply != true ? "DELETE FROM item" : nil
         let changed = try undo.run(db, requiredChangePrefix: required)
+        if kind == "delete_conversation" { try AskStore.clearUndoneForgetMarks(db) }
         guard changed || !["create_reminder", "set_topics"].contains(kind) || undo.statements.isEmpty else {
             throw ClaudeFeedRejection(reason: "You changed this after Claude did, so Recap left it as you made it.")
         }

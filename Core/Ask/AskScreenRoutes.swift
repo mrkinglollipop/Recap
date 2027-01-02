@@ -87,7 +87,7 @@ struct AskScreenRouteStore {
             guard target.isEmpty else { throw AskActionError.badArguments }; return ""
         }
         if route == .share, target.hasPrefix("file:") {
-            guard let row = try Row.fetchOne(db, sql: "SELECT * FROM made_item WHERE uid=?", arguments: [String(target.dropFirst(5))]) else { throw AskStore.StoreError.notFound }
+            guard let row = try Row.fetchOne(db, sql: "SELECT m.* FROM made_item m WHERE uid=? AND \(AskStore.madeAvailableDuringForget)", arguments: [String(target.dropFirst(5))]) else { throw AskStore.StoreError.notFound }
             // Includes bytes/spec so replacement under the same uid cannot silently change the handoff.
             return fingerprint(row)
         }

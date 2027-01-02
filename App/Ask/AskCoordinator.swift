@@ -130,6 +130,21 @@ import UniformTypeIdentifiers
             exchanges = try threadID.map { try store.exchanges(threadID: $0) } ?? []
         } catch { message = "Could not load questions." }
     }
+    func reloadAfterForget() {
+        let previous = exchanges
+        let previousFiles = files
+        reload()
+        let redacted = exchanges.filter { row in
+            row.isForgetNotice && previous.contains { $0.id == row.id && $0.answer != row.answer }
+        }
+        if redacted.contains(where: { $0.uid == activeExchangeUID }) { task?.cancel() }
+        guard !redacted.isEmpty || previousFiles.contains(where: { prior in !files.contains { $0.uid == prior.uid } }) else { return }
+        stopClip()
+        sourcePreview = nil
+        fileTask?.cancel()
+        diagramPreview = nil
+        preview = nil
+    }
     /// Refresh read-heavy presentation away from the main actor. A later edit/selection wins.
     func reloadForPresentation() async {
         guard let database else { return }
@@ -574,7 +589,13 @@ import UniformTypeIdentifiers
     }
     func settlePlayback() async { await playTask?.value }
     private func sourceExists(_ database: RecapDatabase, source: AskStore.Source, exchange: AskStore.Exchange) throws -> Bool {
-        try database.queue.read { try Bool.fetchOne($0, sql: "SELECT 1 FROM ask_exchange_source s JOIN ask_exchange e ON e.id=s.exchange_id WHERE e.id=? AND e.uid=? AND s.ref=? AND s.segment_id=? AND s.start_time=? AND s.end_time=?", arguments: [exchange.id, exchange.uid, source.ref, source.segmentID, source.startTime, source.endTime]) == true }
+        try database.queue.read { db in
+            guard try !AskStore.awaitingForget(db, exchangeID: exchange.id) else { return false }
+            return try Bool.fetchOne(db, sql: """
+                SELECT 1 FROM ask_exchange_source s JOIN ask_exchange e ON e.id=s.exchange_id
+                WHERE e.id=? AND e.uid=? AND s.ref=? AND s.segment_id=? AND s.start_time=? AND s.end_time=?
+                """, arguments: [exchange.id, exchange.uid, source.ref, source.segmentID, source.startTime, source.endTime]) == true
+        }
     }
 }
 private final class AskNetwork: @unchecked Sendable {

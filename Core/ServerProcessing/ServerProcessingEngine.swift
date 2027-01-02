@@ -487,6 +487,9 @@ final class ServerProcessingEngine: @unchecked Sendable {
     private func hasServerCopy() throws -> Bool {
         try database.queue.read { try Bool.fetchOne($0, sql: "SELECT EXISTS(SELECT 1 FROM server_processing WHERE hosted_origin IS NULL AND (upload_id IS NOT NULL OR job_id IS NOT NULL))") ?? false }
     }
+    private func enqueueExistingServerCopyForgets() throws {
+        _ = try database.queue.write { try ServerForgetOutbox.enqueueUnownedKeepOnlyRecordings($0, requireServerCopy: true) }
+    }
     private func storedUploadID(_ segment: Int64) throws -> String {
         try database.queue.read { try String.fetchOne($0, sql: "SELECT upload_id FROM server_processing WHERE segment_id=?", arguments: [segment]) }
             ?? UUID().uuidString.lowercased()
@@ -550,7 +553,13 @@ final class ServerProcessingEngine: @unchecked Sendable {
         }
         let open = try rows("sp.state IN (\(ServerProcessingSchema.serverOwnedStates))")
         let owed = try rows("sp.state='phone' AND sp.job_id IS NOT NULL")
-        let onServer = try hasServerCopy() || voiceprintsOnServer()
+        let serverCopy = try hasServerCopy()
+        // The keep-only path runs this check in server modes. This iPhone only
+        // still owes deletes for known server copies, but never queues an upload.
+        if !mode.usesServer, serverCopy {
+            try enqueueExistingServerCopyForgets()
+        }
+        let onServer = serverCopy || voiceprintsOnServer()
         let forgets = try outbox.hasUnconfirmed() && (mode.usesServer || onServer)
         // This iPhone only, nothing on the server: no call at all (contract 7.2).
         if !mode.usesServer, open.isEmpty, owed.isEmpty, !forgets { return hostedBusy }

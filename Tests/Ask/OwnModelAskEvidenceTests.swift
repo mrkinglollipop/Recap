@@ -546,6 +546,23 @@ final class OwnModelAskEvidenceTests: XCTestCase {
         }
     }
 
+    func testNinePriorCitationsLeaveRoomForANewMatchingPassage() throws {
+        let f = try AskToolFixture()
+        let mutatingStart = MadeFixture.t1 - 20_000
+        var prior: [AskStore.Anchor] = []
+        for index in 0..<9 {
+            let start = mutatingStart + Int64(index) * 1_000
+            let quote = index == 0 ? "banana" : "earlier orchard note \(index)"
+            try addLine(f, segment: 1, startMilliseconds: start, endMilliseconds: start + 500, text: quote)
+            prior.append(.init(segmentID: 1, startTime: start, endTime: start + 500, quote: quote))
+        }
+        let passages = try retrieve(f, "banana", previousQuestion: "What orchard notes were recorded?",
+                                    previousAnswer: "The orchard notes mention banana.", previousSources: prior)
+        XCTAssertEqual(passages.count, 10)
+        XCTAssertTrue(passages.contains { $0.anchor == fixtureAnchor })
+        XCTAssertTrue(prior.allSatisfy { source in passages.contains { $0.anchor == source } })
+    }
+
     func testUnrelatedImportDoesNotUseThePendantScopesCandidateLimit() throws {
         let f = try AskToolFixture()
         for index in 0..<40 {

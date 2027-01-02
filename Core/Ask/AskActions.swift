@@ -172,10 +172,19 @@ struct AskActionStore {
         return uid
     }
     func actions(threadID: Int64) throws -> [AskAction] {
-        try database.queue.read { try AskAction.fetchAll($0, sql: "SELECT a.* FROM ask_action a JOIN ask_exchange e ON e.id=a.exchange_id WHERE e.thread_id=? ORDER BY a.rowid", arguments: [threadID]) }
+        try database.queue.read { db in
+            try AskAction.fetchAll(db, sql: """
+                SELECT a.* FROM ask_action a JOIN ask_exchange e ON e.id=a.exchange_id
+                WHERE e.thread_id=? ORDER BY a.rowid
+                """, arguments: [threadID]).filter { try !AskStore.awaitingForget(db, exchangeID: $0.exchangeID) }
+        }
     }
     func action(uid: String) throws -> AskAction? {
-        try database.queue.read { try AskAction.fetchOne($0, sql: "SELECT * FROM ask_action WHERE uid=?", arguments: [uid]) }
+        try database.queue.read { db in
+            guard let action = try AskAction.fetchOne(db, sql: "SELECT * FROM ask_action WHERE uid=?", arguments: [uid]),
+                  try !AskStore.awaitingForget(db, exchangeID: action.exchangeID) else { return nil }
+            return action
+        }
     }
     func finish(uid: String, state: String, detail: String = "") throws {
         try database.queue.write {

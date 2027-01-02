@@ -113,6 +113,9 @@ final class AskStore {
                   let value = try? JSONSerialization.jsonObject(with: bytes) as? [String: String] else { return nil }
             return (value["type"] ?? "", value["message"] ?? "")
         }
+        var isForgetNotice: Bool {
+            !hosted && (answer == AskStore.removedAnswer || answer == AskStore.interruptedByForget)
+        }
         var ownModelFailureReason: String? {
             guard let errorDetail, let bytes = errorDetail.data(using: .utf8),
                   let value = try? JSONDecoder().decode([String: String].self, from: bytes),
@@ -318,7 +321,7 @@ final class AskStore {
         try atomically(db) {
             guard [1, 2].contains(specVersion), kind != .file || (content != nil && !filename.isEmpty && filename == URL(fileURLWithPath: filename).lastPathComponent && filename != "." && filename != "..") else { throw StoreError.invalidInput }
             try sources.forEach(Self.validateAnchor)
-            guard let exchange = try Row.fetchOne(db, sql: "SELECT scope_kind,scope_topic_id,scope_person_id FROM ask_exchange WHERE id=? AND uid=?", arguments: [exchangeID, exchangeUID]) else { throw StoreError.notFound }
+            guard let exchange = try Row.fetchOne(db, sql: "SELECT scope_kind,scope_topic_id,scope_person_id FROM ask_exchange WHERE id=? AND uid=? AND forget_pending IS NULL", arguments: [exchangeID, exchangeUID]) else { throw StoreError.notFound }
             let uid = makeUID()
             guard Self.isSafeUID(uid) else { throw StoreError.invalidInput }
             let cut = Self.cutTitle(title)
@@ -332,6 +335,26 @@ final class AskStore {
             let made = db.lastInsertedRowID
             try insertSources(db, table: "made_item_source", owner: "made_item_id", id: made, sources: sources)
             return uid
+        }
+    }
+
+    /// Store the proposal's inputs, not whatever the exchange has learned since.
+    /// The marker distinguishes a known empty set from a pre-snapshot file.
+    static func recordFileInputs(_ db: Database, uid: String, inputs: [AskContextInput]) throws {
+        guard let id = try Int64.fetchOne(db, sql: """
+            SELECT m.id FROM made_item m JOIN ask_exchange e ON e.id=m.exchange_id WHERE m.uid=? AND e.hosted=0
+            """, arguments: [uid]) else { return }
+        try db.execute(sql: "UPDATE made_item SET inputs_recorded=1 WHERE id=?", arguments: [id])
+        var seen = Set<AskContextInput>()
+        for input in inputs where seen.insert(input).inserted {
+            try db.execute(sql: """
+                INSERT INTO made_item_input(made_item_id,start_time,end_time,segment_id,person_id,topic_id)
+                SELECT :file,:start,:end,:segment,:person,:topic
+                WHERE (:segment IS NULL OR EXISTS(SELECT 1 FROM segment WHERE id=:segment))
+                  AND (:person IS NULL OR EXISTS(SELECT 1 FROM person WHERE id=:person))
+                  AND (:topic IS NULL OR EXISTS(SELECT 1 FROM thread WHERE id=:topic))
+                """, arguments: ["file": id, "start": input.startTime, "end": input.endTime, "segment": input.segmentID,
+                                 "person": input.personID, "topic": input.topicID])
         }
     }
 
@@ -402,6 +425,164 @@ final class AskStore {
         }
     }
 
+    static let removedAnswer = "This answer was removed because it used a conversation you deleted."
+    static let interruptedByForget = "This answer was stopped because a conversation was deleted."
+
+    /// Any citation or recorded input tied to a segment lane. When one exists, the wall-clock
+    /// scope bounds cannot prove that the exchange used an overlapping pendant conversation.
+    static let hasSegmentLaneEvidence = """
+        (EXISTS(SELECT 1 FROM main.ask_exchange_source s WHERE s.exchange_id=e.id)
+          OR EXISTS(SELECT 1 FROM main.ask_exchange_input i WHERE i.exchange_id=e.id AND i.segment_id IS NOT NULL))
+        """
+
+    /// An older scope records no lane. If the same time could have named an
+    /// imported conversation, it cannot prove use of a pendant recording.
+    static let scopeOverlapsImport = """
+        EXISTS(SELECT 1 FROM main.conversation c WHERE c.import_id IS NOT NULL AND c.state!='merged'
+          AND c.start_time<MAX(e.scope_end,e.scope_start+1) AND e.scope_start<MAX(c.end_time,c.start_time+1))
+        """
+
+    private static let scopeFallback = """
+        (e.scope_start < f.end_time AND f.start_time < MAX(e.scope_end,e.scope_start+1)
+          AND NOT \(hasSegmentLaneEvidence) AND NOT \(scopeOverlapsImport))
+        """
+
+    static let fileHasOwnEvidence = """
+        (m.inputs_recorded=1
+          OR EXISTS(SELECT 1 FROM main.made_item_source s WHERE s.made_item_id=m.id)
+          OR EXISTS(SELECT 1 FROM main.made_item_input i WHERE i.made_item_id=m.id))
+        """
+
+    /// `f` holds the forgotten capture range. Explicitly recorded inputs are
+    /// independent of the older conversation-scope fallback.
+    private static let usedForgottenRange = """
+        (EXISTS(SELECT 1 FROM main.ask_exchange_source s WHERE s.exchange_id=e.id AND s.segment_id=f.segment_id
+                 AND s.start_time<f.end_time AND f.start_time<MAX(s.end_time,s.start_time+1))
+          OR EXISTS(SELECT 1 FROM main.ask_exchange_input i WHERE i.exchange_id=e.id
+                 AND (i.segment_id IS NULL OR i.segment_id=f.segment_id)
+                 AND i.start_time<f.end_time AND f.start_time<MAX(i.end_time,i.start_time+1)))
+        """
+
+    private static let madeUsesForgottenRange = """
+        (EXISTS(SELECT 1 FROM main.made_item_source s WHERE s.made_item_id=m.id AND s.segment_id=f.segment_id
+                 AND s.start_time<f.end_time AND f.start_time<MAX(s.end_time,s.start_time+1))
+          OR EXISTS(SELECT 1 FROM main.made_item_input i WHERE i.made_item_id=m.id
+                 AND (i.segment_id IS NULL OR i.segment_id=f.segment_id)
+                 AND i.start_time<f.end_time AND f.start_time<MAX(i.end_time,i.start_time+1)))
+        """
+
+    /// Marks hold only forgotten-range ids. Undoing one of two pending deletes
+    /// of the same answer must not reveal it while the other is still pending.
+    static let madeAvailableDuringForget = "m.forget_pending IS NULL"
+
+    static func awaitingForget(_ db: Database, exchangeID: Int64) throws -> Bool {
+        try Bool.fetchOne(db, sql: "SELECT forget_pending IS NOT NULL FROM ask_exchange WHERE id=?", arguments: [exchangeID]) == true
+    }
+
+    static func markForForget(_ db: Database, scope: ForgetScope) throws {
+        guard let mark = scope.ranges.first?.id else { return }
+        var exchanges = Set<Int64>()
+        var fallbackExchanges = Set<Int64>()
+        var files = Set<Int64>()
+        for range in scope.ranges {
+            let arguments: StatementArguments = [range.segmentID, range.start, range.end]
+            try exchanges.formUnion(Int64.fetchAll(db, sql: """
+                WITH f(segment_id,start_time,end_time) AS (VALUES(?,?,?))
+                SELECT e.id FROM ask_exchange e,f WHERE e.hosted=0 AND \(usedForgottenRange)
+                """, arguments: arguments))
+            try fallbackExchanges.formUnion(Int64.fetchAll(db, sql: """
+                WITH f(segment_id,start_time,end_time) AS (VALUES(?,?,?))
+                SELECT e.id FROM ask_exchange e,f WHERE e.hosted=0 AND \(scopeFallback)
+                """, arguments: arguments))
+            try files.formUnion(Int64.fetchAll(db, sql: """
+                WITH f(segment_id,start_time,end_time) AS (VALUES(?,?,?))
+                SELECT m.id FROM made_item m,f WHERE \(madeUsesForgottenRange)
+                """, arguments: arguments))
+        }
+        if !scope.people.isEmpty || !scope.threads.isEmpty {
+            let entities: StatementArguments = [ForgetSteps.jsonArray(Set(scope.people)), ForgetSteps.jsonArray(Set(scope.threads))]
+            try exchanges.formUnion(Int64.fetchAll(db, sql: """
+                WITH p AS (SELECT value AS id FROM json_each(?)), t AS (SELECT value AS id FROM json_each(?))
+                SELECT e.id FROM ask_exchange e WHERE e.hosted=0
+                  AND (e.scope_person_id IN p OR e.scope_topic_id IN t
+                    OR EXISTS(SELECT 1 FROM ask_exchange_input i WHERE i.exchange_id=e.id
+                              AND (i.person_id IN p OR i.topic_id IN t)))
+                """, arguments: entities))
+            try files.formUnion(Int64.fetchAll(db, sql: """
+                WITH p AS (SELECT value AS id FROM json_each(?)), t AS (SELECT value AS id FROM json_each(?))
+                SELECT m.id FROM made_item m
+                WHERE (NOT \(fileHasOwnEvidence) AND (m.origin_person_id IN p OR m.origin_topic_id IN t))
+                   OR EXISTS(SELECT 1 FROM made_item_input i WHERE i.made_item_id=m.id
+                             AND (i.person_id IN p OR i.topic_id IN t))
+                """, arguments: entities))
+        }
+
+        let affectedExchanges = ForgetSteps.jsonArray(exchanges.union(fallbackExchanges))
+        try db.execute(sql: """
+            UPDATE ask_exchange SET forget_pending=json_insert(COALESCE(forget_pending,'[]'),'$[#]',?)
+            WHERE id IN (SELECT value FROM json_each(?))
+            """, arguments: [mark, affectedExchanges])
+        try db.execute(sql: """
+            UPDATE made_item AS m SET forget_pending=json_insert(COALESCE(forget_pending,'[]'),'$[#]',?)
+            WHERE (id IN (SELECT value FROM json_each(?))
+                OR (exchange_id IN (SELECT value FROM json_each(?)) AND NOT \(fileHasOwnEvidence)))
+              AND NOT EXISTS(SELECT 1 FROM ask_exchange e WHERE e.id=m.exchange_id AND e.hosted=1)
+            """, arguments: [mark, ForgetSteps.jsonArray(files), affectedExchanges])
+    }
+
+    /// The connector's Undo restores the original forgotten-range rows in its transaction.
+    static func clearUndoneForgetMarks(_ db: Database) throws {
+        for table in ["ask_exchange", "made_item"] {
+            try db.execute(sql: """
+                UPDATE \(table) SET forget_pending=(
+                    SELECT NULLIF(json_group_array(j.value),'[]') FROM json_each(\(table).forget_pending) j
+                    JOIN forgotten_range f ON f.id=j.value)
+                WHERE forget_pending IS NOT NULL
+                """)
+        }
+    }
+
+    /// In-flight requests can have inputs in memory that aren't recorded yet. Stop
+    /// them in the same transaction and leave their questions for a fresh retry.
+    static func stopWritingForForget(_ db: Database) throws {
+        let writing = try Int64.fetchAll(db, sql: "SELECT id FROM ask_exchange WHERE hosted=0 AND state='asking'")
+        for id in writing {
+            try db.execute(sql: """
+                UPDATE ask_exchange SET answer=?,state='answered',sent_lines=0,scope_label='' WHERE id=?
+                """, arguments: [interruptedByForget, id])
+            try clearDerivedExchangeRows(db, id: id)
+        }
+    }
+
+    /// Use marks, not the now-deleted source or entity links, for the final scrub.
+    @discardableResult
+    static func finishForget(_ db: Database, rangeIDs: [Int64], at: Int64) throws -> [String] {
+        guard !rangeIDs.isEmpty else { return [] }
+        let marks = ForgetSteps.jsonArray(Set(rangeIDs))
+        let match = "EXISTS(SELECT 1 FROM json_each(forget_pending) WHERE value IN (SELECT value FROM json_each(?)))"
+        let made = try String.fetchAll(db, sql: "SELECT uid FROM made_item WHERE \(match) ORDER BY uid", arguments: [marks])
+        for uid in made {
+            for path in try purgePaths(uid: uid) {
+                try db.execute(sql: "INSERT OR IGNORE INTO made_purge(path,requested_at) VALUES(?,?)", arguments: [path, at])
+            }
+            try db.execute(sql: "DELETE FROM made_item WHERE uid=?", arguments: [uid])
+        }
+        let exchanges = try Int64.fetchAll(db, sql: "SELECT id FROM ask_exchange WHERE \(match) ORDER BY id", arguments: [marks])
+        for id in exchanges {
+            try db.execute(sql: """
+                UPDATE ask_exchange SET answer=?,state='answered',sent_lines=0,scope_label='',forget_pending=NULL WHERE id=?
+                """, arguments: [removedAnswer, id])
+            try clearDerivedExchangeRows(db, id: id)
+        }
+        return made
+    }
+
+    private static func clearDerivedExchangeRows(_ db: Database, id: Int64) throws {
+        for table in ["ask_exchange_source", "ask_exchange_input", "ask_action"] {
+            try db.execute(sql: "DELETE FROM \(table) WHERE exchange_id=?", arguments: [id])
+        }
+    }
+
     // MARK: - Reads (fixed tie-breaks: tests run on a constant clock)
 
     func threads(limit: Int) throws -> [Thread] {
@@ -419,8 +600,9 @@ final class AskStore {
     /// ASK-2: one exchange's answer and sources, for a streaming progress tick. Reads no other row and no attachments.
     func streamedAnswer(uid: String) throws -> (answer: String, sources: [Source])? {
         try database.queue.read { db -> (answer: String, sources: [Source])? in
-            guard let row = try Row.fetchOne(db, sql: "SELECT id,answer FROM ask_exchange WHERE uid=?", arguments: [uid]) else { return nil }
+            guard let row = try Row.fetchOne(db, sql: "SELECT id,answer,hosted FROM ask_exchange WHERE uid=?", arguments: [uid]) else { return nil }
             let id: Int64 = row["id"], answer: String = row["answer"]
+            if (row["hosted"] as Int64) == 0, try Self.awaitingForget(db, exchangeID: id) { return (Self.removedAnswer, []) }
             let sources = try readSources(db, table: "ask_exchange_source", owner: "exchange_id", id: id)
             return (answer, sources)
         }
@@ -431,13 +613,17 @@ final class AskStore {
             let attempt = try Row.fetchOne(db, sql: "SELECT provider, model, error_detail FROM ask_attempt WHERE exchange_id=? ORDER BY id DESC LIMIT 1",
                                            arguments: [id])
             let provider: String? = attempt?["provider"]
+            let hosted = row.hasColumn("hosted") && (row["hosted"] as Int64) == 1
+            let withheld = try !hosted && Self.awaitingForget(db, exchangeID: id)
             return Exchange(id: id, uid: row["uid"], threadID: row["thread_id"], scopeKind: row["scope_kind"], scopeStart: row["scope_start"], scopeEnd: row["scope_end"],
-                            scopeTopicID: row["scope_topic_id"], scopePersonID: row["scope_person_id"], scopeLabel: row["scope_label"],
-                            question: row["question"], answer: row["answer"], state: row["state"], engine: row["engine"],
-                            hosted: row.hasColumn("hosted") && (row["hosted"] as Int64) == 1,
+                            scopeTopicID: row["scope_topic_id"], scopePersonID: row["scope_person_id"], scopeLabel: withheld ? "" : row["scope_label"],
+                            question: row["question"], answer: withheld ? Self.removedAnswer : row["answer"],
+                            state: withheld ? "answered" : row["state"], engine: row["engine"],
+                            hosted: hosted,
                             ownModelSelection: row.hasColumn("own_model_selection") ? row["own_model_selection"] : nil,
                             sentLines: row["sent_lines"], askedAt: row["asked_at"], answeredAt: row["answered_at"],
-                            sources: try readSources(db, table: "ask_exchange_source", owner: "exchange_id", id: id), attachments: try attachments(db, exchangeID: id),
+                            sources: withheld ? [] : try readSources(db, table: "ask_exchange_source", owner: "exchange_id", id: id),
+                            attachments: try attachments(db, exchangeID: id),
                             answeringModel: attempt?["model"], answeringProvider: provider.flatMap(ProcessingProvider.init(rawValue:)),
                             errorDetail: attempt?["error_detail"])
         }
@@ -453,13 +639,13 @@ final class AskStore {
         try database.queue.read { db in try madeItem(db, uid: uid) }
     }
     func madeItem(_ db: Database, uid: String) throws -> MadeItem? {
-        try Row.fetchOne(db, sql: "SELECT * FROM made_item WHERE uid=? AND retained_until IS NULL", arguments: [uid]).map { try readMadeItem(db, $0) }
+        try Row.fetchOne(db, sql: "SELECT m.* FROM made_item m WHERE uid=? AND retained_until IS NULL AND \(Self.madeAvailableDuringForget)", arguments: [uid]).map { try readMadeItem(db, $0) }
     }
 
     /// Newest first; `kind` nil lists every kind.
     func madeItems(kind: MadeKind? = nil) throws -> [MadeItem] {
         try database.queue.read { db in
-            let sql = "SELECT * FROM made_item WHERE retained_until IS NULL" + (kind == nil ? "" : " AND kind=?") + " ORDER BY created_at DESC,id DESC"
+            let sql = "SELECT m.* FROM made_item m WHERE retained_until IS NULL AND \(Self.madeAvailableDuringForget)" + (kind == nil ? "" : " AND kind=?") + " ORDER BY created_at DESC,id DESC"
             let arguments: StatementArguments = kind.map { [$0.rawValue] } ?? []
             return try Row.fetchAll(db, sql: sql, arguments: arguments).map { try readMadeItem(db, $0) }
         }

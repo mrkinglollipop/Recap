@@ -107,6 +107,73 @@ final class SealedRecordingAfterForgetTests: XCTestCase {
         }
     }
 
+    func testSealedReleasedWithUploadCatchesUpWithoutAnotherUpload() async throws {
+        let f = try ServerProcessingFixture(test: self, mode: .serverFallback)
+        let recording = try prepare(f, sealed: false)
+        try f.execute("UPDATE transcription_progress SET sealed=1 WHERE segment_id=?", [recording.segment])
+        try f.execute("UPDATE server_processing SET state='released',upload_id='fixture-upload' WHERE segment_id=?",
+                      [recording.segment])
+
+        _ = await f.engine.tick()
+
+        let forget = ServerProcessingWire.Forget(forgetId: "fr-recording-\(recording.uid)-\(recording.startMs)-\(recording.through)",
+                                                 segmentUid: recording.uid, startMs: recording.startMs, endMs: recording.through)
+        XCTAssertEqual(f.server.forgetBatches.flatMap { $0 }, [forget])
+        XCTAssertTrue(f.server.manifests.isEmpty, "a released copy catches up its tombstone without another upload")
+        XCTAssertEqual(try f.processingState(), "released")
+    }
+
+    func testThisIPhoneOnlyReleasedWithUploadCatchesUpWholeRecordingWithoutUpload() async throws {
+        let f = try ServerProcessingFixture(test: self, mode: .iphone)
+        let recording = try prepare(f, sealed: false)
+        try f.execute("UPDATE transcription_progress SET sealed=1 WHERE segment_id=?", [recording.segment])
+        try f.execute("UPDATE server_processing SET state='released',upload_id='fixture-upload' WHERE segment_id=?",
+                      [recording.segment])
+
+        // A separate phone-only recording must not get a tombstone just because the first has a receipt.
+        let localStart = recording.through + 60_000, localEnd = localStart + 60_000
+        try f.execute("""
+            INSERT INTO segment(id,uid,kind,start_time,end_time) VALUES(99,'phone-only','audio',?,?);
+            INSERT INTO transcription_progress(segment_id,frame_count,consumed_through_ms,sealed) VALUES(99,300,?,1);
+            INSERT INTO server_processing(segment_id,state,updated_at) VALUES(99,'phone',1);
+            INSERT INTO forgotten_range(segment_id,start_time,end_time,local_audio) VALUES(99,?,?,'none');
+            """, [Double(localStart) / 1_000, Double(localEnd) / 1_000, localEnd, localStart + 5_000, localStart + 6_000])
+        try f.execute("UPDATE server_forget_outbox SET sent_state='done'")
+
+        _ = await f.engine.tick()
+
+        let forget = ServerProcessingWire.Forget(forgetId: "fr-recording-\(recording.uid)-\(recording.startMs)-\(recording.through)",
+                                                 segmentUid: recording.uid, startMs: recording.startMs, endMs: recording.through)
+        XCTAssertEqual(f.server.forgetBatches.flatMap { $0 }, [forget])
+        XCTAssertTrue(f.server.manifests.isEmpty, "This iPhone only sends the tombstone without enabling uploads")
+        XCTAssertEqual(try f.processingState(), "released")
+    }
+
+    private enum ReleasedCase: Equatable { case receiptless, unsealed, wanted }
+
+    func testReleasedReceiptlessUnsealedAndWantedArePreserved() async throws {
+        for mode in [ReleasedCase.receiptless, .unsealed, .wanted] {
+            let f = try ServerProcessingFixture(test: self, mode: .serverFallback)
+            let recording = try prepare(f, sealed: mode != .unsealed, oldForget: true)
+            let uploadID: String? = mode == .receiptless ? nil : "fixture-upload"
+            try f.execute("UPDATE server_processing SET state='released',upload_id=? WHERE segment_id=?",
+                          [uploadID, recording.segment])
+            if mode == .wanted {
+                try f.execute("INSERT INTO transcript_chunk(segment_id,start_time,end_time,text,engine) VALUES(?,?,?,'kept words','fake')",
+                              [recording.segment, Double(recording.startMs + 100) / 1000, Double(recording.startMs + 2000) / 1000])
+            }
+
+            _ = await f.engine.tick()
+
+            let whole = f.server.forgetBatches.flatMap { $0 }.filter {
+                $0.segmentUid == recording.uid && $0.startMs == recording.startMs && $0.endMs == recording.through
+            }
+            XCTAssertEqual(whole, [], "\(mode) must not be caught up")
+            XCTAssertTrue(f.server.manifests.isEmpty)
+            XCTAssertEqual(try f.processingState(), "released")
+        }
+    }
+
     @discardableResult
     private func prepare(_ f: ServerProcessingFixture, sealed: Bool = true, oldForget: Bool = true,
                          connector: Bool = false, endTime: Bool = true, hostedCopy: Bool = false) throws -> Recording {
