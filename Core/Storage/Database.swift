@@ -1181,9 +1181,9 @@ final class RecapDatabase {
         // Cloud stage 1 (track 1.6): the phone's Recap server bookkeeping and its forget outbox (ServerProcessingSchema).
         migrator.registerMigration(ServerProcessingSchema.migration) { try ServerProcessingSchema.migrate($0) }
         migrator.registerMigration(ServerProcessingSchema.enrollmentForgetMigration) { try ServerProcessingSchema.migrateEnrollmentForget($0) }
-        migrator.registerMigration(HostedAudioStorage.migration, foreignKeyChecks: .immediate) { try HostedAudioStorage.migrate($0) }
-        migrator.registerMigration(HostedAudioStorage.uploadConflictMigration, foreignKeyChecks: .immediate) {
-            try HostedAudioStorage.migrateUploadConflicts($0)
+        migrator.registerMigration(HostedAudioMigration.migration, foreignKeyChecks: .immediate) { try HostedAudioMigration.migrate($0) }
+        migrator.registerMigration(HostedAudioMigration.uploadConflictMigration, foreignKeyChecks: .immediate) {
+            try HostedAudioMigration.migrateUploadConflicts($0)
         }
         // LCL2: per recording segment, that Cloud could not be reached for some of its audio, so this iPhone
         // wrote it and Cloud gets it once it can be reached (OfflineCloudRetry). Phone-local bookkeeping:
