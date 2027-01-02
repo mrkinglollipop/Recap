@@ -43,6 +43,21 @@ struct KeywordSearch: @unchecked Sendable {
         /// untimed import is found through its lane rather than its zero-width card span.
         case scoped(spans: [Span], importUIDs: [String])
     }
+    /// Opt-in exclusions for personal Ask candidates, applied to the raw chunk row before ORDER BY and LIMIT.
+    /// Private ranges mirror AskKeptPrivate's intervals and kept conversation descendants (inclusive end, same lane).
+    struct PersonalExclusions {
+        struct Interval {
+            let start: Int64
+            let end: Int64?
+        }
+        struct ConversationRange {
+            let start: Int64
+            let end: Int64
+            let importID: Int64?
+        }
+        let privateIntervals: [Interval]
+        let privateConversations: [ConversationRange]
+    }
 
     // MARK: owner search
 
@@ -118,18 +133,20 @@ struct KeywordSearch: @unchecked Sendable {
     /// live inside their chunk's original row. `dateWindows` limits candidates to chunks whose time range can
     /// hold a line in those windows, before ORDER BY and LIMIT. Callers that do not opt in keep the exact-start rule.
     func lines(for question: String, within scope: Scope, limit: Int?, includingOverlappingChunks: Bool = false,
-               dateWindows: [Span]? = nil) throws -> [Hit] {
+               dateWindows: [Span]? = nil, personalExclusions: PersonalExclusions? = nil) throws -> [Hit] {
         guard let match = Self.questionMatch(question), Self.usable(scope), Self.usable(limit) else { return [] }
         return try database.queue.read { try Self.fetchHits($0, match: match, scope: scope, order: .rank, limit: limit,
                                                              includingOverlappingChunks: includingOverlappingChunks,
-                                                             dateWindows: dateWindows) }
+                                                             dateWindows: dateWindows, personalExclusions: personalExclusions) }
     }
     /// The same read inside a write transaction the caller already holds, so it sees that transaction's own rows.
     func lines(_ db: Database, for question: String, within scope: Scope, limit: Int?,
-               includingOverlappingChunks: Bool = false, dateWindows: [Span]? = nil) throws -> [Hit] {
+               includingOverlappingChunks: Bool = false, dateWindows: [Span]? = nil,
+               personalExclusions: PersonalExclusions? = nil) throws -> [Hit] {
         guard let match = Self.questionMatch(question), Self.usable(scope), Self.usable(limit) else { return [] }
         return try Self.fetchHits(db, match: match, scope: scope, order: .rank, limit: limit,
-                                  includingOverlappingChunks: includingOverlappingChunks, dateWindows: dateWindows)
+                                  includingOverlappingChunks: includingOverlappingChunks, dateWindows: dateWindows,
+                                  personalExclusions: personalExclusions)
     }
     /// Terms the caller already chose. Stop words and short terms are kept (the caller decides); a term
     /// may hold spaces and is then one phrase.
@@ -259,7 +276,7 @@ struct KeywordSearch: @unchecked Sendable {
         """
     private static func fetchHits(_ db: Database, match: String, scope: Scope, order: Order, limit: Int?,
                                   owners: OwnerFilter? = nil, includingOverlappingChunks: Bool = false,
-                                  dateWindows: [Span]? = nil) throws -> [Hit] {
+                                  dateWindows: [Span]? = nil, personalExclusions: PersonalExclusions? = nil) throws -> [Hit] {
         var sql = """
             SELECT t.segment_id,
               CAST(round(t.start_time*1000) AS INTEGER) AS start_ms,
@@ -342,6 +359,39 @@ struct KeywordSearch: @unchecked Sendable {
                 arguments += [date.json]
             } else {
                 sql += "\n  AND 0"
+            }
+        }
+        if let personal = personalExclusions {
+            let rawStart = "CAST(round(t.start_time*1000) AS INTEGER)"
+            let rawEnd = "CAST(round(t.end_time*1000) AS INTEGER)"
+            sql += """
+
+                  AND (s.import_id IS NULL OR i.local_only=0)
+                  AND (s.import_id IS NOT NULL OR NOT EXISTS(SELECT 1 FROM conversation c WHERE c.id=\(lineOwnerSQL) AND NOT \(ConversationOperations.shownSQL)))
+                  AND NOT EXISTS(SELECT 1 FROM forgotten_range f WHERE f.segment_id=t.segment_id
+                    AND f.start_time<(CASE WHEN \(rawEnd)>\(rawStart) THEN \(rawEnd) WHEN \(rawStart)=9223372036854775807 THEN \(rawStart) ELSE \(rawStart)+1 END)
+                    AND f.end_time>\(rawStart))
+                """
+            if !personal.privateIntervals.isEmpty {
+                let json = "[" + personal.privateIntervals.map { "[\($0.start),\($0.end.map(String.init) ?? "null")]" }.joined(separator: ",") + "]"
+                sql += """
+
+                      AND NOT EXISTS(SELECT 1 FROM json_each(?) iv
+                        WHERE json_extract(iv.value,'$[0]')<=\(rawEnd)
+                          AND (json_extract(iv.value,'$[1]') IS NULL OR json_extract(iv.value,'$[1]')>\(rawStart)))
+                    """
+                arguments += [json]
+            }
+            if !personal.privateConversations.isEmpty {
+                let json = "[" + personal.privateConversations.map { "[\($0.start),\($0.end),\($0.importID.map(String.init) ?? "null")]" }.joined(separator: ",") + "]"
+                sql += """
+
+                      AND NOT EXISTS(SELECT 1 FROM json_each(?) kc
+                        WHERE json_extract(kc.value,'$[2]') IS s.import_id
+                          AND json_extract(kc.value,'$[0]')<=\(rawEnd)
+                          AND json_extract(kc.value,'$[1]')>=\(rawStart))
+                    """
+                arguments += [json]
             }
         }
         if let only = owners?.only {

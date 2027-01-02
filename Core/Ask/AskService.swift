@@ -76,7 +76,7 @@ struct AskService {
         let uid: String
         var membership: HostedCloudMembership? = nil
         var submittedOnDevice: Bool? = nil
-        var foldedConversationIDs: [Int64] = []
+        var conversationIDs: [Int64] = []
     }
     let database: RecapDatabase
     let asks: AskStore
@@ -97,7 +97,7 @@ struct AskService {
     private func read<T>(_ body: (Database) throws -> T) throws -> T { try database.queue.read(body) }
     private func write<T>(_ body: (Database) throws -> T) throws -> T { try database.queue.write(body) }
     func start(question: String, scope: AskStore.Scope, label: String, threadID: Int64? = nil,
-               attachments: [AskAttachment] = [], foldedConversationIDs: [Int64] = []) throws -> ExchangeID {
+               attachments: [AskAttachment] = [], conversationIDs: [Int64] = []) throws -> ExchangeID {
         let onDevice = isOnDeviceOnly()
         let personalID = onDevice ? nil : (ownModel ?? OwnModelSelection(defaults: defaults)).id
         var membership: HostedCloudMembership?
@@ -110,7 +110,7 @@ struct AskService {
                                              engine: onDevice ? "device" : "cloud", attachments: attachments, hosted: membership != nil,
                                              ownModelSelection: personalID)
             return .init(threadID: ids.threadID, id: ids.exchangeID, uid: ids.exchangeUID, membership: membership,
-                         submittedOnDevice: onDevice, foldedConversationIDs: personalID == nil ? [] : foldedConversationIDs)
+                         submittedOnDevice: onDevice, conversationIDs: personalID == nil ? [] : conversationIDs)
         }
     }
     func run(_ exchange: ExchangeID, question: String, scope: AskStore.Scope, model: String = "x-ai/grok-4.7", snapshot: ProviderModel? = nil,

@@ -18,12 +18,13 @@ final class OwnModelAskEvidenceTests: XCTestCase {
 
     private func retrieve(_ f: AskToolFixture, _ question: String, scope: AskStore.Scope = .everything,
                           previousQuestion: String? = nil, previousAnswer: String? = nil,
-                          previousSources: [AskStore.Anchor] = [], timeZone: TimeZone? = nil) throws -> [OwnModelAskEvidence.Passage] {
+                          previousSources: [AskStore.Anchor] = [], timeZone: TimeZone? = nil,
+                          conversationIDs: [Int64] = []) throws -> [OwnModelAskEvidence.Passage] {
         let evidence = OwnModelAskEvidence(database: f.database)
         return try f.read { db in
             try evidence.retrieve(db, question: question, scope: scope, previousQuestion: previousQuestion,
                                   previousAnswer: previousAnswer, previousSources: previousSources,
-                                  timeZone: timeZone ?? utc)
+                                  timeZone: timeZone ?? utc, conversationIDs: conversationIDs)
         }
     }
 
@@ -242,7 +243,7 @@ final class OwnModelAskEvidenceTests: XCTestCase {
             let kept = try AskKeptPrivate(db)
             XCTAssertTrue(try evidence.isEligible(db, anchor: importAnchor, kept: kept))
             XCTAssertTrue(try evidence.isEligibleSpan(db, segment: 3, start: importAnchor.startTime, end: importAnchor.endTime, kept: kept))
-            XCTAssertTrue(try evidence.scopeAllowed(db, scope: importScope, kept: kept, foldedConversationIDs: []))
+            XCTAssertTrue(try evidence.scopeAllowed(db, scope: importScope, kept: kept, conversationIDs: []))
             XCTAssertTrue(try evidence.checkPassages(db, passages: [passage], scope: .everything, kept: kept, timeZone: utc))
             let anchors = try evidence.eligibleAnchors(db, spans: [AnchorKey(importAnchor)], scope: .everything, kept: kept)
             XCTAssertEqual(anchors ?? [], [importAnchor])
@@ -257,7 +258,7 @@ final class OwnModelAskEvidenceTests: XCTestCase {
             XCTAssertFalse(try evidence.isEligible(db, anchor: importAnchor, kept: kept))
             XCTAssertFalse(try evidence.isEligibleSpan(db, segment: 3, start: importAnchor.startTime, end: importAnchor.endTime, kept: kept))
             XCTAssertNil(try evidence.eligibleAnchor(db, segment: 3, start: importAnchor.startTime, end: importAnchor.endTime, kept: kept))
-            XCTAssertFalse(try evidence.scopeAllowed(db, scope: importScope, kept: kept, foldedConversationIDs: []))
+            XCTAssertFalse(try evidence.scopeAllowed(db, scope: importScope, kept: kept, conversationIDs: []))
             XCTAssertFalse(try evidence.checkPassages(db, passages: [passage], scope: .everything, kept: kept, timeZone: utc))
             XCTAssertNil(try evidence.eligibleAnchors(db, spans: [AnchorKey(importAnchor)], scope: .everything, kept: kept))
         }
@@ -269,7 +270,7 @@ final class OwnModelAskEvidenceTests: XCTestCase {
         try f.read { db in
             let kept = try AskKeptPrivate(db)
             XCTAssertTrue(try evidence.isEligible(db, anchor: importAnchor, kept: kept))
-            XCTAssertTrue(try evidence.scopeAllowed(db, scope: importScope, kept: kept, foldedConversationIDs: []))
+            XCTAssertTrue(try evidence.scopeAllowed(db, scope: importScope, kept: kept, conversationIDs: []))
             XCTAssertTrue(try evidence.checkPassages(db, passages: [passage], scope: .everything, kept: kept, timeZone: utc))
             let anchors = try evidence.eligibleAnchors(db, spans: [AnchorKey(importAnchor)], scope: .everything, kept: kept)
             XCTAssertEqual(anchors ?? [], [importAnchor])
@@ -353,17 +354,21 @@ final class OwnModelAskEvidenceTests: XCTestCase {
     }
 
     private func retrieve(_ database: RecapDatabase, _ question: String, scope: AskStore.Scope,
-                          timeZone: TimeZone? = nil) throws -> [OwnModelAskEvidence.Passage] {
+                          timeZone: TimeZone? = nil, conversationIDs: [Int64] = []) throws -> [OwnModelAskEvidence.Passage] {
         let evidence = OwnModelAskEvidence(database: database)
         return try database.queue.read { db in
             try evidence.retrieve(db, question: question, scope: scope, previousQuestion: nil, previousAnswer: nil,
-                                  previousSources: [], timeZone: timeZone ?? utc)
+                                  previousSources: [], timeZone: timeZone ?? utc, conversationIDs: conversationIDs)
         }
     }
 
     func testSeparatedRightPieceIsFoundInConversationPersonAndTopicScopesWithoutLeftLeak() throws {
         let (f, left, right, _) = try separatedFixture()
         try f.write { db in
+            try db.execute(sql: """
+                INSERT INTO run(id,job_id,kind,target,input_rev,provider,model,prompt_version,schema_version,origin,finished_at)
+                VALUES(1,NULL,'extract','fixture',1,'apple_fm','fm',1,1,'device',0)
+                """)
             try db.execute(sql: "INSERT INTO person(id,name) VALUES(7,'Maya'); INSERT INTO conversation_person(conversation_id,person_id,run_id) VALUES(?,7,1)", arguments: [right.id])
             try db.execute(sql: "INSERT INTO thread(id,title) VALUES(7,'Payments'); INSERT INTO conversation_thread(conversation_id,thread_id,run_id) VALUES(?,7,1)", arguments: [right.id])
         }
@@ -421,31 +426,113 @@ final class OwnModelAskEvidenceTests: XCTestCase {
 
     // MARK: - Scoped untimed imports and dated candidate prefilters
 
-    func testScopedUntimedImportUsesItsLaneInsteadOfItsZeroWidthCardSpan() throws {
+    /// An untimed import lane and an unrelated pendant lane share the exact zero-width card span.
+    private func untimedImportCollision() throws -> (f: QueueFixture, importConversationID: Int64, pendantConversationID: Int64,
+                                                      confirmed: Int64, importText: String, pendantText: String) {
         let f = try QueueFixture()
         try FileManager.default.createDirectory(at: f.uploads, withIntermediateDirectories: true)
         let repository = try TranscriptRepository(database: f.database, root: f.uploads, rewriteAfterCommit: false)
         let imports = ImportStore(repository: repository, now: { Date(timeIntervalSince1970: Double(f.now) / 1000) })
         let confirmed = t0
-        let text = "banana untimed import note"
-        let parsed = try TranscriptParser.parse(pastedText: text)
+        let importText = "banana untimed import note"
+        let parsed = try TranscriptParser.parse(pastedText: importText)
         let imported = try imports.commitText(parsed, confirmedTime: Date(timeIntervalSince1970: Double(confirmed) / 1000),
-                                              door: "paste", contentHash: "untimed-import-one", bytes: text.utf8.count, timeKnown: false)
+                                              door: "paste", contentHash: "untimed-import-one", bytes: importText.utf8.count, timeKnown: false)
         let other = "banana other untimed import"
         let otherParsed = try TranscriptParser.parse(pastedText: other)
         _ = try imports.commitText(otherParsed, confirmedTime: Date(timeIntervalSince1970: Double(confirmed + 2_000) / 1000),
                                    door: "paste", contentHash: "untimed-import-two", bytes: other.utf8.count, timeKnown: false)
-        try f.chunk("Me: banana nearby pendant", confirmed - 5_000, confirmed)
+        let pendantText = "Me: banana nearby pendant"
+        try f.chunk(pendantText, confirmed, confirmed)
         try f.builder.drain()
 
-        let lane = try f.database.queue.read { db in
-            try XCTUnwrap(Row.fetchOne(db, sql: "SELECT start_time,end_time FROM conversation WHERE import_id=? AND state!='merged'", arguments: [imported.id]))
+        let rows = try f.database.queue.read { db -> [(id: Int64, start: Int64, end: Int64, importID: Int64?)] in
+            try Row.fetchAll(db, sql: "SELECT id,start_time,end_time,import_id FROM conversation WHERE state!='merged' ORDER BY id").map { row in
+                let id: Int64 = row["id"]
+                let start: Int64 = row["start_time"]
+                let end: Int64 = row["end_time"]
+                let importID: Int64? = row["import_id"]
+                return (id, start, end, importID)
+            }
         }
-        XCTAssertEqual(lane["start_time"] as Int64, confirmed)
-        XCTAssertEqual(lane["end_time"] as Int64, confirmed)
+        let importedRow = try XCTUnwrap(rows.first { $0.importID == imported.id })
+        let pendantRow = try XCTUnwrap(rows.first { $0.importID == nil && $0.start == confirmed && $0.end == confirmed })
+        XCTAssertEqual(importedRow.start, confirmed)
+        XCTAssertEqual(importedRow.end, confirmed)
+        return (f, importedRow.id, pendantRow.id, confirmed, importText, pendantText)
+    }
 
-        let passages = try retrieve(f.database, "banana", scope: .conversation(start: confirmed, end: confirmed))
-        XCTAssertEqual(passages.map(\.anchor.quote), [text])
+    func testScopedUntimedImportUsesItsLaneInsteadOfItsZeroWidthCardSpan() throws {
+        let fixture = try untimedImportCollision()
+        let scope = AskStore.Scope.conversation(start: fixture.confirmed, end: fixture.confirmed)
+        let imported = try retrieve(fixture.f.database, "banana", scope: scope,
+                                    conversationIDs: [fixture.importConversationID])
+        XCTAssertEqual(imported.map(\.anchor.quote), [fixture.importText])
+        let pendant = try retrieve(fixture.f.database, "banana", scope: scope,
+                                   conversationIDs: [fixture.pendantConversationID])
+        XCTAssertEqual(pendant.map(\.anchor.quote), [fixture.pendantText])
+    }
+
+    func testSpanOnlyAmbiguousConversationSpanRefusesBothLanes() throws {
+        let fixture = try untimedImportCollision()
+        let scope = AskStore.Scope.conversation(start: fixture.confirmed, end: fixture.confirmed)
+        XCTAssertTrue(try retrieve(fixture.f.database, "banana", scope: scope).isEmpty)
+        let evidence = OwnModelAskEvidence(database: fixture.f.database)
+        try fixture.f.database.queue.read { db in
+            let kept = try AskKeptPrivate(db)
+            XCTAssertFalse(try evidence.scopeAllowed(db, scope: scope, kept: kept, conversationIDs: []))
+        }
+    }
+
+    func testIneligibleMatchesDoNotConsumeTheCandidateLimit() throws {
+        enum Ineligible: String, CaseIterable {
+            case hidden, privateMaterial, localOnlyImport, forgotten
+        }
+        for reason in Ineligible.allCases {
+            let f = try AskToolFixture()
+            let segment: Int64
+            let base: Int64
+            switch reason {
+            case .hidden, .privateMaterial, .forgotten:
+                segment = 2
+                base = MadeFixture.t2
+            case .localOnlyImport:
+                segment = 3
+                base = MadeFixture.t3 - 30_000
+            }
+            for i in 0..<40 {
+                let start = base + Int64(i) * 1_000
+                try addLine(f, segment: segment, startMilliseconds: start, endMilliseconds: start + 500, text: "banana")
+            }
+            switch reason {
+            case .hidden:
+                try f.write { db in
+                    try db.execute(sql: "UPDATE conversation SET ambient=1,hidden_reason='media' WHERE id=2")
+                }
+            case .privateMaterial:
+                // The stretch overlaps conversation 2 but not the matching chunks themselves, so the
+                // loaded kept-conversation ranges (not only the interval) have to exclude them.
+                try f.write { db in
+                    try db.execute(sql: """
+                        INSERT INTO rule_processing_interval(rule_id,start_time,end_time,private_level,priority)
+                        VALUES('private',?,?,'noCloudAI',0)
+                        """, arguments: [MadeFixture.t2 - 60_000, MadeFixture.t2 - 30_000])
+                }
+            case .localOnlyImport:
+                try f.write { db in
+                    try db.execute(sql: "UPDATE outside_import SET local_only=1 WHERE id=1")
+                }
+            case .forgotten:
+                try f.write { db in
+                    try db.execute(sql: """
+                        INSERT INTO forgotten_range(segment_id,start_time,end_time,local_audio)
+                        VALUES(2,?,?,'none')
+                        """, arguments: [MadeFixture.t2 - 10_000, MadeFixture.t2 + 100_000])
+                }
+            }
+            let passages = try retrieve(f, "banana")
+            XCTAssertEqual(passages.map(\.anchor.quote), [fixtureLine], "\(reason.rawValue)")
+        }
     }
 
     func testDatePrefilterBeforeCandidateLimitFindsOlderDayWithoutGuessingYear() throws {

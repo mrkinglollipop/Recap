@@ -23,7 +23,7 @@ import UniformTypeIdentifiers
     @Published private(set) var hint = ""
     private var contextHint = ""
     /// #56: exact builder rows of a folded ongoing conversation, for Your Own Model's grounded scope.
-    @Published private(set) var foldedConversationIDs: [Int64] = []
+    @Published private(set) var conversationIDs: [Int64] = []
     @Published private(set) var threads: [AskStore.Thread] = []
     /// Audit F4: tappable first questions on the empty sheet (`AskStarters`).
     @Published private(set) var starters: [String] = []
@@ -111,11 +111,11 @@ import UniformTypeIdentifiers
         }
     }
     func open(scope: AskStore.Scope = .everything, hint: String = "", contextHint: String? = nil, presenter: UUID? = nil,
-              foldedConversationIDs: [Int64] = []) {
-        if !running { stopClip(); self.scope = scope; self.hint = hint; self.contextHint = contextHint ?? hint; self.foldedConversationIDs = foldedConversationIDs; threadID = nil; exchanges = []; message = nil; hostedNotice = nil; presentationSequence += 1 }
+              conversationIDs: [Int64] = []) {
+        if !running { stopClip(); self.scope = scope; self.hint = hint; self.contextHint = contextHint ?? hint; self.conversationIDs = conversationIDs; threadID = nil; exchanges = []; message = nil; hostedNotice = nil; presentationSequence += 1 }
         self.presenter = presenter; presented = true
     }
-    func clearHint() { scope = .everything; hint = ""; contextHint = ""; foldedConversationIDs = [] }
+    func clearHint() { scope = .everything; hint = ""; contextHint = ""; conversationIDs = [] }
     func recent() { guard !running else { return }; stopClip(); threadID = nil; exchanges = []; message = nil; hostedNotice = nil; reload() }
     func select(_ thread: AskStore.Thread) { guard !running else { return }; stopClip(); threadID = thread.id; stopDictation(); draft = ""; attachments = []; message = nil; hostedNotice = nil; reload() }
     func reload() {
@@ -323,7 +323,7 @@ import UniformTypeIdentifiers
         guard let service else { message = "Storage is unavailable."; return }
         do {
             let begun = try service.start(question: text, scope: scope, label: hint, threadID: threadID, attachments: attachments,
-                                           foldedConversationIDs: foldedConversationIDs)
+                                           conversationIDs: conversationIDs)
             activeExchangeUID = begun.uid
             threadID = begun.threadID; draft = ""; attachments = []; message = nil; hostedNotice = nil; running = true
             progress = .init(phrase: "Thinking", costMicroUSD: 0, hasUnknownCost: false); reload()

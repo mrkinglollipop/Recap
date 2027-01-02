@@ -4,6 +4,7 @@ import GRDB
 /// Retrieves a small, ranked set of current transcript lines for a personal Ask question without tools,
 /// network access or the shared Ask prompt's broader database view.
 struct OwnModelAskEvidence {
+    static let passageLimit = 10
     struct Passage: Equatable, Sendable {
         let anchor: AskStore.Anchor
         let label: String
@@ -28,10 +29,10 @@ struct OwnModelAskEvidence {
     /// Every returned anchor is a whole current transcript line; no snippet or stale coordinate is invented.
     func retrieve(_ db: Database, question: String, scope: AskStore.Scope,
                   previousQuestion: String?, previousAnswer: String?, previousSources: [AskStore.Anchor],
-                  timeZone: TimeZone, foldedConversationIDs: [Int64] = []) throws -> [Passage] {
+                  timeZone: TimeZone, conversationIDs: [Int64] = []) throws -> [Passage] {
         let kept = try AskKeptPrivate(db)
         let lookup = EvidenceLookup(database: database, db: db, kept: kept)
-        let resolvedScope = try resolveScope(db, scope: scope, kept: kept, foldedConversationIDs: foldedConversationIDs)
+        let resolvedScope = try resolveScope(db, scope: scope, kept: kept, conversationIDs: conversationIDs)
         guard !resolvedScope.isEmpty else { return [] }
 
         let prior = try Self.previousPassages(previousSources, lookup: lookup, scope: resolvedScope)
@@ -57,6 +58,11 @@ struct OwnModelAskEvidence {
         let boostSpans = try Self.boostSpans(db, conversations: personConversations, scope: resolvedScope)
 
         let keyword = KeywordSearch(database: database)
+        let personalExclusions = KeywordSearch.PersonalExclusions(
+            privateIntervals: kept.intervals.map { KeywordSearch.PersonalExclusions.Interval(start: $0.start, end: $0.end) },
+            privateConversations: kept.conversations.map {
+                KeywordSearch.PersonalExclusions.ConversationRange(start: $0.start, end: $0.end, importID: $0.importID)
+            })
         var best: [AnchorKey: (line: ResolvedEvidenceLine, score: Int)] = [:]
 
         func run(_ passes: [Pass]) throws {
@@ -70,7 +76,7 @@ struct OwnModelAskEvidence {
                 let within = pass.spans.map { KeywordSearch.Scope.spans($0) } ?? resolvedScope.keywordScope
                 let hits = try keyword.lines(db, for: pass.text, within: within, limit: evidenceCandidateLimit,
                                              includingOverlappingChunks: useOverlappingLookup,
-                                             dateWindows: dateWindows)
+                                             dateWindows: dateWindows, personalExclusions: personalExclusions)
                 let queryTokens = Set(KeywordSearch.words(in: pass.text).map(\.token))
                 for (rank, hit) in hits.enumerated() {
                     guard best.count < searchSlots else { break }
@@ -157,10 +163,10 @@ struct OwnModelAskEvidence {
     /// A prior-source passage may keep the stable `earlierCitedLabel`; every other label must match
     /// what the current time, import metadata and live speaker label produce.
     func checkPassages(_ db: Database, passages: [Passage], scope: AskStore.Scope, kept: AskKeptPrivate,
-                       timeZone: TimeZone, foldedConversationIDs: [Int64] = []) throws -> Bool {
+                       timeZone: TimeZone, conversationIDs: [Int64] = []) throws -> Bool {
         guard !passages.isEmpty else { return true }
         let lookup = EvidenceLookup(database: database, db: db, kept: kept)
-        let resolvedScope = try resolveScope(db, scope: scope, kept: kept, foldedConversationIDs: foldedConversationIDs)
+        let resolvedScope = try resolveScope(db, scope: scope, kept: kept, conversationIDs: conversationIDs)
         guard !resolvedScope.isEmpty else { return false }
         for passage in passages {
             guard let line = try lookup.resolveExact(segment: passage.anchor.segmentID, start: passage.anchor.startTime,
@@ -175,10 +181,10 @@ struct OwnModelAskEvidence {
     /// Resolves stored history spans in order with one transcript cache and one scope resolution.
     /// Returns nil when any span is no longer a current, shown, in-scope line.
     func eligibleAnchors(_ db: Database, spans: [AnchorKey], scope: AskStore.Scope,
-                         kept: AskKeptPrivate, foldedConversationIDs: [Int64] = []) throws -> [AskStore.Anchor]? {
+                         kept: AskKeptPrivate, conversationIDs: [Int64] = []) throws -> [AskStore.Anchor]? {
         guard !spans.isEmpty else { return [] }
         let lookup = EvidenceLookup(database: database, db: db, kept: kept)
-        let resolvedScope = try resolveScope(db, scope: scope, kept: kept, foldedConversationIDs: foldedConversationIDs)
+        let resolvedScope = try resolveScope(db, scope: scope, kept: kept, conversationIDs: conversationIDs)
         guard !resolvedScope.isEmpty else { return nil }
         var anchors: [AskStore.Anchor] = []
         anchors.reserveCapacity(spans.count)
@@ -191,10 +197,10 @@ struct OwnModelAskEvidence {
     }
 
     func scopeAllowed(_ db: Database, scope: AskStore.Scope, kept: AskKeptPrivate,
-                      foldedConversationIDs: [Int64]) throws -> Bool {
+                      conversationIDs: [Int64]) throws -> Bool {
         switch scope {
         case .conversation:
-            return try !resolveScope(db, scope: scope, kept: kept, foldedConversationIDs: foldedConversationIDs).isEmpty
+            return try !resolveScope(db, scope: scope, kept: kept, conversationIDs: conversationIDs).isEmpty
         case .topic(let id):
             return !kept.topicIDs.contains(id)
         case .person, .everything:
@@ -209,7 +215,7 @@ struct OwnModelAskEvidence {
     }
 }
 
-private let evidenceMaxPassages = 10
+private let evidenceMaxPassages = OwnModelAskEvidence.passageLimit
 private let evidenceCandidateLimit = 32
 private let evidenceMaxTranscriptReads = 24
 
@@ -314,30 +320,38 @@ fileprivate extension OwnModelAskEvidence {
     }
 
     func resolveScope(_ db: Database, scope: AskStore.Scope, kept: AskKeptPrivate,
-                      foldedConversationIDs: [Int64]) throws -> ScopeResolution {
+                      conversationIDs: [Int64]) throws -> ScopeResolution {
         let visibleImport = "(c.import_id IS NULL OR i.local_only=0)"
         switch scope {
         case .everything:
             return .everything
         case .conversation(let start, let end):
-            let condition: String
-            let arguments: StatementArguments
-            if foldedConversationIDs.isEmpty {
-                condition = "c.start_time=? AND c.end_time=?"
-                arguments = [start, end]
+            let rows: [Row]
+            if conversationIDs.isEmpty {
+                // Span-only fallback: never widen to every row sharing the outer span. Refuse when no
+                // single visible lane/row matches, so an import and a pendant with the same card span
+                // cannot leak into each other.
+                let matching = try Row.fetchAll(db, sql: """
+                    SELECT c.id,c.start_time,c.end_time,c.import_id,i.uid AS import_uid
+                    FROM conversation c LEFT JOIN outside_import i ON i.id=c.import_id
+                    WHERE c.start_time=? AND c.end_time=? AND c.state!='merged'
+                      AND \(ConversationOperations.shownSQL) AND \(visibleImport)
+                    ORDER BY c.id
+                    """, arguments: [start, end])
+                guard matching.count == 1 else { return .empty }
+                rows = matching
             } else {
-                // Use the actual builder rows, never another recording in the folded card's outer span.
-                let ids = Array(Set(foldedConversationIDs)).sorted()
-                condition = "c.import_id IS NULL AND c.id IN (\(ids.map { _ in "?" }.joined(separator: ",")))"
-                arguments = StatementArguments(ids)
+                // Use the exact builder rows the page identifies, for pendant and import lanes alike.
+                let ids = Array(Set(conversationIDs)).sorted()
+                rows = try Row.fetchAll(db, sql: """
+                    SELECT c.id,c.start_time,c.end_time,c.import_id,i.uid AS import_uid
+                    FROM conversation c LEFT JOIN outside_import i ON i.id=c.import_id
+                    WHERE c.id IN (\(ids.map { _ in "?" }.joined(separator: ",")))
+                      AND c.state!='merged' AND \(ConversationOperations.shownSQL)
+                      AND \(visibleImport)
+                    ORDER BY c.id
+                    """, arguments: StatementArguments(ids))
             }
-            let rows = try Row.fetchAll(db, sql: """
-                SELECT c.id,c.start_time,c.end_time,c.import_id,i.uid AS import_uid
-                FROM conversation c LEFT JOIN outside_import i ON i.id=c.import_id
-                WHERE \(condition) AND c.state!='merged' AND \(ConversationOperations.shownSQL)
-                  AND \(visibleImport)
-                ORDER BY c.id
-                """, arguments: arguments)
             return ScopeResolution(rows: rows.filter {
                 !kept.covers(start: $0["start_time"], end: $0["end_time"], importID: $0["import_id"])
             })

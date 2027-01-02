@@ -246,11 +246,45 @@ final class OwnModelGroundedAskTests: XCTestCase {
         // The outer interval covers both parts and also an import; only the two builder rows belong to this card.
         let scope = AskStore.Scope.conversation(start: MadeFixture.t1 - 60_000, end: MadeFixture.t3 + 60_000)
         let question = "What banana plans were mentioned?"
-        let exchange = try service.start(question: question, scope: scope, label: "", foldedConversationIDs: [1, 2])
+        let exchange = try service.start(question: question, scope: scope, label: "", conversationIDs: [1, 2])
         guard case .answered = await service.run(exchange, question: question, scope: scope) else {
             return XCTFail("The public part can answer despite another part being private")
         }
         let answer = try XCTUnwrap(fixture.asks.exchanges(threadID: exchange.threadID).last)
+        XCTAssertEqual(answer.sources.map(\.quote), ["Dan: deck banana plans"])
+    }
+    func testTenPriorCitationsDoNotBlockSearchingTheNewQuestion() async throws {
+        let fixture = try AskToolFixture()
+        try fixture.write { db in
+            for index in 0..<10 {
+                let start = 1_793_718_920 + index * 2
+                try db.execute(sql: "INSERT INTO transcript_chunk(segment_id,start_time,end_time,text,engine) VALUES(1,?,?,?,'fixture')",
+                               arguments: [start, start + 1, "Fixture watermelon packing detail \(index)"])
+            }
+        }
+        let followUp = "What were the banana plans?"
+        let client = OwnModelClient { request, _, _ in
+            let requestText = String(decoding: try XCTUnwrap(request.httpBody), as: UTF8.self)
+            if requestText.contains(followUp) {
+                XCTAssertTrue(requestText.contains("Dan: deck banana plans"))
+                XCTAssertFalse(requestText.contains("Earlier watermelon answer"))
+                return try Self.completion(#"{"answer":"Dan mentioned the deck.","sources":[1]}"#)
+            }
+            return try Self.completion(#"{"answer":"Earlier watermelon answer.","sources":[1,2,3,4,5,6,7,8,9,10]}"#)
+        }
+        let service = try makeService(fixture, client: client)
+        let question = "What watermelon packing details were recorded?"
+        let first = try service.start(question: question, scope: .everything, label: "")
+        guard case .answered = await service.run(first, question: question, scope: .everything) else {
+            return XCTFail("The initial answer should cite ten passages")
+        }
+        XCTAssertEqual(try fixture.asks.exchanges(threadID: first.threadID).last?.sources.count, 10)
+
+        let second = try service.start(question: followUp, scope: .everything, label: "", threadID: first.threadID)
+        guard case .answered = await service.run(second, question: followUp, scope: .everything) else {
+            return XCTFail("The new subject needs its own evidence")
+        }
+        let answer = try XCTUnwrap(fixture.asks.exchanges(threadID: first.threadID).last)
         XCTAssertEqual(answer.sources.map(\.quote), ["Dan: deck banana plans"])
     }
     private static func completion(_ text: String) throws -> (Int, Data) {
