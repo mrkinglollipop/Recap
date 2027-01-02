@@ -5,6 +5,23 @@ import SQLite3
 private enum AskQueryLimit: Error { case exceeded }
 
 struct AskTools {
+    fileprivate struct Page {
+        let tool: String
+        let arguments: String
+        let output: String
+        let inputs: [AskContextInput]
+        let refs: [String]
+    }
+
+    // Tool builders carry typed, local-only evidence beside the values they return.
+    // The pager strips it before measuring or encoding any payload.
+    private struct PageValue {
+        let value: Any
+        var inputs: [AskContextInput] = []
+        var refs: [String] = []
+    }
+    private static let pageInputs = "__recapPageInputs"
+
     struct State {
         var nextRef = 1
         fileprivate var searchedMirror = false
@@ -15,7 +32,8 @@ struct AskTools {
         var contextInputs: [AskContextInput] = []
         private var inputKeys = Set<AskContextInput>()
         private var numbers: [AnchorKey: String] = [:]
-        fileprivate var pages: [String: (tool: String, arguments: String, output: String)] = [:]
+        fileprivate var pages: [String: Page] = [:]
+        fileprivate var referenceCatalog: [String: AskStore.Anchor] = [:]
         mutating func recordInput(_ input: AskContextInput) {
             if let start = input.startTime, let end = input.endTime, start > end { return }
             if inputKeys.insert(input).inserted { contextInputs.append(input) }
@@ -23,8 +41,13 @@ struct AskTools {
         mutating func reference(_ anchor: AskStore.Anchor) -> String {
             let key = AnchorKey(anchor)
             if let existing = numbers[key] { return existing }
-            let ref = "s\(nextRef)"; nextRef += 1; refs[ref] = anchor; numbers[key] = ref
+            let ref = "s\(nextRef)"; nextRef += 1; referenceCatalog[ref] = anchor; numbers[key] = ref
             return ref
+        }
+        fileprivate mutating func deliver(_ page: Page) -> String {
+            for input in page.inputs { recordInput(input) }
+            for ref in page.refs { refs[ref] = referenceCatalog[ref] }
+            return page.output
         }
     }
     let database: RecapDatabase
@@ -195,7 +218,7 @@ struct AskTools {
         let signature = try Self.json(args)
         if !page.isEmpty {
             guard let saved = state.pages[page], saved.tool == call.name, saved.arguments == signature else { return try Self.json(["error": "Unknown page token"]) }
-            return saved.output
+            return state.deliver(saved)
         }
         do {
             if call.name == "redo_recap" {
@@ -259,7 +282,7 @@ struct AskTools {
                 }
                 switch call.name {
                 case "search": return try search(db, args, &state, semanticResults: semanticResults)
-                case "list": return try list(db, args, &state)
+                case "list": return try list(db, args)
                 case "read": return try read(db, args, &state)
                 default: return ["error": "Unknown tool"]
                 }
@@ -411,7 +434,7 @@ struct AskTools {
             rows.append(row.copy())
         }
         var columns = statement.columnNames
-        var values: [[Any]] = rows.map { Array($0.databaseValues).map(Self.value) }
+        var values = rows.map { PageValue(value: Array($0.databaseValues).map(Self.value)) }
         if query.localizedCaseInsensitiveContains("transcript") {
             columns.append("refs")
             for index in rows.indices {
@@ -422,7 +445,8 @@ struct AskTools {
                         refs.append(state.reference(.init(segmentID: anchor["segment_id"], startTime: Int64(((anchor["start_time"] as Double) * 1000).rounded()), endTime: Int64(((anchor["end_time"] as Double) * 1000).rounded()), quote: anchor["text"])))
                     }
                 }
-                values[index].append(refs)
+                let cells = Array(rows[index].databaseValues).map(Self.value) + [refs]
+                values[index] = PageValue(value: cells, refs: refs)
             }
         }
         return ["columns": columns, "rows": values]
@@ -525,12 +549,14 @@ struct AskTools {
             // doesn't, nor one retired into it. The row's own id is checked: SQLite matches "2.0" or " 2 " to row 2.
             guard let conversation = try objects(db, "SELECT *,NOT \(ConversationOperations.shownSQL) AS hidden FROM conversation c WHERE c.id=?", [id]).first,
                   let conversationID = conversation["id"] as? Int64, try !AskKeptPrivate(db).conversationIDs.contains(conversationID) else { return ["error": "Conversation not found"] }
-            if let start = conversation["start_time"] as? Int64, let end = conversation["end_time"] as? Int64 {
-                try recordConversationInput(db, start: start, end: end, importID: conversation["import_id"] as? Int64, state: &state)
-            }
-            let parts = args["parts"] as! [String]; var output: [String: Any] = ["conversation": conversation]
+            let evidence = try conversationInputs(db, row: conversation, start: "start_time", end: "end_time")
+            let parts = args["parts"] as! [String]
+            var output: [String: Any] = ["conversation": PageValue(value: conversation, inputs: evidence)]
             if parts.isEmpty || parts.contains("transcript") { output["lines"] = try transcript(db, conversation: conversationID, state: &state) }
-            if parts.isEmpty || parts.contains("summary") { output["summary"] = try objects(db, "SELECT body FROM summary WHERE scope='conversation' AND scope_key=?", [String(conversationID)]) }
+            if parts.isEmpty || parts.contains("summary") {
+                output["summary"] = try objects(db, "SELECT body FROM summary WHERE scope='conversation' AND scope_key=?", [String(conversationID)])
+                    .map { PageValue(value: $0, inputs: evidence) }
+            }
             if parts.isEmpty || parts.contains("items") { output["items"] = try items(db, condition: "i.conversation_id=?", id: id, state: &state) }
             return output
         case "person", "topic":
@@ -540,24 +566,23 @@ struct AskTools {
             // id is checked: SQLite matches "2.0" or " 2 " to row 2.
             if !person, try RuleProcessingIntervals.topicIsPrivate(db, id: entityID) { return ["error": "Not found"] }
             if person, let personID = Int64(id) {
-                state.recordInput(.person(personID))
                 let details = try profile(db, person: personID, state: &state)
-                return [what: entity, "profile": details,
-                        "conversations": try conversations(db, whereSQL: "c.id IN (SELECT conversation_id FROM \(link) WHERE \(column)=? UNION SELECT conversation_id FROM item WHERE \(column)=?)", arguments: [id, id], state: &state), "items": try items(db, condition: "i.\(column)=?", id: id, state: &state)]
+                return [what: PageValue(value: entity, inputs: [.person(personID)]), "profile": details,
+                        "conversations": try conversations(db, whereSQL: "c.id IN (SELECT conversation_id FROM \(link) WHERE \(column)=? UNION SELECT conversation_id FROM item WHERE \(column)=?)", arguments: [id, id]), "items": try items(db, condition: "i.\(column)=?", id: id, state: &state)]
             }
-            if let entityID = Int64(id) { state.recordInput(.topic(entityID)) }
-            return [what: entity,"conversations": try conversations(db, whereSQL: "c.id IN (SELECT conversation_id FROM \(link) WHERE \(column)=? UNION SELECT conversation_id FROM item WHERE \(column)=?)", arguments: [id, id], state: &state), "items": try items(db, condition: "i.\(column)=?", id: id, state: &state)]
+            return [what: PageValue(value: entity, inputs: person ? [.person(entityID)] : [.topic(entityID)]),"conversations": try conversations(db, whereSQL: "c.id IN (SELECT conversation_id FROM \(link) WHERE \(column)=? UNION SELECT conversation_id FROM item WHERE \(column)=?)", arguments: [id, id]), "items": try items(db, condition: "i.\(column)=?", id: id, state: &state)]
         case "place":
             // R36: names and times only; coordinates never reach the model.
-            return ["place": try objects(db, "SELECT p.id,\(PlaceStore.displayNameSQL) AS name,p.created_at FROM place p WHERE p.id=?", [id]), "conversations": try conversations(db, whereSQL: "c.place_id=?", arguments: [id], state: &state), "visits": try objects(db, "SELECT arrival,departure FROM place_visit WHERE place_id=? ORDER BY COALESCE(arrival,departure) DESC", [id])]
+            return ["place": try objects(db, "SELECT p.id,\(PlaceStore.displayNameSQL) AS name,p.created_at FROM place p WHERE p.id=?", [id]), "conversations": try conversations(db, whereSQL: "c.place_id=?", arguments: [id]), "visits": try objects(db, "SELECT arrival,departure FROM place_visit WHERE place_id=? ORDER BY COALESCE(arrival,departure) DESC", [id])]
         case "day":
             // ASK-6: a day line built from a kept-private conversation is left out with it.
-            var dayLine: [[String: Any]] = []
+            var dayLine: [PageValue] = []
             if try !AskKeptPrivate(db).rollupKeys.contains(id) {
-                dayLine = try objects(db, "SELECT body FROM summary WHERE scope='day' AND scope_key=?", [id])
-                if !dayLine.isEmpty { try recordSummaryEvidence(db, scope: "day", key: id, state: &state) }
+                let rows = try objects(db, "SELECT body FROM summary WHERE scope='day' AND scope_key=?", [id])
+                let evidence = rows.isEmpty ? [] : try summaryInputs(db, scope: "day", key: id)
+                dayLine = rows.map { PageValue(value: $0, inputs: evidence) }
             }
-            return ["day_line": dayLine, "conversations": try conversations(db, whereSQL: "c.day=?", arguments: [id], state: &state)]
+            return ["day_line": dayLine, "conversations": try conversations(db, whereSQL: "c.day=?", arguments: [id])]
         case "import":
             let kept = try AskKeptPrivate(db)
             if let cid = try Int64.fetchOne(db, sql: "SELECT c.id FROM conversation c JOIN outside_import i ON i.id=c.import_id WHERE i.uid=? AND c.state!='merged'", arguments: [id]) {
@@ -572,14 +597,16 @@ struct AskTools {
         case "file":
             guard let row = try Row.fetchOne(db, sql: "SELECT m.* FROM made_item m WHERE m.uid=? AND m.retained_until IS NULL AND \(AskStore.madeAvailableDuringForget)", arguments: [id]),
                   try !fileIsPrivate(db, id: row["id"], kept: try AskKeptPrivate(db)) else { return ["error": "File not found"] }
-            if let itemID: Int64 = row["id"] { try recordMadeFileInputs(db, madeItemID: itemID, state: &state) }
+            let evidence = try AskContextInput.madeFileInputs(db, madeItemID: row["id"])
             let bytes: Data? = row["content"]
-            return ["uid": id, "title": row["title"] as String, "kind": row["kind"] as String, "format": row["format"] as String,
-                    "content": bytes.flatMap { $0.contains(0) ? nil : String(data: $0, encoding: .utf8) } ?? (bytes.map { "<binary \($0.count) bytes; \(row["format"] as String)>" } ?? (row["spec"] as String))]
+            let content = bytes.flatMap { $0.contains(0) ? nil : String(data: $0, encoding: .utf8) }
+                ?? (bytes.map { "<binary \($0.count) bytes; \(row["format"] as String)>" } ?? (row["spec"] as String))
+            return ["uid": id, "title": PageValue(value: row["title"] as String, inputs: evidence),
+                    "kind": row["kind"] as String, "format": row["format"] as String, "content": PageValue(value: content, inputs: evidence)]
         default: return ["error": "Unknown read kind"]
         }
     }
-    private func conversations(_ db: Database, whereSQL: String = "1", arguments: StatementArguments = [], matching query: String = "", state: inout State) throws -> [[String: Any]] {
+    private func conversations(_ db: Database, whereSQL: String = "1", arguments: StatementArguments = []) throws -> [[String: Any]] {
         var rows = try objects(db, """
             SELECT c.id,c.start_time AS start,c.end_time AS end,c.day,c.import_id,
               COALESCE(json_extract(s.body,'$.title'),'') AS title,COALESCE(json_extract(s.body,'$.gist'),'') AS gist,\(PlaceStore.displayNameSQL) AS place,
@@ -592,11 +619,7 @@ struct AskTools {
         let keptTopics = try rows.isEmpty ? Set<Int64>() : AskKeptPrivate(db).topicIDs
         for index in rows.indices {
             let id = rows[index]["id"] as! Int64
-            let start = rows[index]["start"] as! Int64, end = rows[index]["end"] as! Int64
-            let title = rows[index]["title"] as? String ?? "", gist = rows[index]["gist"] as? String ?? ""
-            if query.isEmpty || (title + " " + gist).localizedCaseInsensitiveContains(query) {
-                try recordConversationInput(db, start: start, end: end, importID: rows[index]["import_id"] as? Int64, state: &state)
-            }
+            rows[index][Self.pageInputs] = try conversationInputs(db, row: rows[index], start: "start", end: "end")
             rows[index]["people"] = try objects(db, "SELECT p.id,p.name FROM person p JOIN conversation_person l ON l.person_id=p.id WHERE l.conversation_id=?", [id])
             rows[index]["topics"] = try objects(db, "SELECT t.id,t.title FROM thread t JOIN conversation_thread l ON l.thread_id=t.id WHERE l.conversation_id=?", [id])
                 .filter { !keptTopics.contains($0["id"] as? Int64 ?? -1) }
@@ -605,7 +628,7 @@ struct AskTools {
         }
         return rows
     }
-    private func list(_ db: Database, _ args: [String: Any], _ state: inout State) throws -> [String: Any] {
+    private func list(_ db: Database, _ args: [String: Any]) throws -> [String: Any] {
         let what = args["what"] as! String, q = args["query"] as! String
         var rows: [[String: Any]]
         // ASK-6: kept-private conversations are not listed or counted, and neither are topics linked to them or day
@@ -617,7 +640,7 @@ struct AskTools {
             for (filter, condition) in [("from", "c.day>=?"), ("to", "c.day<=?"), ("person_id", "c.id IN (SELECT conversation_id FROM conversation_person WHERE person_id=?)"), ("topic_id", "c.id IN (SELECT conversation_id FROM conversation_thread WHERE thread_id=?)"), ("collection_id", "c.id IN (SELECT conversation_id FROM (\(CollectionsStore.membershipSQL)) WHERE collection_id=?)"), ("place_id", "c.place_id=?")] {
                 if let value = args[filter] as? String, !value.isEmpty { conditions.append(condition); values.append(value) }
             }
-            rows = try conversations(db, whereSQL: conditions.isEmpty ? "1" : conditions.joined(separator: " AND "), arguments: StatementArguments(values), matching: q, state: &state)
+            rows = try conversations(db, whereSQL: conditions.isEmpty ? "1" : conditions.joined(separator: " AND "), arguments: StatementArguments(values))
         case "people": rows = try objects(db, "SELECT p.id,p.name,COUNT(c.id) AS conversations,MIN(c.start_time) AS first_seen,MAX(c.end_time) AS last_seen FROM person p LEFT JOIN conversation_person l ON l.person_id=p.id LEFT JOIN conversation c ON c.id=l.conversation_id AND \(ConversationOperations.shownSQL) AND NOT \(privateSQL) GROUP BY p.id ORDER BY last_seen DESC,p.id DESC")
         case "topics":
             rows = try objects(db, "SELECT t.id,t.title,COUNT(c.id) AS conversations,MAX(c.end_time) AS last_seen FROM thread t LEFT JOIN conversation_thread l ON l.thread_id=t.id LEFT JOIN conversation c ON c.id=l.conversation_id AND \(ConversationOperations.shownSQL) GROUP BY t.id ORDER BY last_seen DESC,t.id DESC")
@@ -650,13 +673,13 @@ struct AskTools {
                 return (from.isEmpty || day >= from) && (to.isEmpty || day <= to)
             }
         }
-        if what == "people" {
-            for row in rows { if let id = row["id"] as? Int64 { state.recordInput(.person(id)) } }
-        } else if what == "topics" {
-            for row in rows { if let id = row["id"] as? Int64 { state.recordInput(.topic(id)) } }
-        } else if what == "files" {
-            for index in rows.indices {
-                if let id = rows[index].removeValue(forKey: "id") as? Int64 { try recordMadeFileInputs(db, madeItemID: id, state: &state) }
+        for index in rows.indices {
+            if what == "people", let id = rows[index]["id"] as? Int64 {
+                rows[index][Self.pageInputs] = [AskContextInput.person(id)]
+            } else if what == "topics", let id = rows[index]["id"] as? Int64 {
+                rows[index][Self.pageInputs] = [AskContextInput.topic(id)]
+            } else if what == "files", let id = rows[index].removeValue(forKey: "id") as? Int64 {
+                rows[index][Self.pageInputs] = try AskContextInput.madeFileInputs(db, madeItemID: id)
             }
         }
         return [what: rows]
@@ -734,17 +757,17 @@ struct AskTools {
                 if (!from.isEmpty || !to.isEmpty) && (day.isEmpty || (!from.isEmpty && day < from) || (!to.isEmpty && day > to)) { continue }
                 if kind == "summary" {
                     let scope: String = row["scope"], key: String = row["scope_key"]
-                    try recordSummaryEvidence(db, scope: scope, key: key, state: &state)
+                    result[Self.pageInputs] = try summaryInputs(db, scope: scope, key: key)
                 } else if kind == "item", let cid: Int64 = row["conversation_id"] {
                     if let span = try Row.fetchOne(db, sql: "SELECT start_time,end_time,import_id FROM conversation WHERE id=?", arguments: [cid]) {
-                        try recordConversationInput(db, start: span["start_time"], end: span["end_time"], importID: span["import_id"], state: &state)
+                        result[Self.pageInputs] = try AskContextInput.conversation(db, start: span["start_time"], end: span["end_time"], importID: span["import_id"])
                     }
                 } else if kind == "person", let person: Int64 = row["id"] {
-                    state.recordInput(.person(person))
+                    result[Self.pageInputs] = [AskContextInput.person(person)]
                 } else if kind == "topic", let topic: Int64 = row["id"] {
-                    state.recordInput(.topic(topic))
+                    result[Self.pageInputs] = [AskContextInput.topic(topic)]
                 } else if kind == "file", let itemID: Int64 = row["id"] {
-                    try recordMadeFileInputs(db, madeItemID: itemID, state: &state)
+                    result[Self.pageInputs] = try AskContextInput.madeFileInputs(db, madeItemID: itemID)
                 }
                 hits.append(result)
             }
@@ -774,19 +797,16 @@ struct AskTools {
         default: return false
         }
     }
-    private func recordMadeFileInputs(_ db: Database, madeItemID: Int64, state: inout State) throws {
-        for input in try AskContextInput.madeFileInputs(db, madeItemID: madeItemID) { state.recordInput(input) }
+    private func conversationInputs(_ db: Database, row: [String: Any], start: String, end: String) throws -> [AskContextInput] {
+        guard let lo = row[start] as? Int64, let hi = row[end] as? Int64 else { return [] }
+        return try AskContextInput.conversation(db, start: lo, end: hi, importID: row["import_id"] as? Int64)
     }
-    private func recordConversationInput(_ db: Database, start: Int64, end: Int64, importID: Int64?, state: inout State) throws {
-        for input in try AskContextInput.conversation(db, start: start, end: end, importID: importID) {
-            state.recordInput(input)
-        }
-    }
-    private func recordSummaryEvidence(_ db: Database, scope: String, key: String, state: inout State) throws {
+
+    private func summaryInputs(_ db: Database, scope: String, key: String) throws -> [AskContextInput] {
         switch scope {
         case "conversation":
-            guard let id = Int64(key), let row = try Row.fetchOne(db, sql: "SELECT start_time,end_time,import_id FROM conversation WHERE id=?", arguments: [id]) else { return }
-            try recordConversationInput(db, start: row["start_time"], end: row["end_time"], importID: row["import_id"], state: &state)
+            guard let id = Int64(key), let row = try Row.fetchOne(db, sql: "SELECT start_time,end_time,import_id FROM conversation WHERE id=?", arguments: [id]) else { return [] }
+            return try AskContextInput.conversation(db, start: row["start_time"], end: row["end_time"], importID: row["import_id"])
         case "day", "week":
             let inputs = try Row.fetchAll(db, sql: """
                 SELECT i.segment_id,i.start_time,i.end_time
@@ -794,19 +814,17 @@ struct AskTools {
                 WHERE s.scope=? AND s.scope_key=? AND i.start_time IS NOT NULL
                 """, arguments: [scope, key])
             if !inputs.isEmpty {
-                for row in inputs {
-                    state.recordInput(.span(start: row["start_time"], end: row["end_time"], segment: row["segment_id"]))
-                }
-            } else if let days = RollupScopes.days(of: key, timeZone: timeZone), let first = days.first, let last = days.last {
-                // Device and older rollups may have no job ledger. The existing day
-                // keys still identify the conversation spans their rollup represents.
-                for row in try Row.fetchAll(db, sql: """
-                    SELECT start_time,end_time,import_id FROM conversation WHERE day BETWEEN ? AND ? AND state!='merged'
-                    """, arguments: [first, last]) {
-                    try recordConversationInput(db, start: row["start_time"], end: row["end_time"], importID: row["import_id"], state: &state)
-                }
+                return inputs.map { .span(start: $0["start_time"], end: $0["end_time"], segment: $0["segment_id"]) }
             }
-        default: break
+            // Device and older rollups may have no job ledger. The existing day
+            // keys still identify the conversation spans their rollup represents.
+            guard let days = RollupScopes.days(of: key, timeZone: timeZone), let first = days.first, let last = days.last else { return [] }
+            return try Row.fetchAll(db, sql: """
+                SELECT start_time,end_time,import_id FROM conversation WHERE day BETWEEN ? AND ? AND state!='merged'
+                """, arguments: [first, last]).flatMap { row in
+                try AskContextInput.conversation(db, start: row["start_time"], end: row["end_time"], importID: row["import_id"])
+            }
+        default: return []
         }
     }
     /// ASK-6: a made file (`made_item`) that cites a kept-private line is kept private with it.
@@ -815,35 +833,66 @@ struct AskTools {
         return try Row.fetchAll(db, sql: "SELECT src.start_time,src.end_time,s.import_id AS lane FROM made_item_source src LEFT JOIN segment s ON s.id=src.segment_id WHERE src.made_item_id=?", arguments: [id])
             .contains { source in kept.covers(start: source["start_time"], end: source["end_time"], importID: source["lane"]) }
     }
+    private func pageValue(_ raw: Any) -> PageValue {
+        if let value = raw as? PageValue { return value }
+        guard var row = raw as? [String: Any] else { return PageValue(value: raw) }
+        let inputs = row.removeValue(forKey: Self.pageInputs) as? [AskContextInput] ?? []
+        var refs = row["refs"] as? [String] ?? []
+        if let ref = row["ref"] as? String, !ref.isEmpty { refs.append(ref) }
+        return PageValue(value: row, inputs: inputs, refs: refs)
+    }
+
     private func paged(_ result: [String: Any], tool: String, arguments: String, state: inout State) throws -> String {
-        var pages: [[String: Any]] = [], current: [String: Any] = [:], size = 0
-        func flush() { if !current.isEmpty { pages.append(current); current = [:]; size = 0 } }
+        var pages: [(body: [String: Any], inputs: [AskContextInput], refs: [String])] = []
+        var current: [String: Any] = [:], inputs: [AskContextInput] = [], refs: [String] = [], size = 0
+        func appendEvidence(_ value: PageValue) {
+            inputs.append(contentsOf: value.inputs)
+            refs.append(contentsOf: value.refs)
+        }
+        func flush() {
+            guard !current.isEmpty else { return }
+            pages.append((current, inputs, refs))
+            current = [:]; inputs = []; refs = []; size = 0
+        }
         for key in result.keys.sorted() {
-            let value = result[key]!
-            if let array = value as? [Any], key != "columns" {
+            let value = pageValue(result[key]!)
+            if let array = value.value as? [Any], key != "columns" {
                 if array.isEmpty { current[key] = array }
-                for element in array {
-                    let count = (try Self.json(["v": element])).count
+                for raw in array {
+                    let element = pageValue(raw)
+                    let count = (try Self.json(["v": element.value])).count
                     if size > 0 && size + count > Self.pageCharacters { flush() }
-                    var entries = current[key] as? [Any] ?? []; entries.append(element); current[key] = entries; size += count
+                    var entries = current[key] as? [Any] ?? []
+                    entries.append(element.value); current[key] = entries; size += count
+                    appendEvidence(element)
                 }
-            } else if let text = value as? String, text.count > Self.pageCharacters {
+            } else if let text = value.value as? String, text.count > Self.pageCharacters {
                 var start = text.startIndex
                 while start < text.endIndex {
                     let end = text.index(start, offsetBy: Self.pageCharacters, limitedBy: text.endIndex) ?? text.endIndex
-                    if size > 0 { flush() }; current[key] = String(text[start..<end]); size = Self.pageCharacters; flush(); start = end
+                    if size > 0 { flush() }
+                    current[key] = String(text[start..<end]); size = Self.pageCharacters
+                    appendEvidence(value); flush(); start = end
                 }
-            } else { current[key] = value; size += (try Self.json([key: value])).count }
+            } else {
+                current[key] = value.value; size += (try Self.json([key: value.value])).count
+                appendEvidence(value)
+            }
         }
         flush()
         if pages.isEmpty { return "{}" }
         let tokens = pages.map { _ in UUID().uuidString }
         for i in pages.indices {
-            if let columns = result["columns"] { pages[i]["columns"] = columns }
-            if i + 1 < pages.count { pages[i]["next_page"] = tokens[i + 1] }
-            state.pages[tokens[i]] = (tool, arguments, try Self.json(pages[i]))
+            var body = pages[i].body
+            if let columns = result["columns"] { body["columns"] = columns }
+            if i + 1 < pages.count { body["next_page"] = tokens[i + 1] }
+            state.pages[tokens[i]] = Page(tool: tool, arguments: arguments, output: try Self.json(body),
+                                          inputs: pages[i].inputs, refs: pages[i].refs)
         }
-        return state.pages[tokens[0]]!.output
+        // Recap Cloud has its own eligibility and provenance checks. Its existing reference set is unchanged.
+        if hostedEligibility != nil { state.refs = state.referenceCatalog }
+        let first = state.pages[tokens[0]]!
+        return state.deliver(first)
     }
     static func json(_ object: [String: Any]) throws -> String {
         String(decoding: try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .fragmentsAllowed]), as: UTF8.self)

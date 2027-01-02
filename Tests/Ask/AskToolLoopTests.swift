@@ -231,6 +231,45 @@ final class AskToolLoopTests: XCTestCase {
         XCTAssertNotNil(try f.asks.madeItem(uid: kept))
     }
 
+    func testForgettingTheSecondListPageRemovesOnlyAnAnswerThatReceivedIt() throws {
+        for readSecondPage in [false, true] {
+            let f = try AskToolFixture()
+            try f.write { db in
+                try db.execute(sql: "UPDATE summary SET body=json_set(body,'$.gist',?) WHERE scope_key IN ('1','2')",
+                               arguments: [String(repeating: "x", count: 35_000)])
+            }
+            var state = AskTools.State()
+            var arguments: [String: Any] = ["what": "conversations", "query": "", "from": "", "to": "2026-11-04",
+                                            "person_id": "", "topic_id": "", "collection_id": "", "place_id": "", "page": ""]
+            let page = try f.call("list", arguments, state: &state)
+            XCTAssertEqual((page["conversations"] as? [[String: Any]])?.compactMap { $0["id"] as? Int }, [2])
+            let next = try XCTUnwrap(page["next_page"] as? String)
+            if readSecondPage {
+                arguments["page"] = next
+                let second = try f.call("list", arguments, state: &state)
+                XCTAssertEqual((second["conversations"] as? [[String: Any]])?.compactMap { $0["id"] as? Int }, [1])
+                XCTAssertNil(second["next_page"])
+            }
+            let result = AskToolLoop.Outcome(state: .answered, text: "List answer", refs: state.refs, finalAttempt: nil,
+                                             contextInputs: state.contextInputs)
+            XCTAssertTrue(try f.service(AskFakeHTTP()).apply(result, exchange: f.exchange, engine: "cloud"))
+            let file = try f.write { db in
+                try f.asks.addMadeItem(db, exchangeID: f.exchange.id, exchangeUID: f.exchange.uid, kind: .document,
+                                      title: "List file", spec: "{}", specVersion: 2, sources: [])
+            }
+            let repository = try TranscriptRepository(database: f.database, root: f.made.root, rewriteAfterCommit: false)
+            let store = ProcessingStore(database: f.database)
+            let builder = ConversationBuilder(store: store, coverage: { try repository.coverage(in: $0) }, settings: { .current() })
+            let forget = ProcessingForget(database: f.database, repository: repository, builder: builder, store: store, settings: { .current() },
+                                          stopPlayback: { _ in }, cancelTransfers: {}, root: f.made.root, temporaryDirectory: f.made.temporary)
+            let ranges = try forget.ranges(start: MadeFixture.t1 - 60_000, end: MadeFixture.t1 + 1_200_000)
+            XCTAssertTrue(try forget.commit(ranges: ranges).deletedConversations.contains(1))
+            let answer = try XCTUnwrap(f.asks.exchanges(threadID: f.exchange.threadID).first)
+            XCTAssertEqual(answer.answer, readSecondPage ? AskStore.removedAnswer : "List answer")
+            XCTAssertEqual(try f.asks.madeItem(uid: file) == nil, readSecondPage)
+        }
+    }
+
     func testDeviceAskRecordsUncitedToolInputs() async throws {
         struct UncitedDevice: AskDeviceEngine {
             func respond(request: AskWireRequest, tools: [ProviderToolDefinition], call: @escaping @Sendable (ProviderToolCall) async throws -> String) async throws -> String {

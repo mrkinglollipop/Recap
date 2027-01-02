@@ -94,7 +94,8 @@ final class ServerForgetOutbox {
     /// A recording that was still unsealed when its last conversation was forgotten could not get the
     /// whole-recording forget then (`completedRecordings`). Once it seals, its keep-only upload must not
     /// leave a copy behind when nothing is wanted: catch it up if an earlier forget touched this recording
-    /// and no transcript chunk or conversation survives. This personal late check also requires actual
+    /// and no transcript chunk or conversation survives. A personal copy the phone released while it still
+    /// has an upload id is covered the same way without another upload. This late check requires actual
     /// recording closure and no unfinished reversible connector delete, and writes only the personal
     /// outbox, never `hosted_audio_forget` (an older hosted copy has its own #51 route).
     static func enqueueUnownedKeepOnlyRecordings(_ db: Database) throws -> [(segment: Int64, forgetID: String, inserted: Bool)] {
@@ -103,7 +104,8 @@ final class ServerForgetOutbox {
             FROM segment s JOIN transcription_progress p ON p.segment_id=s.id
             JOIN server_processing sp ON sp.segment_id=s.id
             WHERE s.import_id IS NULL AND s.kind='audio'
-              AND sp.hosted_origin IS NULL AND sp.state IN ('phone','keep_only')
+              AND sp.hosted_origin IS NULL
+              AND (sp.state IN ('phone','keep_only') OR (sp.state='released' AND sp.upload_id IS NOT NULL))
               AND s.end_time IS NOT NULL AND p.sealed=1 AND p.consumed_through_ms IS NOT NULL
               AND EXISTS(SELECT 1 FROM forgotten_range f WHERE f.segment_id=s.id)
               AND NOT EXISTS(SELECT 1 FROM forgotten_range f WHERE f.segment_id=s.id AND f.connector_source_sha256 IS NOT NULL)

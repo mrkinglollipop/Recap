@@ -49,7 +49,7 @@ struct AskContextInput: Hashable {
             if let topic: Int64 = row["topic_id"] { inputs.append(.topic(topic)) }
         }
         if let owner = try Int64.fetchOne(db, sql: "SELECT exchange_id FROM made_item WHERE id=?", arguments: [madeItemID]) {
-            inputs += try AskPrompt.inheritedInputs(db, exchangeID: owner)
+            inputs += try AskPrompt.inheritedInputs(db, exchangeID: owner, allowScopeFallback: !inputs.contains { $0.segmentID != nil })
         }
         return inputs
     }
@@ -307,7 +307,7 @@ struct AskPrompt {
 
     /// What a replayed personal history exchange carried. Old exchanges contribute only rows that exist:
     /// their citations, recorded inputs and scope, never guessed tool evidence.
-    fileprivate static func inheritedInputs(_ db: Database, exchangeID: Int64) throws -> [AskContextInput] {
+    fileprivate static func inheritedInputs(_ db: Database, exchangeID: Int64, allowScopeFallback: Bool = true) throws -> [AskContextInput] {
         var inputs: [AskContextInput] = []
         for row in try Row.fetchAll(db, sql: "SELECT segment_id,start_time,end_time FROM ask_exchange_source WHERE exchange_id=? ORDER BY start_time,end_time,segment_id,ref", arguments: [exchangeID]) {
             inputs.append(.span(start: row["start_time"], end: row["end_time"], segment: row["segment_id"]))
@@ -321,10 +321,12 @@ struct AskPrompt {
             if let topic: Int64 = row["topic_id"] { inputs.append(.topic(topic)) }
         }
         if let row = try Row.fetchOne(db, sql: """
-            SELECT scope_start,scope_end,scope_topic_id,scope_person_id,\(AskStore.hasImportedScopeEvidence) AS imported_scope
+            SELECT scope_start,scope_end,scope_topic_id,scope_person_id,
+              \(AskStore.hasSegmentLaneEvidence) AS has_lane
             FROM ask_exchange e WHERE e.id=?
             """, arguments: [exchangeID]) {
-            if !(row["imported_scope"] as Bool), let start: Int64 = row["scope_start"], let end: Int64 = row["scope_end"] {
+            if allowScopeFallback, !(row["has_lane"] as Bool),
+               let start: Int64 = row["scope_start"], let end: Int64 = row["scope_end"] {
                 inputs.append(.span(start: start, end: end))
             }
             if let topic: Int64 = row["scope_topic_id"] { inputs.append(.topic(topic)) }

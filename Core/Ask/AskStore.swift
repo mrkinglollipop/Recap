@@ -408,24 +408,33 @@ final class AskStore {
     static let removedAnswer = "This answer was removed because it used a conversation you deleted."
     static let interruptedByForget = "This answer was stopped because a conversation was deleted."
 
-    /// Scope bounds alone cannot distinguish a local conversation from an overlapping import.
-    /// Older exchanges have only those bounds; new exchanges have context keyed to the import's segments.
-    static let hasImportedScopeEvidence = """
-        EXISTS(SELECT 1 FROM main.ask_exchange_input i JOIN main.segment s ON s.id=i.segment_id
-          WHERE i.exchange_id=e.id AND i.kind='context' AND s.import_id IS NOT NULL
-            AND i.start_time=e.scope_start AND i.end_time=e.scope_end)
+    /// Any citation or recorded input tied to a segment lane. When one exists, the wall-clock
+    /// scope bounds cannot prove that the exchange used an overlapping pendant conversation.
+    static let hasSegmentLaneEvidence = """
+        (EXISTS(SELECT 1 FROM main.ask_exchange_source s WHERE s.exchange_id=e.id)
+          OR EXISTS(SELECT 1 FROM main.ask_exchange_input i WHERE i.exchange_id=e.id AND i.segment_id IS NOT NULL))
         """
 
-    /// `f` holds a forgotten capture range and `e` an Ask exchange. A segment-keyed
-    /// source must match the recording; unkeyed inputs and conversation scopes use time.
+    /// Scope from older rows is a fallback only. An explicit lane, on either an
+    /// exchange or its file, is not overridden by coincident wall-clock times.
+    private static let scopeFallback = """
+        (e.scope_start < f.end_time AND f.start_time < MAX(e.scope_end,e.scope_start+1)
+          AND NOT \(hasSegmentLaneEvidence))
+        """
+
+    private static let fileHasSegmentLaneEvidence = """
+        (EXISTS(SELECT 1 FROM main.made_item_source s WHERE s.made_item_id=m.id)
+          OR EXISTS(SELECT 1 FROM main.made_item_input i WHERE i.made_item_id=m.id AND i.segment_id IS NOT NULL))
+        """
+
+    /// `f` holds the forgotten capture range. Explicitly recorded inputs are
+    /// independent of the older conversation-scope fallback.
     private static let usedForgottenRange = """
-        ((e.scope_start < f.end_time AND f.start_time < MAX(e.scope_end,e.scope_start+1)
-          AND NOT \(hasImportedScopeEvidence))
-          OR EXISTS(SELECT 1 FROM main.ask_exchange_source s WHERE s.exchange_id=e.id AND s.segment_id=f.segment_id
-                     AND s.start_time<f.end_time AND f.start_time<MAX(s.end_time,s.start_time+1))
+        (EXISTS(SELECT 1 FROM main.ask_exchange_source s WHERE s.exchange_id=e.id AND s.segment_id=f.segment_id
+                 AND s.start_time<f.end_time AND f.start_time<MAX(s.end_time,s.start_time+1))
           OR EXISTS(SELECT 1 FROM main.ask_exchange_input i WHERE i.exchange_id=e.id
-                     AND (i.segment_id IS NULL OR i.segment_id=f.segment_id)
-                     AND i.start_time<f.end_time AND f.start_time<MAX(i.end_time,i.start_time+1)))
+                 AND (i.segment_id IS NULL OR i.segment_id=f.segment_id)
+                 AND i.start_time<f.end_time AND f.start_time<MAX(i.end_time,i.start_time+1)))
         """
 
     private static let madeUsesForgottenRange = """
@@ -447,12 +456,17 @@ final class AskStore {
     static func markForForget(_ db: Database, scope: ForgetScope) throws {
         guard let mark = scope.ranges.first?.id else { return }
         var exchanges = Set<Int64>()
+        var fallbackExchanges = Set<Int64>()
         var files = Set<Int64>()
         for range in scope.ranges {
             let arguments: StatementArguments = [range.segmentID, range.start, range.end]
             try exchanges.formUnion(Int64.fetchAll(db, sql: """
                 WITH f(segment_id,start_time,end_time) AS (VALUES(?,?,?))
                 SELECT e.id FROM ask_exchange e,f WHERE e.hosted=0 AND \(usedForgottenRange)
+                """, arguments: arguments))
+            try fallbackExchanges.formUnion(Int64.fetchAll(db, sql: """
+                WITH f(segment_id,start_time,end_time) AS (VALUES(?,?,?))
+                SELECT e.id FROM ask_exchange e,f WHERE e.hosted=0 AND \(scopeFallback)
                 """, arguments: arguments))
             try files.formUnion(Int64.fetchAll(db, sql: """
                 WITH f(segment_id,start_time,end_time) AS (VALUES(?,?,?))
@@ -477,16 +491,18 @@ final class AskStore {
                 """, arguments: entities))
         }
 
-        let affectedExchanges = ForgetSteps.jsonArray(exchanges)
+        let affectedExchanges = ForgetSteps.jsonArray(exchanges.union(fallbackExchanges))
         try db.execute(sql: """
             UPDATE ask_exchange SET forget_pending=json_insert(COALESCE(forget_pending,'[]'),'$[#]',?)
             WHERE id IN (SELECT value FROM json_each(?))
             """, arguments: [mark, affectedExchanges])
         try db.execute(sql: """
-            UPDATE made_item SET forget_pending=json_insert(COALESCE(forget_pending,'[]'),'$[#]',?)
-            WHERE (id IN (SELECT value FROM json_each(?)) OR exchange_id IN (SELECT value FROM json_each(?)))
-              AND NOT EXISTS(SELECT 1 FROM ask_exchange e WHERE e.id=made_item.exchange_id AND e.hosted=1)
-            """, arguments: [mark, ForgetSteps.jsonArray(files), affectedExchanges])
+            UPDATE made_item AS m SET forget_pending=json_insert(COALESCE(forget_pending,'[]'),'$[#]',?)
+            WHERE (id IN (SELECT value FROM json_each(?))
+                OR exchange_id IN (SELECT value FROM json_each(?))
+                OR (exchange_id IN (SELECT value FROM json_each(?)) AND NOT \(fileHasSegmentLaneEvidence)))
+              AND NOT EXISTS(SELECT 1 FROM ask_exchange e WHERE e.id=m.exchange_id AND e.hosted=1)
+            """, arguments: [mark, ForgetSteps.jsonArray(files), ForgetSteps.jsonArray(exchanges), ForgetSteps.jsonArray(fallbackExchanges)])
     }
 
     /// The connector's Undo restores the original forgotten-range rows in its transaction.

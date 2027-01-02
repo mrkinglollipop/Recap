@@ -108,6 +108,48 @@ final class AskConversationForgetTests: ForgetTestCase {
         XCTAssertNil(try ask.madeItem(uid: "topic-file"))
     }
 
+    func testLegacyImportedCitationAndFileLaneOverrideOverlappingScopeTime() throws {
+        let fixture = try ForgetFixture()
+        _ = try fixture.conversation([(marker, start, end)])
+        try fixture.write { db in
+            try db.execute(sql: """
+                INSERT INTO outside_import(id,uid,kind,door,recorded_at,time_source,time_known,state,created_at)
+                    VALUES(1,'fixture-import','text','paste',?,'now',1,'ready',?);
+                INSERT INTO segment(id,start_time,end_time,uid,kind,import_id)
+                    VALUES(2,?,?,'fixture-import-segment','text',1);
+                """, arguments: [start, start, Double(start) / 1000, Double(end) / 1000])
+            try db.execute(sql: """
+                INSERT INTO ask_thread(id,title,created_at,updated_at) VALUES
+                    (1,'Import answer',1,1),(2,'Legacy scope',1,2),(3,'Pendant context',1,3);
+                INSERT INTO ask_exchange(id,uid,thread_id,scope_kind,scope_start,scope_end,question,answer,state,asked_at) VALUES
+                    (1,'old-import',1,'conversation',?,?,'Import question','Import answer','answered',1),
+                    (2,'old-scope',2,'conversation',?,?,'Scope question','Scope answer','answered',2),
+                    (3,'pendant-input',3,'everything',NULL,NULL,'Pendant question','Pendant answer','answered',3);
+                INSERT INTO ask_exchange_input(exchange_id,kind,start_time,end_time) VALUES(3,'context',?,?);
+                INSERT INTO ask_exchange_source(exchange_id,ref,segment_id,start_time,end_time,quote)
+                    VALUES(1,'a1',2,?,?,'fixture import quote');
+                """, arguments: [start, end, start, end, start, end, start, end])
+            try db.execute(sql: """
+                INSERT INTO made_item(id,uid,kind,title,spec,spec_version,exchange_id,created_at) VALUES
+                    (1,'import-answer-file','document','From import answer','{}',1,1,1),
+                    (2,'direct-import-file','document','From import source','{}',1,2,2),
+                    (3,'pendant-file','document','From pendant','{}',1,3,3);
+                INSERT INTO made_item_source(made_item_id,ref,segment_id,start_time,end_time,quote)
+                    VALUES(2,'a1',2,?,?,'fixture file quote');
+                """, arguments: [start, end])
+        }
+        _ = try fixture.commit(start, end)
+        let ask = AskStore(database: fixture.database)
+        XCTAssertEqual(try ask.exchanges(threadID: 1).map(\.answer), ["Import answer"])
+        XCTAssertEqual(try ask.exchanges(threadID: 2).map(\.answer), [AskStore.removedAnswer])
+        XCTAssertEqual(try ask.exchanges(threadID: 3).map(\.answer), [AskStore.removedAnswer])
+        XCTAssertNotNil(try ask.madeItem(uid: "import-answer-file"))
+        XCTAssertNotNil(try ask.madeItem(uid: "direct-import-file"))
+        XCTAssertNil(try ask.madeItem(uid: "pendant-file"))
+        let inherited = try AskPrompt(database: fixture.database).personalRequest(question: "Follow up", scope: .everything, threadID: 1)
+        XCTAssertFalse(inherited.contextInputs.contains { $0.segmentID == nil && $0.startTime == start && $0.endTime == end })
+    }
+
     private func seed(_ fixture: ForgetFixture) throws {
         _ = try fixture.conversation([(marker, start, end)])
         try fixture.write { db in
