@@ -3,9 +3,9 @@ import pytest
 
 from processing_helpers import T_START, opuslog, uid
 from processing_helpers import harness as processing_harness
-from recap_server import db, deletion, hosted_restore, tokens
+from recap_server import db, deletion, restore, tokens
 from recap_server.processing import forget, queue
-from test_hosted_restore import _backup
+from test_restore import _backup
 from test_processing_hosted_scope import enrolled, marked_upload, mheaders, scope_of
 from test_processing_relay import RELAY_MODEL, TOKEN, relay_file
 
@@ -61,7 +61,7 @@ def test_hosted_erase_drops_waiting_and_claimed_relay_tasks(tmp_path, monkeypatc
             _assert_erased(client, mac, ['c' * 32, 'd' * 32])
 
     if erase == 'restore':
-        hosted_restore.restore_backup(h.config, _backup(h.config.database_path))
+        restore.restore_backup(h.config, _backup(h.config.database_path))
         with h.client() as client:
             _assert_erased(client, mac, ['c' * 32])
 
