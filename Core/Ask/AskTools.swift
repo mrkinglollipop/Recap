@@ -526,7 +526,7 @@ struct AskTools {
             guard let conversation = try objects(db, "SELECT *,NOT \(ConversationOperations.shownSQL) AS hidden FROM conversation c WHERE c.id=?", [id]).first,
                   let conversationID = conversation["id"] as? Int64, try !AskKeptPrivate(db).conversationIDs.contains(conversationID) else { return ["error": "Conversation not found"] }
             if let start = conversation["start_time"] as? Int64, let end = conversation["end_time"] as? Int64 {
-                state.recordInput(.span(start: start, end: end))
+                try recordConversationInput(db, start: start, end: end, importID: conversation["import_id"] as? Int64, state: &state)
             }
             let parts = args["parts"] as! [String]; var output: [String: Any] = ["conversation": conversation]
             if parts.isEmpty || parts.contains("transcript") { output["lines"] = try transcript(db, conversation: conversationID, state: &state) }
@@ -595,7 +595,7 @@ struct AskTools {
             let start = rows[index]["start"] as! Int64, end = rows[index]["end"] as! Int64
             let title = rows[index]["title"] as? String ?? "", gist = rows[index]["gist"] as? String ?? ""
             if query.isEmpty || (title + " " + gist).localizedCaseInsensitiveContains(query) {
-                state.recordInput(.span(start: start, end: end))
+                try recordConversationInput(db, start: start, end: end, importID: rows[index]["import_id"] as? Int64, state: &state)
             }
             rows[index]["people"] = try objects(db, "SELECT p.id,p.name FROM person p JOIN conversation_person l ON l.person_id=p.id WHERE l.conversation_id=?", [id])
             rows[index]["topics"] = try objects(db, "SELECT t.id,t.title FROM thread t JOIN conversation_thread l ON l.thread_id=t.id WHERE l.conversation_id=?", [id])
@@ -736,8 +736,8 @@ struct AskTools {
                     let scope: String = row["scope"], key: String = row["scope_key"]
                     try recordSummaryEvidence(db, scope: scope, key: key, state: &state)
                 } else if kind == "item", let cid: Int64 = row["conversation_id"] {
-                    if let span = try Row.fetchOne(db, sql: "SELECT start_time,end_time FROM conversation WHERE id=?", arguments: [cid]) {
-                        state.recordInput(.span(start: span["start_time"], end: span["end_time"]))
+                    if let span = try Row.fetchOne(db, sql: "SELECT start_time,end_time,import_id FROM conversation WHERE id=?", arguments: [cid]) {
+                        try recordConversationInput(db, start: span["start_time"], end: span["end_time"], importID: span["import_id"], state: &state)
                     }
                 } else if kind == "person", let person: Int64 = row["id"] {
                     state.recordInput(.person(person))
@@ -777,11 +777,16 @@ struct AskTools {
     private func recordMadeFileInputs(_ db: Database, madeItemID: Int64, state: inout State) throws {
         for input in try AskContextInput.madeFileInputs(db, madeItemID: madeItemID) { state.recordInput(input) }
     }
+    private func recordConversationInput(_ db: Database, start: Int64, end: Int64, importID: Int64?, state: inout State) throws {
+        for input in try AskContextInput.conversation(db, start: start, end: end, importID: importID) {
+            state.recordInput(input)
+        }
+    }
     private func recordSummaryEvidence(_ db: Database, scope: String, key: String, state: inout State) throws {
         switch scope {
         case "conversation":
-            guard let id = Int64(key), let row = try Row.fetchOne(db, sql: "SELECT start_time,end_time FROM conversation WHERE id=?", arguments: [id]) else { return }
-            state.recordInput(.span(start: row["start_time"], end: row["end_time"]))
+            guard let id = Int64(key), let row = try Row.fetchOne(db, sql: "SELECT start_time,end_time,import_id FROM conversation WHERE id=?", arguments: [id]) else { return }
+            try recordConversationInput(db, start: row["start_time"], end: row["end_time"], importID: row["import_id"], state: &state)
         case "day", "week":
             let inputs = try Row.fetchAll(db, sql: """
                 SELECT i.segment_id,i.start_time,i.end_time
@@ -796,9 +801,9 @@ struct AskTools {
                 // Device and older rollups may have no job ledger. The existing day
                 // keys still identify the conversation spans their rollup represents.
                 for row in try Row.fetchAll(db, sql: """
-                    SELECT start_time,end_time FROM conversation WHERE day BETWEEN ? AND ? AND state!='merged'
+                    SELECT start_time,end_time,import_id FROM conversation WHERE day BETWEEN ? AND ? AND state!='merged'
                     """, arguments: [first, last]) {
-                    state.recordInput(.span(start: row["start_time"], end: row["end_time"]))
+                    try recordConversationInput(db, start: row["start_time"], end: row["end_time"], importID: row["import_id"], state: &state)
                 }
             }
         default: break

@@ -408,10 +408,19 @@ final class AskStore {
     static let removedAnswer = "This answer was removed because it used a conversation you deleted."
     static let interruptedByForget = "This answer was stopped because a conversation was deleted."
 
+    /// Scope bounds alone cannot distinguish a local conversation from an overlapping import.
+    /// Older exchanges have only those bounds; new exchanges have context keyed to the import's segments.
+    static let hasImportedScopeEvidence = """
+        EXISTS(SELECT 1 FROM main.ask_exchange_input i JOIN main.segment s ON s.id=i.segment_id
+          WHERE i.exchange_id=e.id AND i.kind='context' AND s.import_id IS NOT NULL
+            AND i.start_time=e.scope_start AND i.end_time=e.scope_end)
+        """
+
     /// `f` holds a forgotten capture range and `e` an Ask exchange. A segment-keyed
     /// source must match the recording; unkeyed inputs and conversation scopes use time.
     private static let usedForgottenRange = """
-        ((e.scope_start < f.end_time AND f.start_time < MAX(e.scope_end,e.scope_start+1))
+        ((e.scope_start < f.end_time AND f.start_time < MAX(e.scope_end,e.scope_start+1)
+          AND NOT \(hasImportedScopeEvidence))
           OR EXISTS(SELECT 1 FROM main.ask_exchange_source s WHERE s.exchange_id=e.id AND s.segment_id=f.segment_id
                      AND s.start_time<f.end_time AND f.start_time<MAX(s.end_time,s.start_time+1))
           OR EXISTS(SELECT 1 FROM main.ask_exchange_input i WHERE i.exchange_id=e.id

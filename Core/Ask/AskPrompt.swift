@@ -25,6 +25,14 @@ struct AskContextInput: Hashable {
         self.startTime = startTime; self.endTime = endTime; self.segmentID = segmentID
         self.personID = personID; self.topicID = topicID
     }
+    /// Preserve the import lane when recording a conversation's metadata rather than a
+    /// segment-keyed transcript line. Pendant conversations still use wall-clock spans.
+    static func conversation(_ db: Database, start: Int64, end: Int64, importID: Int64?) throws -> [Self] {
+        guard let importID else { return [.span(start: start, end: end)] }
+        return try Int64.fetchAll(db, sql: "SELECT id FROM segment WHERE import_id=? ORDER BY id", arguments: [importID])
+            .map { .span(start: start, end: end, segment: $0) }
+    }
+
     /// Available provenance of a made file: its citation anchors and copied input rows.
     static func madeFileInputs(_ db: Database, madeItemID: Int64) throws -> [AskContextInput] {
         var inputs: [AskContextInput] = []
@@ -189,7 +197,7 @@ struct AskPrompt {
             if hosted == nil {
                 switch scope {
                 case .everything: break
-                case .conversation(let start, let end): contextInputs.append(.span(start: start, end: end))
+                case .conversation: break // Record the lanes of the conversation rows actually carried below.
                 case .topic(let id): contextInputs.append(.topic(id))
                 case .person(let id): contextInputs.append(.person(id))
                 }
@@ -270,7 +278,12 @@ struct AskPrompt {
                 let scopeSQL = "SELECT id FROM conversation WHERE start_time=? AND end_time=?" + (hosted == nil ? "" : " AND state!='merged'")
                 let ids = try Int64.fetchAll(db, sql: scopeSQL, arguments: [start, end])
                 if hosted != nil { historyScopes.conversations.formUnion(ids) }
-                if hosted == nil, ids.isEmpty { screenHint = "" }
+                if hosted == nil {
+                    if ids.isEmpty { screenHint = "" }
+                    for row in try Row.fetchAll(db, sql: "SELECT import_id FROM conversation WHERE start_time=? AND end_time=?", arguments: [start, end]) {
+                        contextInputs += try AskContextInput.conversation(db, start: start, end: end, importID: row["import_id"])
+                    }
+                }
                 let summary = try hosted == nil ? String.fetchAll(db, sql: "SELECT body FROM summary WHERE scope='conversation' AND CAST(scope_key AS INTEGER) IN (SELECT id FROM conversation WHERE start_time=? AND end_time=?)", arguments: [start, end]).joined(separator: "\n") : ""
                 hint = "The owner is looking at conversation ids \(ids), span \(start)..\(end). \(summary)"
                 if try RuleProcessingIntervals.policy(db, start: start, end: end).isKeptPrivate { hint = "The owner is looking at a kept-private conversation."; screenHint = "" }
@@ -303,8 +316,13 @@ struct AskPrompt {
             if let person: Int64 = row["person_id"] { inputs.append(.person(person)) }
             if let topic: Int64 = row["topic_id"] { inputs.append(.topic(topic)) }
         }
-        if let row = try Row.fetchOne(db, sql: "SELECT scope_start,scope_end,scope_topic_id,scope_person_id FROM ask_exchange WHERE id=?", arguments: [exchangeID]) {
-            if let start: Int64 = row["scope_start"], let end: Int64 = row["scope_end"] { inputs.append(.span(start: start, end: end)) }
+        if let row = try Row.fetchOne(db, sql: """
+            SELECT scope_start,scope_end,scope_topic_id,scope_person_id,\(AskStore.hasImportedScopeEvidence) AS imported_scope
+            FROM ask_exchange e WHERE e.id=?
+            """, arguments: [exchangeID]) {
+            if !(row["imported_scope"] as Bool), let start: Int64 = row["scope_start"], let end: Int64 = row["scope_end"] {
+                inputs.append(.span(start: start, end: end))
+            }
             if let topic: Int64 = row["scope_topic_id"] { inputs.append(.topic(topic)) }
             if let person: Int64 = row["scope_person_id"] { inputs.append(.person(person)) }
         }

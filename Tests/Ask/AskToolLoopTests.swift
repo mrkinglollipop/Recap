@@ -144,6 +144,49 @@ final class AskToolLoopTests: XCTestCase {
         XCTAssertFalse(prompt.input.contains("Secret action title"), "Waiting action text is not replayed")
     }
 
+    func testImportEvidenceAndFilesSurviveOverlappingLocalForget() async throws {
+        let start = MadeFixture.t1, end = start + 5_000
+        let read: [String: Any] = ["what": "conversation", "id": "3", "parts": ["summary"], "page": ""]
+        let list: [String: Any] = ["what": "conversations", "query": "Pasted site notes", "from": "", "to": "",
+                                   "person_id": "", "topic_id": "", "collection_id": "", "place_id": "", "page": ""]
+        let search: [String: Any] = ["query": "Pasted site notes", "from": "", "to": "", "page": "", "kinds": ["summary"]]
+        let cases: [(String, [String: Any], AskStore.Scope)] = [
+            ("read", read, .everything), ("list", list, .everything), ("search", search, .everything),
+            ("read", read, .conversation(start: start + 1, end: end - 1))
+        ]
+        for (tool, args, scope) in cases {
+            let f = try AskToolFixture()
+            try f.write { db in
+                try db.execute(sql: "UPDATE conversation SET start_time=?,end_time=? WHERE id=3", arguments: [start + 1, end - 1])
+                try db.execute(sql: "UPDATE segment SET start_time=?,end_time=? WHERE id=3", arguments: [Double(start) / 1000, Double(end) / 1000])
+            }
+            let http = AskFakeHTTP([
+                AskToolFixture.response(calls: [AskToolFixture.function(tool, args)]),
+                AskToolFixture.response(text: "Imported answer"),
+                AskToolFixture.response(text: "Imported follow-up")
+            ])
+            let service = f.service(http)
+            let exchange = try service.start(question: "What did the import say?", scope: scope, label: "")
+            guard case .answered = await service.run(exchange, question: "What did the import say?", scope: scope) else {
+                return XCTFail("Expected answer from \(tool)")
+            }
+            let followUp = try service.start(question: "Anything else?", scope: .everything, label: "", threadID: exchange.threadID)
+            guard case .answered = await service.run(followUp, question: "Anything else?", scope: .everything) else {
+                return XCTFail("Expected follow-up from \(tool)")
+            }
+            let file = try f.write { db in
+                let file = try f.asks.addMadeItem(db, exchangeID: exchange.id, exchangeUID: exchange.uid, kind: .document,
+                                                 title: "Imported file", spec: "{}", specVersion: 2, sources: [])
+                let range = ForgottenHull(id: 1, segmentID: 1, segmentUID: "seg-one", start: start, end: end,
+                                           chosenStart: start, chosenEnd: end)
+                try AskStore.redactForForget(db, ranges: [range], at: end)
+                return file
+            }
+            XCTAssertEqual(try f.asks.exchanges(threadID: exchange.threadID).map(\.answer), ["Imported answer", "Imported follow-up"], tool)
+            XCTAssertNotNil(try f.asks.madeItem(uid: file), tool)
+        }
+    }
+
     func testDeviceAskRecordsUncitedToolInputs() async throws {
         struct UncitedDevice: AskDeviceEngine {
             func respond(request: AskWireRequest, tools: [ProviderToolDefinition], call: @escaping @Sendable (ProviderToolCall) async throws -> String) async throws -> String {
