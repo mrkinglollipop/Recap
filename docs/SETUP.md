@@ -552,7 +552,7 @@ These steps replace the server's data from a backup. Run them as root on the ser
 
 On a new server, prepare it before step 1: run steps 3.4–3.8 to clone the code, make the folders and build the image, but skip making new keys and starting the service. Put your saved `/etc/recap/recap.env` (with `RECAP_RELEASE` set to the commit you built) and `/etc/recap/secrets` back with the owners and modes from steps 3.6–3.8, copy your backup files into `/var/backups/recap`, and do step 3.9. If you already started the service in step 3.8, stop it before step 1.
 
-1. Stop the service and any voice worker the way the update steps below do (skip this on a new server). Continue only after a clean stop (exit code `0`, not `137`).
+1. Stop the service and any voice worker the way the update steps above do (skip this on a new server). Continue only after a clean stop (exit code `0`, not `137`).
 
 2. Save deletion records from the still-present live database, so accounts deleted after the backup stay deleted (on a new server, copy the newest `deletions-DATE.json` from your backup copy to this path instead):
 
