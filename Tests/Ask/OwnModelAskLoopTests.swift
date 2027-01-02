@@ -124,6 +124,8 @@ import GRDB
         XCTAssertEqual(row.sources.count, 1)
         XCTAssertEqual(row.sources.first?.quote, text)
         XCTAssertEqual(row.sources.first?.segmentID, 1)
+        XCTAssertEqual(try fixture.count("SELECT count(*) FROM ask_exchange_input WHERE exchange_id=? AND kind='context' AND segment_id=1", [exchange.id]), 1,
+                       "Own-model Ask records its tool input as context")
     }
 
     func testTextualReadCallOnLengthStillRunsTheReaderAndAnswers() async throws {

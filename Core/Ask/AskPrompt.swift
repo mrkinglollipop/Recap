@@ -1,6 +1,48 @@
 import Foundation
 import GRDB
 
+/// A known input carried by a personal, on-device or own-model Ask request, stored as ask_exchange_input context.
+struct AskContextInput: Hashable {
+    let startTime: Int64?
+    let endTime: Int64?
+    let segmentID: Int64?
+    let personID: Int64?
+    let topicID: Int64?
+
+    static func span(start: Int64, end: Int64, segment: Int64? = nil) -> Self {
+        .init(startTime: start, endTime: end, segmentID: segment, personID: nil, topicID: nil)
+    }
+    static func person(_ id: Int64) -> Self {
+        .init(startTime: nil, endTime: nil, segmentID: nil, personID: id, topicID: nil)
+    }
+    static func topic(_ id: Int64) -> Self {
+        .init(startTime: nil, endTime: nil, segmentID: nil, personID: nil, topicID: id)
+    }
+    init(anchor: AskStore.Anchor) {
+        self = .span(start: anchor.startTime, end: anchor.endTime, segment: anchor.segmentID)
+    }
+    init(startTime: Int64?, endTime: Int64?, segmentID: Int64?, personID: Int64?, topicID: Int64?) {
+        self.startTime = startTime; self.endTime = endTime; self.segmentID = segmentID
+        self.personID = personID; self.topicID = topicID
+    }
+    /// Available provenance of a made file: its citation anchors and copied input rows.
+    static func madeFileInputs(_ db: Database, madeItemID: Int64) throws -> [AskContextInput] {
+        var inputs: [AskContextInput] = []
+        for row in try Row.fetchAll(db, sql: "SELECT segment_id,start_time,end_time FROM made_item_source WHERE made_item_id=? ORDER BY start_time,end_time,segment_id,ref", arguments: [madeItemID]) {
+            inputs.append(.span(start: row["start_time"], end: row["end_time"], segment: row["segment_id"]))
+        }
+        for row in try Row.fetchAll(db, sql: "SELECT start_time,end_time,segment_id,person_id,topic_id FROM made_item_input WHERE made_item_id=? ORDER BY rowid", arguments: [madeItemID]) {
+            if let start: Int64 = row["start_time"], let end: Int64 = row["end_time"] {
+                let segment: Int64? = row["segment_id"]
+                inputs.append(.span(start: start, end: end, segment: segment))
+            }
+            if let person: Int64 = row["person_id"] { inputs.append(.person(person)) }
+            if let topic: Int64 = row["topic_id"] { inputs.append(.topic(topic)) }
+        }
+        return inputs
+    }
+}
+
 struct AskPrompt {
     let database: RecapDatabase
     private static let naming = "Write \"you\" for the owner, use people's names as given, and do not guess how people are related."
@@ -70,6 +112,14 @@ struct AskPrompt {
                          ownModelSelection: ownModelSelection).request
     }
 
+    /// The personal request plus the inputs it carried, so the exchange can record them with its final write.
+    func personalRequest(question: String, scope: AskStore.Scope, threadID: Int64?, excluding exchangeID: Int64? = nil,
+                         model: String = "x-ai/grok-4.7", screenHint: String = "", timeZone: TimeZone = .autoupdatingCurrent,
+                         ownModelSelection: UUID? = nil) throws -> HostedAskRequest {
+        try buildRequest(question: question, scope: scope, threadID: threadID, excluding: exchangeID, model: model,
+                         screenHint: screenHint, timeZone: timeZone, hostedAfter: nil, ownModelSelection: ownModelSelection)
+    }
+
     /// The hosted request plus every prior answer source it includes, so the loop can recheck them before sending.
     func hostedRequest(question: String, scope: AskStore.Scope, threadID: Int64?, excluding exchangeID: Int64? = nil,
                        model: String = "x-ai/grok-4.7", screenHint: String = "", timeZone: TimeZone = .autoupdatingCurrent,
@@ -135,6 +185,15 @@ struct AskPrompt {
             var attachments: [AskAttachment] = []
             var historySources: [AskStore.Anchor] = []
             var historyScopes = HostedAskScopes()
+            var contextInputs: [AskContextInput] = []
+            if hosted == nil {
+                switch scope {
+                case .everything: break
+                case .conversation(let start, let end): contextInputs.append(.span(start: start, end: end))
+                case .topic(let id): contextInputs.append(.topic(id))
+                case .person(let id): contextInputs.append(.person(id))
+                }
+            }
             let store = AskStore(database: database)
             if let threadID {
                 // A personal endpoint can see follow-ups only for its own selection. Changing
@@ -179,17 +238,26 @@ struct AskPrompt {
                             historyScopes.formUnion(evidence.scopes)
                         }
                     } else {
-                        history += "\nOwner: \(questionText)\nAssistant: \(answerText)\n"
-                        for action in try AskAction.fetchAll(db, sql: "SELECT * FROM ask_action WHERE exchange_id=? ORDER BY rowid", arguments: [row["id"] as Int64]) {
-                            history += "\n\(action.kind) '\(action.title)': \(action.state)" + (action.detail.isEmpty ? "" : " · " + action.detail) + "\n"
+                        let pending = try AskStore.awaitingForget(db, exchangeID: id)
+                        let notice = (row["hosted"] as Int64) == 0
+                            && (answerText == AskStore.removedAnswer || answerText == AskStore.interruptedByForget)
+                        history += "\nOwner: \(questionText)\n"
+                        if !pending && !notice {
+                            history += "Assistant: \(answerText)\n"
+                            for action in try AskAction.fetchAll(db, sql: "SELECT * FROM ask_action WHERE exchange_id=? ORDER BY rowid", arguments: [row["id"] as Int64]) {
+                                history += "\n\(action.kind) '\(action.title)': \(action.state)" + (action.detail.isEmpty ? "" : " · " + action.detail) + "\n"
+                            }
+                            contextInputs.append(contentsOf: try Self.inheritedInputs(db, exchangeID: id))
                         }
                     }
                 }
-                let filesSQL = "SELECT m.uid,m.title,m.kind,e.id AS owner_id FROM made_item m JOIN ask_exchange e ON e.id=m.exchange_id WHERE e.thread_id=? AND m.retained_until IS NULL"
+                let filesSQL = "SELECT m.id AS item_id,m.uid,m.title,m.kind,e.id AS owner_id FROM made_item m JOIN ask_exchange e ON e.id=m.exchange_id WHERE e.thread_id=? AND m.retained_until IS NULL"
+                    + (hosted == nil ? " AND \(AskStore.madeAvailableDuringForget)" : "")
                     + routeFilter + " ORDER BY m.created_at,m.id"
                 for row in try hosted == nil ? Row.fetchAll(db, sql: filesSQL, arguments: historyArguments) : [] {
                     if ownModelSelection != nil, !included.contains(row["owner_id"]) { continue }
                     history += "\nFile: \(row["uid"] as String) · \(row["title"] as String) · \(row["kind"] as String)"
+                    contextInputs.append(contentsOf: try AskContextInput.madeFileInputs(db, madeItemID: row["item_id"]))
                 }
             }
             var hint: String
@@ -202,6 +270,7 @@ struct AskPrompt {
                 let scopeSQL = "SELECT id FROM conversation WHERE start_time=? AND end_time=?" + (hosted == nil ? "" : " AND state!='merged'")
                 let ids = try Int64.fetchAll(db, sql: scopeSQL, arguments: [start, end])
                 if hosted != nil { historyScopes.conversations.formUnion(ids) }
+                if hosted == nil, ids.isEmpty { screenHint = "" }
                 let summary = try hosted == nil ? String.fetchAll(db, sql: "SELECT body FROM summary WHERE scope='conversation' AND CAST(scope_key AS INTEGER) IN (SELECT id FROM conversation WHERE start_time=? AND end_time=?)", arguments: [start, end]).joined(separator: "\n") : ""
                 hint = "The owner is looking at conversation ids \(ids), span \(start)..\(end). \(summary)"
                 if try RuleProcessingIntervals.policy(db, start: start, end: end).isKeptPrivate { hint = "The owner is looking at a kept-private conversation."; screenHint = "" }
@@ -215,8 +284,31 @@ struct AskPrompt {
             }
             let request = AskWireRequest(model: model, instructions: Self.instructions + "\nTime zone: \(timeZone.identifier)" + databaseSection,
                                          input: "Current date and time: \(Date().formatted(.iso8601))\nScreen hint: \(hint) \(screenHint)\nTHREAD:\n\(history)\nOwner: \(question)", attachments: attachments)
-            return .init(request: request, historySources: historySources, historyScopes: historyScopes)
+            return .init(request: request, historySources: historySources, historyScopes: historyScopes, contextInputs: contextInputs)
         }
+    }
+
+    /// What a replayed personal history exchange carried. Old exchanges contribute only rows that exist:
+    /// their citations, recorded inputs and scope, never guessed tool evidence.
+    private static func inheritedInputs(_ db: Database, exchangeID: Int64) throws -> [AskContextInput] {
+        var inputs: [AskContextInput] = []
+        for row in try Row.fetchAll(db, sql: "SELECT segment_id,start_time,end_time FROM ask_exchange_source WHERE exchange_id=? ORDER BY start_time,end_time,segment_id,ref", arguments: [exchangeID]) {
+            inputs.append(.span(start: row["start_time"], end: row["end_time"], segment: row["segment_id"]))
+        }
+        for row in try Row.fetchAll(db, sql: "SELECT start_time,end_time,segment_id,person_id,topic_id FROM ask_exchange_input WHERE exchange_id=? ORDER BY rowid", arguments: [exchangeID]) {
+            if let start: Int64 = row["start_time"], let end: Int64 = row["end_time"] {
+                let segment: Int64? = row["segment_id"]
+                inputs.append(.span(start: start, end: end, segment: segment))
+            }
+            if let person: Int64 = row["person_id"] { inputs.append(.person(person)) }
+            if let topic: Int64 = row["topic_id"] { inputs.append(.topic(topic)) }
+        }
+        if let row = try Row.fetchOne(db, sql: "SELECT scope_start,scope_end,scope_topic_id,scope_person_id FROM ask_exchange WHERE id=?", arguments: [exchangeID]) {
+            if let start: Int64 = row["scope_start"], let end: Int64 = row["scope_end"] { inputs.append(.span(start: start, end: end)) }
+            if let topic: Int64 = row["scope_topic_id"] { inputs.append(.topic(topic)) }
+            if let person: Int64 = row["scope_person_id"] { inputs.append(.person(person)) }
+        }
+        return inputs
     }
 
     private static func isPrivateHistory(_ db: Database, row: Row, kept: AskKeptPrivate) throws -> Bool {
@@ -244,6 +336,7 @@ struct HostedAskRequest {
     var historySources: [AskStore.Anchor] = []
     var historyScopes = HostedAskScopes()
     var hadAttachments = false
+    var contextInputs: [AskContextInput] = []
 }
 
 struct HostedAskScopes: Codable {

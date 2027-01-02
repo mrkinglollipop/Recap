@@ -11,8 +11,15 @@ struct AskTools {
         var refs: [String: AskStore.Anchor] = [:]
         var hostedConversations: Set<Int64> = []
         var hostedSummaryRuns: Set<Int64> = []
+        /// Known personal inputs: tool refs, summaries and entity scopes the model was shown.
+        var contextInputs: [AskContextInput] = []
+        private var inputKeys = Set<AskContextInput>()
         private var numbers: [AnchorKey: String] = [:]
         fileprivate var pages: [String: (tool: String, arguments: String, output: String)] = [:]
+        mutating func recordInput(_ input: AskContextInput) {
+            if let start = input.startTime, let end = input.endTime, start > end { return }
+            if inputKeys.insert(input).inserted { contextInputs.append(input) }
+        }
         mutating func reference(_ anchor: AskStore.Anchor) -> String {
             let key = AnchorKey(anchor)
             if let existing = numbers[key] { return existing }
@@ -252,7 +259,7 @@ struct AskTools {
                 }
                 switch call.name {
                 case "search": return try search(db, args, &state, semanticResults: semanticResults)
-                case "list": return try list(db, args)
+                case "list": return try list(db, args, &state)
                 case "read": return try read(db, args, &state)
                 default: return ["error": "Unknown tool"]
                 }
@@ -518,6 +525,9 @@ struct AskTools {
             // doesn't, nor one retired into it. The row's own id is checked: SQLite matches "2.0" or " 2 " to row 2.
             guard let conversation = try objects(db, "SELECT *,NOT \(ConversationOperations.shownSQL) AS hidden FROM conversation c WHERE c.id=?", [id]).first,
                   let conversationID = conversation["id"] as? Int64, try !AskKeptPrivate(db).conversationIDs.contains(conversationID) else { return ["error": "Conversation not found"] }
+            if let start = conversation["start_time"] as? Int64, let end = conversation["end_time"] as? Int64 {
+                state.recordInput(.span(start: start, end: end))
+            }
             let parts = args["parts"] as! [String]; var output: [String: Any] = ["conversation": conversation]
             if parts.isEmpty || parts.contains("transcript") { output["lines"] = try transcript(db, conversation: conversationID, state: &state) }
             if parts.isEmpty || parts.contains("summary") { output["summary"] = try objects(db, "SELECT body FROM summary WHERE scope='conversation' AND scope_key=?", [String(conversationID)]) }
@@ -530,19 +540,24 @@ struct AskTools {
             // id is checked: SQLite matches "2.0" or " 2 " to row 2.
             if !person, try RuleProcessingIntervals.topicIsPrivate(db, id: entityID) { return ["error": "Not found"] }
             if person, let personID = Int64(id) {
+                state.recordInput(.person(personID))
                 let details = try profile(db, person: personID, state: &state)
                 return [what: entity, "profile": details,
-                        "conversations": try conversations(db, whereSQL: "c.id IN (SELECT conversation_id FROM \(link) WHERE \(column)=? UNION SELECT conversation_id FROM item WHERE \(column)=?)", arguments: [id, id]), "items": try items(db, condition: "i.\(column)=?", id: id, state: &state)]
+                        "conversations": try conversations(db, whereSQL: "c.id IN (SELECT conversation_id FROM \(link) WHERE \(column)=? UNION SELECT conversation_id FROM item WHERE \(column)=?)", arguments: [id, id], state: &state), "items": try items(db, condition: "i.\(column)=?", id: id, state: &state)]
             }
-            return [what: entity,"conversations": try conversations(db, whereSQL: "c.id IN (SELECT conversation_id FROM \(link) WHERE \(column)=? UNION SELECT conversation_id FROM item WHERE \(column)=?)", arguments: [id, id]), "items": try items(db, condition: "i.\(column)=?", id: id, state: &state)]
+            if let entityID = Int64(id) { state.recordInput(.topic(entityID)) }
+            return [what: entity,"conversations": try conversations(db, whereSQL: "c.id IN (SELECT conversation_id FROM \(link) WHERE \(column)=? UNION SELECT conversation_id FROM item WHERE \(column)=?)", arguments: [id, id], state: &state), "items": try items(db, condition: "i.\(column)=?", id: id, state: &state)]
         case "place":
             // R36: names and times only; coordinates never reach the model.
-            return ["place": try objects(db, "SELECT p.id,\(PlaceStore.displayNameSQL) AS name,p.created_at FROM place p WHERE p.id=?", [id]), "conversations": try conversations(db, whereSQL: "c.place_id=?", arguments: [id]), "visits": try objects(db, "SELECT arrival,departure FROM place_visit WHERE place_id=? ORDER BY COALESCE(arrival,departure) DESC", [id])]
+            return ["place": try objects(db, "SELECT p.id,\(PlaceStore.displayNameSQL) AS name,p.created_at FROM place p WHERE p.id=?", [id]), "conversations": try conversations(db, whereSQL: "c.place_id=?", arguments: [id], state: &state), "visits": try objects(db, "SELECT arrival,departure FROM place_visit WHERE place_id=? ORDER BY COALESCE(arrival,departure) DESC", [id])]
         case "day":
             // ASK-6: a day line built from a kept-private conversation is left out with it.
             var dayLine: [[String: Any]] = []
-            if try !AskKeptPrivate(db).rollupKeys.contains(id) { dayLine = try objects(db, "SELECT body FROM summary WHERE scope='day' AND scope_key=?", [id]) }
-            return ["day_line": dayLine, "conversations": try conversations(db, whereSQL: "c.day=?", arguments: [id])]
+            if try !AskKeptPrivate(db).rollupKeys.contains(id) {
+                dayLine = try objects(db, "SELECT body FROM summary WHERE scope='day' AND scope_key=?", [id])
+                if !dayLine.isEmpty { try recordSummaryEvidence(db, scope: "day", key: id, state: &state) }
+            }
+            return ["day_line": dayLine, "conversations": try conversations(db, whereSQL: "c.day=?", arguments: [id], state: &state)]
         case "import":
             let kept = try AskKeptPrivate(db)
             if let cid = try Int64.fetchOne(db, sql: "SELECT c.id FROM conversation c JOIN outside_import i ON i.id=c.import_id WHERE i.uid=? AND c.state!='merged'", arguments: [id]) {
@@ -555,15 +570,16 @@ struct AskTools {
             }
             return ["import": try objects(db, "SELECT * FROM outside_import WHERE uid=?", [id]), "lines": lines.map { line(.init(segmentID: $0["segment_id"], startTime: Int64((($0["start_time"] as Double) * 1000).rounded()), endTime: Int64((($0["end_time"] as Double) * 1000).rounded()), quote: $0["text"]), state: &state) }]
         case "file":
-            guard let row = try Row.fetchOne(db, sql: "SELECT * FROM made_item WHERE uid=? AND retained_until IS NULL", arguments: [id]),
+            guard let row = try Row.fetchOne(db, sql: "SELECT m.* FROM made_item m WHERE m.uid=? AND m.retained_until IS NULL AND \(AskStore.madeAvailableDuringForget)", arguments: [id]),
                   try !fileIsPrivate(db, id: row["id"], kept: try AskKeptPrivate(db)) else { return ["error": "File not found"] }
+            if let itemID: Int64 = row["id"] { try recordMadeFileInputs(db, madeItemID: itemID, state: &state) }
             let bytes: Data? = row["content"]
             return ["uid": id, "title": row["title"] as String, "kind": row["kind"] as String, "format": row["format"] as String,
                     "content": bytes.flatMap { $0.contains(0) ? nil : String(data: $0, encoding: .utf8) } ?? (bytes.map { "<binary \($0.count) bytes; \(row["format"] as String)>" } ?? (row["spec"] as String))]
         default: return ["error": "Unknown read kind"]
         }
     }
-    private func conversations(_ db: Database, whereSQL: String = "1", arguments: StatementArguments = []) throws -> [[String: Any]] {
+    private func conversations(_ db: Database, whereSQL: String = "1", arguments: StatementArguments = [], matching query: String = "", state: inout State) throws -> [[String: Any]] {
         var rows = try objects(db, """
             SELECT c.id,c.start_time AS start,c.end_time AS end,c.day,c.import_id,
               COALESCE(json_extract(s.body,'$.title'),'') AS title,COALESCE(json_extract(s.body,'$.gist'),'') AS gist,\(PlaceStore.displayNameSQL) AS place,
@@ -576,6 +592,11 @@ struct AskTools {
         let keptTopics = try rows.isEmpty ? Set<Int64>() : AskKeptPrivate(db).topicIDs
         for index in rows.indices {
             let id = rows[index]["id"] as! Int64
+            let start = rows[index]["start"] as! Int64, end = rows[index]["end"] as! Int64
+            let title = rows[index]["title"] as? String ?? "", gist = rows[index]["gist"] as? String ?? ""
+            if query.isEmpty || (title + " " + gist).localizedCaseInsensitiveContains(query) {
+                state.recordInput(.span(start: start, end: end))
+            }
             rows[index]["people"] = try objects(db, "SELECT p.id,p.name FROM person p JOIN conversation_person l ON l.person_id=p.id WHERE l.conversation_id=?", [id])
             rows[index]["topics"] = try objects(db, "SELECT t.id,t.title FROM thread t JOIN conversation_thread l ON l.thread_id=t.id WHERE l.conversation_id=?", [id])
                 .filter { !keptTopics.contains($0["id"] as? Int64 ?? -1) }
@@ -584,7 +605,7 @@ struct AskTools {
         }
         return rows
     }
-    private func list(_ db: Database, _ args: [String: Any]) throws -> [String: Any] {
+    private func list(_ db: Database, _ args: [String: Any], _ state: inout State) throws -> [String: Any] {
         let what = args["what"] as! String, q = args["query"] as! String
         var rows: [[String: Any]]
         // ASK-6: kept-private conversations are not listed or counted, and neither are topics linked to them or day
@@ -596,7 +617,7 @@ struct AskTools {
             for (filter, condition) in [("from", "c.day>=?"), ("to", "c.day<=?"), ("person_id", "c.id IN (SELECT conversation_id FROM conversation_person WHERE person_id=?)"), ("topic_id", "c.id IN (SELECT conversation_id FROM conversation_thread WHERE thread_id=?)"), ("collection_id", "c.id IN (SELECT conversation_id FROM (\(CollectionsStore.membershipSQL)) WHERE collection_id=?)"), ("place_id", "c.place_id=?")] {
                 if let value = args[filter] as? String, !value.isEmpty { conditions.append(condition); values.append(value) }
             }
-            rows = try conversations(db, whereSQL: conditions.isEmpty ? "1" : conditions.joined(separator: " AND "), arguments: StatementArguments(values))
+            rows = try conversations(db, whereSQL: conditions.isEmpty ? "1" : conditions.joined(separator: " AND "), arguments: StatementArguments(values), matching: q, state: &state)
         case "people": rows = try objects(db, "SELECT p.id,p.name,COUNT(c.id) AS conversations,MIN(c.start_time) AS first_seen,MAX(c.end_time) AS last_seen FROM person p LEFT JOIN conversation_person l ON l.person_id=p.id LEFT JOIN conversation c ON c.id=l.conversation_id AND \(ConversationOperations.shownSQL) AND NOT \(privateSQL) GROUP BY p.id ORDER BY last_seen DESC,p.id DESC")
         case "topics":
             rows = try objects(db, "SELECT t.id,t.title,COUNT(c.id) AS conversations,MAX(c.end_time) AS last_seen FROM thread t LEFT JOIN conversation_thread l ON l.thread_id=t.id LEFT JOIN conversation c ON c.id=l.conversation_id AND \(ConversationOperations.shownSQL) GROUP BY t.id ORDER BY last_seen DESC,t.id DESC")
@@ -608,9 +629,9 @@ struct AskTools {
             for i in rows.indices where kept.rollupKeys.contains(rows[i]["date"] as? String ?? "") { rows[i]["has_day_line"] = Int64(0) }
         case "imports": rows = try objects(db, "SELECT i.uid,COALESCE((SELECT json_extract(su.body,'$.title') FROM summary su JOIN conversation c ON su.scope='conversation' AND su.scope_key=CAST(c.id AS TEXT) WHERE c.import_id=i.id),'') AS title,i.kind,i.created_at AS imported_at,i.time_known,(SELECT COUNT(*) FROM transcript_chunk t JOIN segment s ON s.id=t.segment_id WHERE s.import_id=i.id) AS line_count FROM outside_import i WHERE NOT EXISTS(SELECT 1 FROM conversation c WHERE c.import_id=i.id AND \(privateSQL)) ORDER BY i.created_at DESC,i.id DESC")
         case "files":
-            rows = try Row.fetchAll(db, sql: "SELECT id,uid,title,kind,format,created_at,exchange_id FROM made_item WHERE retained_until IS NULL ORDER BY created_at DESC,id DESC")
+            rows = try Row.fetchAll(db, sql: "SELECT m.id,m.uid,m.title,m.kind,m.format,m.created_at,m.exchange_id FROM made_item m WHERE m.retained_until IS NULL AND \(AskStore.madeAvailableDuringForget) ORDER BY m.created_at DESC,m.id DESC")
                 .filter { row in try !fileIsPrivate(db, id: row["id"], kept: kept) }
-                .map { row in Dictionary(uniqueKeysWithValues: zip(row.columnNames, row.databaseValues.map(Self.value)).filter { $0.0 != "id" }) }
+                .map { row in Dictionary(uniqueKeysWithValues: zip(row.columnNames, row.databaseValues.map(Self.value))) }
         default: return ["error": "Unknown list kind"]
         }
         rows = rows.filter { row in
@@ -627,6 +648,15 @@ struct AskTools {
                 let day = String((row["date"] as? String ?? row["created_at"] as? String ?? row["imported_at"] as? String ?? row["last_seen"] as? String ?? "").prefix(10))
                 let from = args["from"] as! String, to = args["to"] as! String
                 return (from.isEmpty || day >= from) && (to.isEmpty || day <= to)
+            }
+        }
+        if what == "people" {
+            for row in rows { if let id = row["id"] as? Int64 { state.recordInput(.person(id)) } }
+        } else if what == "topics" {
+            for row in rows { if let id = row["id"] as? Int64 { state.recordInput(.topic(id)) } }
+        } else if what == "files" {
+            for index in rows.indices {
+                if let id = rows[index].removeValue(forKey: "id") as? Int64 { try recordMadeFileInputs(db, madeItemID: id, state: &state) }
             }
         }
         return [what: rows]
@@ -692,8 +722,8 @@ struct AskTools {
                 }
             }
         }
-        for (kind, table, field, id) in [("summary", "summary", "body", "id"), ("item", "item", "text", "id"), ("person", "person", "name", "id"), ("topic", "thread", "title", "id"), ("place", "place", "COALESCE(NULLIF(trim(name),''),map_name)", "id"), ("file", "made_item", "title || ' ' || spec", "uid")] where kinds.isEmpty || kinds.contains(kind) {
-            for row in try Row.fetchAll(db, sql: "SELECT *,\(field) AS matched FROM \(table) WHERE \(kind == "file" ? "retained_until IS NULL AND " : "")instr(lower(\(field)),lower(?))>0 ORDER BY \(id) DESC", arguments: [query]) {
+        for (kind, table, field, id) in [("summary", "summary", "body", "id"), ("item", "item", "text", "id"), ("person", "person", "name", "id"), ("topic", "thread", "title", "id"), ("place", "place", "COALESCE(NULLIF(trim(name),''),map_name)", "id"), ("file", "made_item m", "m.title || ' ' || m.spec", "uid")] where kinds.isEmpty || kinds.contains(kind) {
+            for row in try Row.fetchAll(db, sql: "SELECT *,\(field) AS matched FROM \(table) WHERE \(kind == "file" ? "m.retained_until IS NULL AND \(AskStore.madeAvailableDuringForget) AND " : "")instr(lower(\(field)),lower(?))>0 ORDER BY \(id) DESC", arguments: [query]) {
                 if try keptPrivate(db, kind: kind, row: row, kept: kept) { continue }
                 var result: [String: Any] = ["kind": kind, "id": Self.value(row[id]), "snippet": row["matched"] as String, "conversation_id": NSNull(), "time": "", "ref": ""]
                 if kind == "item" { result["conversation_id"] = Self.value(row["conversation_id"]) }
@@ -702,6 +732,20 @@ struct AskTools {
                 if kind == "file" { result["time"] = date(row["created_at"]) }
                 let day = String((result["time"] as! String).prefix(10)), from = args["from"] as! String, to = args["to"] as! String
                 if (!from.isEmpty || !to.isEmpty) && (day.isEmpty || (!from.isEmpty && day < from) || (!to.isEmpty && day > to)) { continue }
+                if kind == "summary" {
+                    let scope: String = row["scope"], key: String = row["scope_key"]
+                    try recordSummaryEvidence(db, scope: scope, key: key, state: &state)
+                } else if kind == "item", let cid: Int64 = row["conversation_id"] {
+                    if let span = try Row.fetchOne(db, sql: "SELECT start_time,end_time FROM conversation WHERE id=?", arguments: [cid]) {
+                        state.recordInput(.span(start: span["start_time"], end: span["end_time"]))
+                    }
+                } else if kind == "person", let person: Int64 = row["id"] {
+                    state.recordInput(.person(person))
+                } else if kind == "topic", let topic: Int64 = row["id"] {
+                    state.recordInput(.topic(topic))
+                } else if kind == "file", let itemID: Int64 = row["id"] {
+                    try recordMadeFileInputs(db, madeItemID: itemID, state: &state)
+                }
                 hits.append(result)
             }
         }
@@ -728,6 +772,36 @@ struct AskTools {
         case "topic": return kept.topicIDs.contains(row["id"] as Int64)
         case "file": return try fileIsPrivate(db, id: row["id"], kept: kept)
         default: return false
+        }
+    }
+    private func recordMadeFileInputs(_ db: Database, madeItemID: Int64, state: inout State) throws {
+        for input in try AskContextInput.madeFileInputs(db, madeItemID: madeItemID) { state.recordInput(input) }
+    }
+    private func recordSummaryEvidence(_ db: Database, scope: String, key: String, state: inout State) throws {
+        switch scope {
+        case "conversation":
+            guard let id = Int64(key), let row = try Row.fetchOne(db, sql: "SELECT start_time,end_time FROM conversation WHERE id=?", arguments: [id]) else { return }
+            state.recordInput(.span(start: row["start_time"], end: row["end_time"]))
+        case "day", "week":
+            let inputs = try Row.fetchAll(db, sql: """
+                SELECT i.segment_id,i.start_time,i.end_time
+                FROM summary s JOIN run r ON r.id=s.run_id JOIN job_input i ON i.job_id=r.job_id
+                WHERE s.scope=? AND s.scope_key=? AND i.start_time IS NOT NULL
+                """, arguments: [scope, key])
+            if !inputs.isEmpty {
+                for row in inputs {
+                    state.recordInput(.span(start: row["start_time"], end: row["end_time"], segment: row["segment_id"]))
+                }
+            } else if let days = RollupScopes.days(of: key, timeZone: timeZone), let first = days.first, let last = days.last {
+                // Device and older rollups may have no job ledger. The existing day
+                // keys still identify the conversation spans their rollup represents.
+                for row in try Row.fetchAll(db, sql: """
+                    SELECT start_time,end_time FROM conversation WHERE day BETWEEN ? AND ? AND state!='merged'
+                    """, arguments: [first, last]) {
+                    state.recordInput(.span(start: row["start_time"], end: row["end_time"]))
+                }
+            }
+        default: break
         }
     }
     /// ASK-6: a made file (`made_item`) that cites a kept-private line is kept private with it.

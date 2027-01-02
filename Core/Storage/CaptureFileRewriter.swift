@@ -375,14 +375,36 @@ final class CaptureFileRewriter {
         try setState("removed", ids: ids)
     }
     private func setState(_ state: String, ids: [Int64]) throws {
-        try database.queue.write { try Self.setState(state, ids: ids, in: $0) }
+        let purgedMadeItems = try database.queue.write { try Self.setState(state, ids: ids, in: $0) }
+        if purgedMadeItems {
+            MadeSweep.purge(root: root, temporaryDirectory: FileManager.default.temporaryDirectory, database: database)
+        }
     }
-    private static func setState(_ state: String, ids: [Int64], in db: Database) throws {
-        guard !ids.isEmpty else { return }
+    @discardableResult
+    private static func setState(_ state: String, ids: [Int64], in db: Database) throws -> Bool {
+        guard !ids.isEmpty else { return false }
+        var purgedMadeItems = false
         let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
         var arguments: StatementArguments = [state]; arguments += StatementArguments(ids)
+        if state == "removed" {
+            let connectorHulls = try Row.fetchAll(db, sql: """
+                SELECT f.id,f.segment_id,s.uid,f.start_time,f.end_time,f.chosen_start,f.chosen_end
+                FROM forgotten_range f JOIN segment s ON s.id=f.segment_id
+                WHERE f.id IN (\(placeholders)) AND f.connector_source_sha256 IS NOT NULL
+                """, arguments: StatementArguments(ids)).map(ForgetSteps.hull)
+            if !connectorHulls.isEmpty {
+                RecapDatabase.checkpointAfterCommit(db)
+                let made = try AskStore.redactForForget(db, ranges: connectorHulls,
+                                                       at: Int64(Date().timeIntervalSince1970 * 1000))
+                if !made.isEmpty {
+                    purgedMadeItems = true
+                    try ForgetSteps.blankJournal(db, anchors: [], names: [], titles: [], madeItems: made)
+                }
+            }
+        }
         let clear = state == "removed" ? ", connector_source_sha256=NULL, connector_rewrite_sha256=NULL" : ""
         try db.execute(sql: "UPDATE forgotten_range SET local_audio=?\(clear) WHERE id IN (\(placeholders))", arguments: arguments)
+        return purgedMadeItems
     }
     private static func replace(_ temporary: URL, over url: URL) throws {
         guard Darwin.rename(temporary.path, url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }

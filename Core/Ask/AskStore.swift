@@ -113,6 +113,9 @@ final class AskStore {
                   let value = try? JSONSerialization.jsonObject(with: bytes) as? [String: String] else { return nil }
             return (value["type"] ?? "", value["message"] ?? "")
         }
+        var isForgetNotice: Bool {
+            !hosted && (answer == AskStore.removedAnswer || answer == AskStore.interruptedByForget)
+        }
         var ownModelFailureReason: String? {
             guard let errorDetail, let bytes = errorDetail.data(using: .utf8),
                   let value = try? JSONDecoder().decode([String: String].self, from: bytes),
@@ -402,6 +405,101 @@ final class AskStore {
         }
     }
 
+    static let removedAnswer = "This answer was removed because it used a conversation you deleted."
+    static let interruptedByForget = "This answer was stopped because a conversation was deleted."
+
+    /// `f` holds a forgotten capture range and `e` an Ask exchange. A segment-keyed
+    /// source must match the recording; unkeyed inputs and conversation scopes use time.
+    private static let usedForgottenRange = """
+        ((e.scope_start < f.end_time AND f.start_time < MAX(e.scope_end,e.scope_start+1))
+          OR EXISTS(SELECT 1 FROM main.ask_exchange_source s WHERE s.exchange_id=e.id AND s.segment_id=f.segment_id
+                     AND s.start_time<f.end_time AND f.start_time<MAX(s.end_time,s.start_time+1))
+          OR EXISTS(SELECT 1 FROM main.ask_exchange_input i WHERE i.exchange_id=e.id
+                     AND (i.segment_id IS NULL OR i.segment_id=f.segment_id)
+                     AND i.start_time<f.end_time AND f.start_time<MAX(i.end_time,i.start_time+1)))
+        """
+
+    private static let madeUsesForgottenRange = """
+        (EXISTS(SELECT 1 FROM main.made_item_source s WHERE s.made_item_id=m.id AND s.segment_id=f.segment_id
+                 AND s.start_time<f.end_time AND f.start_time<MAX(s.end_time,s.start_time+1))
+          OR EXISTS(SELECT 1 FROM main.made_item_input i WHERE i.made_item_id=m.id
+                 AND (i.segment_id IS NULL OR i.segment_id=f.segment_id)
+                 AND i.start_time<f.end_time AND f.start_time<MAX(i.end_time,i.start_time+1))
+          OR EXISTS(SELECT 1 FROM main.ask_exchange e WHERE e.id=m.exchange_id AND \(usedForgottenRange)))
+        """
+
+    /// Queries that present a saved file (aliased `m`) must also respect a pending,
+    /// reversible connector delete. A hosted file is unaffected.
+    static let madeAvailableDuringForget = """
+        (EXISTS(SELECT 1 FROM main.ask_exchange e WHERE e.id=m.exchange_id AND e.hosted=1)
+          OR NOT EXISTS(SELECT 1 FROM main.forgotten_range f WHERE f.connector_source_sha256 IS NOT NULL
+                         AND \(madeUsesForgottenRange)))
+        """
+
+    /// While the connector's original audio still permits Undo, hide affected answers
+    /// without snapshotting their text again. Undo restores the forgotten_range rows;
+    /// its rewrite completion turns this temporary hide into a permanent scrub.
+    static func awaitingForget(_ db: Database, exchangeID: Int64) throws -> Bool {
+        try Bool.fetchOne(db, sql: """
+            SELECT EXISTS(SELECT 1 FROM ask_exchange e JOIN forgotten_range f
+              ON f.connector_source_sha256 IS NOT NULL
+              WHERE e.id=? AND e.hosted=0 AND \(usedForgottenRange))
+            """, arguments: [exchangeID]) == true
+    }
+
+    private static func affectedByForget(_ db: Database, range: ForgottenHull) throws -> [Int64] {
+        try Int64.fetchAll(db, sql: """
+            WITH f(segment_id,start_time,end_time) AS (VALUES(?,?,?))
+            SELECT e.id FROM ask_exchange e,f WHERE e.hosted=0 AND \(usedForgottenRange)
+            """, arguments: [range.segmentID, range.start, range.end])
+    }
+
+    /// In-flight requests can have inputs in memory that aren't recorded yet. Stop
+    /// them in the same transaction and leave their questions for a fresh retry.
+    static func stopWritingForForget(_ db: Database) throws {
+        let writing = try Int64.fetchAll(db, sql: "SELECT id FROM ask_exchange WHERE hosted=0 AND state='asking'")
+        for id in writing {
+            try db.execute(sql: """
+                UPDATE ask_exchange SET answer=?,state='answered',sent_lines=0,scope_label='' WHERE id=?
+                """, arguments: [interruptedByForget, id])
+            try clearDerivedExchangeRows(db, id: id)
+        }
+    }
+
+    @discardableResult
+    static func redactForForget(_ db: Database, ranges: [ForgottenHull], at: Int64) throws -> [String] {
+        var ids = Set<Int64>()
+        var made = Set<String>()
+        for range in ranges {
+            try ids.formUnion(affectedByForget(db, range: range))
+            try made.formUnion(String.fetchAll(db, sql: """
+                WITH f(segment_id,start_time,end_time) AS (VALUES(?,?,?))
+                SELECT m.uid FROM made_item m,f
+                WHERE NOT EXISTS(SELECT 1 FROM ask_exchange e WHERE e.id=m.exchange_id AND e.hosted=1)
+                  AND \(madeUsesForgottenRange)
+                """, arguments: [range.segmentID, range.start, range.end]))
+        }
+        for uid in made.sorted() {
+            for path in try purgePaths(uid: uid) {
+                try db.execute(sql: "INSERT OR IGNORE INTO made_purge(path,requested_at) VALUES(?,?)", arguments: [path, at])
+            }
+            try db.execute(sql: "DELETE FROM made_item WHERE uid=?", arguments: [uid])
+        }
+        for id in ids.sorted() {
+            try db.execute(sql: """
+                UPDATE ask_exchange SET answer=?,state='answered',sent_lines=0,scope_label='' WHERE id=?
+                """, arguments: [removedAnswer, id])
+            try clearDerivedExchangeRows(db, id: id)
+        }
+        return made.sorted()
+    }
+
+    private static func clearDerivedExchangeRows(_ db: Database, id: Int64) throws {
+        for table in ["ask_exchange_source", "ask_exchange_input", "ask_action"] {
+            try db.execute(sql: "DELETE FROM \(table) WHERE exchange_id=?", arguments: [id])
+        }
+    }
+
     // MARK: - Reads (fixed tie-breaks: tests run on a constant clock)
 
     func threads(limit: Int) throws -> [Thread] {
@@ -419,8 +517,9 @@ final class AskStore {
     /// ASK-2: one exchange's answer and sources, for a streaming progress tick. Reads no other row and no attachments.
     func streamedAnswer(uid: String) throws -> (answer: String, sources: [Source])? {
         try database.queue.read { db -> (answer: String, sources: [Source])? in
-            guard let row = try Row.fetchOne(db, sql: "SELECT id,answer FROM ask_exchange WHERE uid=?", arguments: [uid]) else { return nil }
+            guard let row = try Row.fetchOne(db, sql: "SELECT id,answer,hosted FROM ask_exchange WHERE uid=?", arguments: [uid]) else { return nil }
             let id: Int64 = row["id"], answer: String = row["answer"]
+            if (row["hosted"] as Int64) == 0, try Self.awaitingForget(db, exchangeID: id) { return (Self.removedAnswer, []) }
             let sources = try readSources(db, table: "ask_exchange_source", owner: "exchange_id", id: id)
             return (answer, sources)
         }
@@ -431,13 +530,17 @@ final class AskStore {
             let attempt = try Row.fetchOne(db, sql: "SELECT provider, model, error_detail FROM ask_attempt WHERE exchange_id=? ORDER BY id DESC LIMIT 1",
                                            arguments: [id])
             let provider: String? = attempt?["provider"]
+            let hosted = row.hasColumn("hosted") && (row["hosted"] as Int64) == 1
+            let withheld = try !hosted && Self.awaitingForget(db, exchangeID: id)
             return Exchange(id: id, uid: row["uid"], threadID: row["thread_id"], scopeKind: row["scope_kind"], scopeStart: row["scope_start"], scopeEnd: row["scope_end"],
-                            scopeTopicID: row["scope_topic_id"], scopePersonID: row["scope_person_id"], scopeLabel: row["scope_label"],
-                            question: row["question"], answer: row["answer"], state: row["state"], engine: row["engine"],
-                            hosted: row.hasColumn("hosted") && (row["hosted"] as Int64) == 1,
+                            scopeTopicID: row["scope_topic_id"], scopePersonID: row["scope_person_id"], scopeLabel: withheld ? "" : row["scope_label"],
+                            question: row["question"], answer: withheld ? Self.removedAnswer : row["answer"],
+                            state: withheld ? "answered" : row["state"], engine: row["engine"],
+                            hosted: hosted,
                             ownModelSelection: row.hasColumn("own_model_selection") ? row["own_model_selection"] : nil,
                             sentLines: row["sent_lines"], askedAt: row["asked_at"], answeredAt: row["answered_at"],
-                            sources: try readSources(db, table: "ask_exchange_source", owner: "exchange_id", id: id), attachments: try attachments(db, exchangeID: id),
+                            sources: withheld ? [] : try readSources(db, table: "ask_exchange_source", owner: "exchange_id", id: id),
+                            attachments: try attachments(db, exchangeID: id),
                             answeringModel: attempt?["model"], answeringProvider: provider.flatMap(ProcessingProvider.init(rawValue:)),
                             errorDetail: attempt?["error_detail"])
         }
@@ -453,13 +556,13 @@ final class AskStore {
         try database.queue.read { db in try madeItem(db, uid: uid) }
     }
     func madeItem(_ db: Database, uid: String) throws -> MadeItem? {
-        try Row.fetchOne(db, sql: "SELECT * FROM made_item WHERE uid=? AND retained_until IS NULL", arguments: [uid]).map { try readMadeItem(db, $0) }
+        try Row.fetchOne(db, sql: "SELECT m.* FROM made_item m WHERE uid=? AND retained_until IS NULL AND \(Self.madeAvailableDuringForget)", arguments: [uid]).map { try readMadeItem(db, $0) }
     }
 
     /// Newest first; `kind` nil lists every kind.
     func madeItems(kind: MadeKind? = nil) throws -> [MadeItem] {
         try database.queue.read { db in
-            let sql = "SELECT * FROM made_item WHERE retained_until IS NULL" + (kind == nil ? "" : " AND kind=?") + " ORDER BY created_at DESC,id DESC"
+            let sql = "SELECT m.* FROM made_item m WHERE retained_until IS NULL AND \(Self.madeAvailableDuringForget)" + (kind == nil ? "" : " AND kind=?") + " ORDER BY created_at DESC,id DESC"
             let arguments: StatementArguments = kind.map { [$0.rawValue] } ?? []
             return try Row.fetchAll(db, sql: sql, arguments: arguments).map { try readMadeItem(db, $0) }
         }

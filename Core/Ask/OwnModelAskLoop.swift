@@ -11,6 +11,7 @@ struct OwnModelAskLoop {
         let text: String
         let refs: [String: AskStore.Anchor]
         let receipt: AskToolLoop.Receipt?
+        var contextInputs: [AskContextInput] = []
     }
 
     let database: RecapDatabase
@@ -40,11 +41,15 @@ struct OwnModelAskLoop {
         var receipt: AskToolLoop.Receipt?
         let client = client.gated {
             guard try permitsSend() else { throw OwnModelError.selectionChanged }
+            guard try database.queue.read({ db in
+                try Bool.fetchOne(db, sql: "SELECT 1 FROM ask_exchange WHERE id=? AND uid=? AND state='asking'",
+                                  arguments: [exchangeID, exchangeUID]) == true
+            }) else { throw AskStore.StoreError.notFound }
             return true
         }
 
         func outcome(_ result: State, receipt finished: AskToolLoop.Receipt? = nil) -> Reply {
-            .init(state: result, text: text, refs: state.refs, receipt: finished)
+            .init(state: result, text: text, refs: state.refs, receipt: finished, contextInputs: state.contextInputs)
         }
         func checkGate() throws {
             try Task.checkCancellation()

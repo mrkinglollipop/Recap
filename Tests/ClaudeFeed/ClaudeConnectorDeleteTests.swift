@@ -93,6 +93,56 @@ final class ClaudeConnectorDeleteTests: ForgetTestCase {
         }
     }
 
+    @MainActor func testAskAnswerIsHiddenUntilUndoOrPermanentlyRemovedWithTheAudio() async throws {
+        for undo in [true, false] {
+            let fixture = try ForgetFixture()
+            let id = try seed(fixture)
+            let audio = try recording(fixture, at: start)
+            try attach(audio, to: fixture)
+            let marker = "A derived fixture answer"
+            let rendered = fixture.root.appendingPathComponent("made/fixture-file")
+            try FileManager.default.createDirectory(at: rendered, withIntermediateDirectories: true)
+            try Data(marker.utf8).write(to: rendered.appendingPathComponent("fixture.txt"))
+            try fixture.write { db in
+                try db.execute(sql: """
+                    INSERT INTO ask_thread(id,title,created_at,updated_at) VALUES(1,'Ask question',1,1);
+                    INSERT INTO ask_exchange(id,uid,thread_id,scope_kind,question,answer,state,asked_at)
+                        VALUES(1,'fixture-answer',1,'everything','What happened?',?,'answered',1);
+                    INSERT INTO ask_exchange_source(exchange_id,ref,segment_id,start_time,end_time,quote)
+                        VALUES(1,'a1',1,?,?,?);
+                    INSERT INTO made_item(uid,kind,title,spec,spec_version,exchange_id,created_at)
+                        VALUES('fixture-file','document','A derived file','{}',1,1,1);
+                    """, arguments: [marker, start, end, marker])
+            }
+            let applier = ClaudeFeedApplier(repository: fixture.repository)
+            try await applier.apply(.init(id: 1, kind: "delete_conversation", payload: .init(conversation_id: String(id))),
+                                    account: "fixture")
+            let ask = AskStore(database: fixture.database)
+            let hidden = try XCTUnwrap(ask.exchanges(threadID: 1).first)
+            XCTAssertTrue(hidden.sources.isEmpty)
+            XCTAssertTrue(try ask.madeItems().isEmpty)
+            XCTAssertFalse(hidden.answer.contains(marker))
+            let prompt = try AskPrompt(database: fixture.database).request(question: "Follow up", scope: .everything, threadID: 1)
+            XCTAssertFalse(prompt.input.contains(marker))
+            if undo {
+                let activity = try XCTUnwrap(ClaudeFeedStore(database: fixture.database).activity(account: "fixture").first)
+                try await applier.undo(activity, account: "fixture")
+                let restored = try XCTUnwrap(ask.exchanges(threadID: 1).first)
+                XCTAssertEqual(restored.answer, marker)
+                XCTAssertEqual(restored.sources.map(\.quote), [marker])
+                XCTAssertEqual(try ask.madeItems().map(\.uid), ["fixture-file"])
+                XCTAssertTrue(FileManager.default.fileExists(atPath: rendered.path))
+            } else {
+                try fixture.repository.rewriter.removeForgottenFrames(segmentID: 1)
+                let persisted: String? = try fixture.value("SELECT answer FROM ask_exchange WHERE id=1")
+                XCTAssertFalse(try XCTUnwrap(persisted).contains(marker))
+                XCTAssertEqual(try fixture.count("SELECT count(*) FROM ask_exchange_source"), 0)
+                XCTAssertEqual(try fixture.count("SELECT count(*) FROM made_item"), 0)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: rendered.path))
+            }
+        }
+    }
+
     @MainActor func testSealMismatchRefusesBeforePlanningOrCommitAndRejectsReplay() async throws {
         for beforeCommit in [false, true] {
             let f = try ForgetFixture(rewriteAfterCommit: true)

@@ -66,6 +66,7 @@ struct AskToolLoop {
         var historySources: [AskStore.Anchor] = []
         var historyScopes = HostedAskScopes()
         var hadHostedAttachments = false
+        var contextInputs: [AskContextInput] = []
     }
     struct Progress { let phrase: String; let costMicroUSD: Int64; let hasUnknownCost: Bool; var steps: [AskActivity.Step] = []; var isStreaming = false }
     let database: RecapDatabase
@@ -94,7 +95,10 @@ struct AskToolLoop {
         var contextRetryUsed = false, thinkingBindingRetryUsed = false
         func report(_ phrase: String) async { await progress(.init(phrase: phrase, costMicroUSD: cost, hasUnknownCost: unknownCost, steps: steps, isStreaming: streaming)) }
         var adapter: AskProviderAdapter { AskProviderAdapter(provider: request.provider) }
-        func outcome(_ value: State, _ receipt: Receipt? = nil) -> Outcome { .init(state: value, text: text, refs: state.refs, finalAttempt: receipt) }
+        func outcome(_ value: State, _ receipt: Receipt? = nil) -> Outcome {
+            .init(state: value, text: text, refs: state.refs, finalAttempt: receipt,
+                  historySources: [], historyScopes: .init(), hadHostedAttachments: false, contextInputs: state.contextInputs)
+        }
         func exists(_ db: Database) throws -> Bool {
             try Bool.fetchOne(db, sql: "SELECT 1 FROM ask_exchange WHERE id=? AND uid=? AND state='asking'", arguments: [exchangeID, exchangeUID]) == true
         }
@@ -128,7 +132,11 @@ struct AskToolLoop {
                 summaryRequest.input = String(evidence[from..<to]); summaryRequest.attachments = []
                 guard let key = try keys.readClaude(account: claudeAccount) else { throw ProviderError.authentication }
                 let wire = try adapter.request(for: summaryRequest, round: .init(tools: [], serverTools: [], priorTurns: []), key: key, streaming: false)
-                let attempt = try write { db in try asks.beginAttempt(db, exchangeID: exchangeID, exchangeUID: exchangeUID, provider: request.provider.rawValue, model: request.model) }
+                let attempt = try write { db in
+                    guard try exists(db) else { throw AskStore.StoreError.notFound }
+                    return try asks.beginAttempt(db, exchangeID: exchangeID, exchangeUID: exchangeUID,
+                                                 provider: request.provider.rawValue, model: request.model)
+                }
                 let (data, response) = try await http.send(wire)
                 var headers = response.allHeaderFields.reduce(into: [String: String]()) { $0[String(describing: $1.key)] = String(describing: $1.value) }
                 if request.provider.hasAccounts { headers["X-Recap-Account"] = claudeAccount }
@@ -175,7 +183,11 @@ struct AskToolLoop {
             for _ in 0..<AskWebSearch.maxRounds {
                 try Task.checkCancellation()
                 let wire = try adapter.request(for: searchRequest, round: .init(tools: [], serverTools: AskServerTools.web(model: request.model), priorTurns: turns), key: key, streaming: false)
-                let attempt = try write { db in try asks.beginAttempt(db, exchangeID: exchangeID, exchangeUID: exchangeUID, provider: request.provider.rawValue, model: request.model) }
+                let attempt = try write { db in
+                    guard try exists(db) else { throw AskStore.StoreError.notFound }
+                    return try asks.beginAttempt(db, exchangeID: exchangeID, exchangeUID: exchangeUID,
+                                                 provider: request.provider.rawValue, model: request.model)
+                }
                 let sent: (Data, HTTPURLResponse)
                 do { sent = try await http.send(wire) } catch {
                     let cancelled = error is CancellationError || (error as? URLError)?.code == .cancelled
@@ -234,6 +246,7 @@ struct AskToolLoop {
                 }
                 await report("Thinking")
                 try Task.checkCancellation()
+                guard try read(exists) else { throw AskStore.StoreError.notFound }
                 let baseText = text
                 var decoder = AskSSEDecoder(), events = AskResponseStream(), data = Data()
                 var lastUpdate = ContinuousClock.now - .seconds(1)

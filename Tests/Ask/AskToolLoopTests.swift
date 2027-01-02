@@ -81,6 +81,86 @@ final class AskToolLoopTests: XCTestCase {
         let exchange = try XCTUnwrap(f.asks.exchanges(threadID: f.exchange.threadID).first)
         XCTAssertEqual(exchange.engine, "device"); XCTAssertEqual(exchange.answer, AskService.deviceDisclosure + "\n\nRead it [a1]")
     }
+    func testPersonalAskRecordsUncitedToolRefsScopeAndInheritedHistoryInputs() async throws {
+        let f = try AskToolFixture()
+        let start = MadeFixture.t1 - 60_000, end = MadeFixture.t1 + 1_200_000
+        let http = AskFakeHTTP([
+            AskToolFixture.response(calls: [AskToolFixture.function("read", AskToolFixture.read)]),
+            AskToolFixture.response(text: "First uncited answer"),
+            AskToolFixture.response(text: "Second uncited answer")
+        ])
+        let service = f.service(http)
+        guard case .answered = await service.run(f.exchange, question: "First", scope: .conversation(start: start, end: end)) else {
+            return XCTFail("Expected first personal answer")
+        }
+        try f.read { db in
+            let rows = try Row.fetchAll(db, sql: "SELECT segment_id,start_time,end_time,person_id,topic_id FROM ask_exchange_input WHERE exchange_id=? AND kind='context'", arguments: [f.exchange.id])
+            XCTAssertTrue(rows.contains { ($0["segment_id"] as Int64?) == 1 && ($0["start_time"] as Int64?) == MadeFixture.t1 && ($0["end_time"] as Int64?) == MadeFixture.t1 + 5_000 },
+                          "An uncited tool ref is still recorded as context")
+            XCTAssertTrue(rows.contains { ($0["segment_id"] as Int64?) == nil && ($0["start_time"] as Int64?) == start && ($0["end_time"] as Int64?) == end },
+                          "The conversation scope is recorded as context")
+        }
+        let first = try XCTUnwrap(f.asks.exchanges(threadID: f.exchange.threadID).first)
+        XCTAssertTrue(first.sources.isEmpty)
+        let second = try service.start(question: "Second", scope: .person(id: 2), label: "Dan", threadID: f.exchange.threadID)
+        guard case .answered = await service.run(second, question: "Second", scope: .person(id: 2)) else {
+            return XCTFail("Expected second personal answer")
+        }
+        try f.read { db in
+            let rows = try Row.fetchAll(db, sql: "SELECT segment_id,start_time,end_time,person_id FROM ask_exchange_input WHERE exchange_id=? AND kind='context'", arguments: [second.id])
+            XCTAssertTrue(rows.contains { ($0["segment_id"] as Int64?) == 1 && ($0["start_time"] as Int64?) == MadeFixture.t1 && ($0["end_time"] as Int64?) == MadeFixture.t1 + 5_000 },
+                          "The follow-up inherits the earlier uncited tool ref")
+            XCTAssertTrue(rows.contains { ($0["segment_id"] as Int64?) == nil && ($0["start_time"] as Int64?) == start && ($0["end_time"] as Int64?) == end },
+                          "The follow-up inherits the earlier scope evidence")
+            XCTAssertTrue(rows.contains { ($0["person_id"] as Int64?) == 2 }, "The current person scope is recorded")
+        }
+    }
+
+    func testPersonalAskRecordsSummaryEvidenceAndOmitsAwaitingForgetHistory() async throws {
+        let f = try AskToolFixture()
+        let http = AskFakeHTTP([
+            AskToolFixture.response(calls: [AskToolFixture.function("read", ["what": "conversation", "id": "1", "parts": ["summary"], "page": ""])]),
+            AskToolFixture.response(text: "Read summary")
+        ])
+        let service = f.service(http)
+        let question = try XCTUnwrap(f.asks.exchanges(threadID: f.exchange.threadID).first?.question)
+        guard case .answered = await service.run(f.exchange, question: question, scope: .everything) else {
+            return XCTFail("Expected summary answer")
+        }
+        try f.read { db in
+            let recorded = try Int.fetchOne(db, sql: "SELECT count(*) FROM ask_exchange_input WHERE exchange_id=? AND kind='context' AND segment_id IS NULL AND start_time=? AND end_time=?",
+                                          arguments: [f.exchange.id, MadeFixture.t1 - 60_000, MadeFixture.t1 + 1_200_000])
+            XCTAssertEqual(recorded, 1, "Reading a summary records the conversation span as evidence")
+        }
+        try f.write { db in
+            try db.execute(sql: "INSERT INTO forgotten_range(segment_id,start_time,end_time,chosen_start,chosen_end,local_audio,connector_source_sha256) VALUES(1,?,?,?,?,'pending','fixture-sha')",
+                           arguments: [MadeFixture.t1, MadeFixture.t1 + 5_000, MadeFixture.t1, MadeFixture.t1 + 5_000])
+            try db.execute(sql: "INSERT INTO ask_action(uid,exchange_id,kind,title,state,detail) VALUES('fixture-action',?,'reminder','Secret action title','proposed','')",
+                           arguments: [f.exchange.id])
+        }
+        let prompt = try AskPrompt(database: f.database).request(question: "Next", scope: .everything, threadID: f.exchange.threadID)
+        XCTAssertTrue(prompt.input.contains("Owner: \(question)"), "The owner's question stays")
+        XCTAssertFalse(prompt.input.contains("Read summary"), "A waiting answer is not replayed")
+        XCTAssertFalse(prompt.input.contains("Secret action title"), "Waiting action text is not replayed")
+    }
+
+    func testDeviceAskRecordsUncitedToolInputs() async throws {
+        struct UncitedDevice: AskDeviceEngine {
+            func respond(request: AskWireRequest, tools: [ProviderToolDefinition], call: @escaping @Sendable (ProviderToolCall) async throws -> String) async throws -> String {
+                _ = try await call(.init(callID: "d", name: "read", arguments: AskTools.json(AskToolFixture.read)))
+                return "Device read it without citing"
+            }
+        }
+        let f = try AskToolFixture()
+        guard case .answered = await f.service(AskFakeHTTP(), onDevice: true, device: UncitedDevice()).run(f.exchange, question: "Tell", scope: .everything) else {
+            return XCTFail("Expected device answer")
+        }
+        try f.read { db in
+            let recorded = try Int.fetchOne(db, sql: "SELECT count(*) FROM ask_exchange_input WHERE exchange_id=? AND kind='context' AND segment_id=1", arguments: [f.exchange.id])
+            XCTAssertEqual(recorded, 1)
+        }
+    }
+
     struct Device: AskDeviceEngine {
         func respond(request: AskWireRequest, tools: [ProviderToolDefinition], call: @escaping @Sendable (ProviderToolCall) async throws -> String) async throws -> String {
             XCTAssertEqual(tools.count, AskTools.definitions.count)
