@@ -387,15 +387,14 @@ final class CaptureFileRewriter {
         let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
         var arguments: StatementArguments = [state]; arguments += StatementArguments(ids)
         if state == "removed" {
-            let connectorHulls = try Row.fetchAll(db, sql: """
-                SELECT f.id,f.segment_id,s.uid,f.start_time,f.end_time,f.chosen_start,f.chosen_end
-                FROM forgotten_range f JOIN segment s ON s.id=f.segment_id
-                WHERE f.id IN (\(placeholders)) AND f.connector_source_sha256 IS NOT NULL
-                """, arguments: StatementArguments(ids)).map(ForgetSteps.hull)
-            if !connectorHulls.isEmpty {
+            let connectorIDs = try Int64.fetchAll(db, sql: """
+                SELECT id FROM forgotten_range
+                WHERE id IN (\(placeholders)) AND connector_source_sha256 IS NOT NULL
+                """, arguments: StatementArguments(ids))
+            if !connectorIDs.isEmpty {
                 RecapDatabase.checkpointAfterCommit(db)
-                let made = try AskStore.redactForForget(db, ranges: connectorHulls,
-                                                       at: Int64(Date().timeIntervalSince1970 * 1000))
+                let made = try AskStore.finishForget(db, rangeIDs: connectorIDs,
+                                                    at: Int64(Date().timeIntervalSince1970 * 1000))
                 if !made.isEmpty {
                     purgedMadeItems = true
                     try ForgetSteps.blankJournal(db, anchors: [], names: [], titles: [], madeItems: made)

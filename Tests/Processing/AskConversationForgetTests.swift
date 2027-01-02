@@ -78,6 +78,36 @@ final class AskConversationForgetTests: ForgetTestCase {
         XCTAssertEqual(try fixture.count("SELECT count(*) FROM ask_exchange WHERE id=4 AND state='asking'"), 1)
     }
 
+    func testForgetRemovesAskAnswersAndFilesOfEntitiesItDeletes() throws {
+        let fixture = try ForgetFixture()
+        let conversation = try fixture.conversation([(marker, start, end)])
+        let run = try XCTUnwrap(fixture.insertRun(target: String(conversation)).run)
+        try fixture.write { db in
+            try db.execute(sql: """
+                INSERT INTO person(id,name) VALUES(101,'Fixture person'),(102,'Retained person');
+                UPDATE person SET owner_named=1 WHERE id=102;
+                INSERT INTO thread(id,title) VALUES(101,'Fixture topic');
+                INSERT INTO conversation_person(conversation_id,person_id,run_id) VALUES(?,101,?);
+                INSERT INTO conversation_thread(conversation_id,thread_id,run_id) VALUES(?,101,?);
+                INSERT INTO ask_thread(id,title,created_at,updated_at) VALUES(1,'Ask',1,1);
+                INSERT INTO ask_exchange(id,uid,thread_id,scope_kind,scope_person_id,question,answer,state,asked_at) VALUES
+                    (1,'person',1,'person',101,'First question','Fixture person answer','answered',1),
+                    (2,'topic',1,'everything',NULL,'Second question','Fixture topic answer','answered',2),
+                    (3,'kept',1,'person',102,'Third question','Kept answer','answered',3);
+                INSERT INTO ask_exchange_input(exchange_id,kind,topic_id) VALUES(2,'context',101);
+                INSERT INTO made_item(uid,kind,title,spec,spec_version,origin_topic_id,created_at)
+                    VALUES('topic-file','document','Fixture topic file','{}',1,101,1);
+                """, arguments: [conversation, run, conversation, run])
+        }
+        let outcome = try fixture.commit(start, end)
+        XCTAssertEqual(outcome.deletedPeople, [101])
+        XCTAssertEqual(outcome.deletedThreads, [101])
+        let ask = AskStore(database: fixture.database)
+        XCTAssertEqual(try ask.exchanges(threadID: 1).map(\.answer), [AskStore.removedAnswer, AskStore.removedAnswer, "Kept answer"])
+        XCTAssertEqual(try ask.exchanges(threadID: 1).map(\.question), ["First question", "Second question", "Third question"])
+        XCTAssertNil(try ask.madeItem(uid: "topic-file"))
+    }
+
     private func seed(_ fixture: ForgetFixture) throws {
         _ = try fixture.conversation([(marker, start, end)])
         try fixture.write { db in

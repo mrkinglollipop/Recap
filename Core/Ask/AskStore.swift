@@ -321,7 +321,7 @@ final class AskStore {
         try atomically(db) {
             guard [1, 2].contains(specVersion), kind != .file || (content != nil && !filename.isEmpty && filename == URL(fileURLWithPath: filename).lastPathComponent && filename != "." && filename != "..") else { throw StoreError.invalidInput }
             try sources.forEach(Self.validateAnchor)
-            guard let exchange = try Row.fetchOne(db, sql: "SELECT scope_kind,scope_topic_id,scope_person_id FROM ask_exchange WHERE id=? AND uid=?", arguments: [exchangeID, exchangeUID]) else { throw StoreError.notFound }
+            guard let exchange = try Row.fetchOne(db, sql: "SELECT scope_kind,scope_topic_id,scope_person_id FROM ask_exchange WHERE id=? AND uid=? AND forget_pending IS NULL", arguments: [exchangeID, exchangeUID]) else { throw StoreError.notFound }
             let uid = makeUID()
             guard Self.isSafeUID(uid) else { throw StoreError.invalidInput }
             let cut = Self.cutTitle(title)
@@ -433,34 +433,72 @@ final class AskStore {
                  AND s.start_time<f.end_time AND f.start_time<MAX(s.end_time,s.start_time+1))
           OR EXISTS(SELECT 1 FROM main.made_item_input i WHERE i.made_item_id=m.id
                  AND (i.segment_id IS NULL OR i.segment_id=f.segment_id)
-                 AND i.start_time<f.end_time AND f.start_time<MAX(i.end_time,i.start_time+1))
-          OR EXISTS(SELECT 1 FROM main.ask_exchange e WHERE e.id=m.exchange_id AND \(usedForgottenRange)))
+                 AND i.start_time<f.end_time AND f.start_time<MAX(i.end_time,i.start_time+1)))
         """
 
-    /// Queries that present a saved file (aliased `m`) must also respect a pending,
-    /// reversible connector delete. A hosted file is unaffected.
-    static let madeAvailableDuringForget = """
-        (EXISTS(SELECT 1 FROM main.ask_exchange e WHERE e.id=m.exchange_id AND e.hosted=1)
-          OR NOT EXISTS(SELECT 1 FROM main.forgotten_range f WHERE f.connector_source_sha256 IS NOT NULL
-                         AND \(madeUsesForgottenRange)))
-        """
+    /// Marks hold only forgotten-range ids. Undoing one of two pending deletes
+    /// of the same answer must not reveal it while the other is still pending.
+    static let madeAvailableDuringForget = "m.forget_pending IS NULL"
 
-    /// While the connector's original audio still permits Undo, hide affected answers
-    /// without snapshotting their text again. Undo restores the forgotten_range rows;
-    /// its rewrite completion turns this temporary hide into a permanent scrub.
     static func awaitingForget(_ db: Database, exchangeID: Int64) throws -> Bool {
-        try Bool.fetchOne(db, sql: """
-            SELECT EXISTS(SELECT 1 FROM ask_exchange e JOIN forgotten_range f
-              ON f.connector_source_sha256 IS NOT NULL
-              WHERE e.id=? AND e.hosted=0 AND \(usedForgottenRange))
-            """, arguments: [exchangeID]) == true
+        try Bool.fetchOne(db, sql: "SELECT forget_pending IS NOT NULL FROM ask_exchange WHERE id=?", arguments: [exchangeID]) == true
     }
 
-    private static func affectedByForget(_ db: Database, range: ForgottenHull) throws -> [Int64] {
-        try Int64.fetchAll(db, sql: """
-            WITH f(segment_id,start_time,end_time) AS (VALUES(?,?,?))
-            SELECT e.id FROM ask_exchange e,f WHERE e.hosted=0 AND \(usedForgottenRange)
-            """, arguments: [range.segmentID, range.start, range.end])
+    static func markForForget(_ db: Database, scope: ForgetScope) throws {
+        guard let mark = scope.ranges.first?.id else { return }
+        var exchanges = Set<Int64>()
+        var files = Set<Int64>()
+        for range in scope.ranges {
+            let arguments: StatementArguments = [range.segmentID, range.start, range.end]
+            try exchanges.formUnion(Int64.fetchAll(db, sql: """
+                WITH f(segment_id,start_time,end_time) AS (VALUES(?,?,?))
+                SELECT e.id FROM ask_exchange e,f WHERE e.hosted=0 AND \(usedForgottenRange)
+                """, arguments: arguments))
+            try files.formUnion(Int64.fetchAll(db, sql: """
+                WITH f(segment_id,start_time,end_time) AS (VALUES(?,?,?))
+                SELECT m.id FROM made_item m,f WHERE \(madeUsesForgottenRange)
+                """, arguments: arguments))
+        }
+        if !scope.people.isEmpty || !scope.threads.isEmpty {
+            let entities: StatementArguments = [ForgetSteps.jsonArray(Set(scope.people)), ForgetSteps.jsonArray(Set(scope.threads))]
+            try exchanges.formUnion(Int64.fetchAll(db, sql: """
+                WITH p AS (SELECT value AS id FROM json_each(?)), t AS (SELECT value AS id FROM json_each(?))
+                SELECT e.id FROM ask_exchange e WHERE e.hosted=0
+                  AND (e.scope_person_id IN p OR e.scope_topic_id IN t
+                    OR EXISTS(SELECT 1 FROM ask_exchange_input i WHERE i.exchange_id=e.id
+                              AND (i.person_id IN p OR i.topic_id IN t)))
+                """, arguments: entities))
+            try files.formUnion(Int64.fetchAll(db, sql: """
+                WITH p AS (SELECT value AS id FROM json_each(?)), t AS (SELECT value AS id FROM json_each(?))
+                SELECT m.id FROM made_item m
+                WHERE m.origin_person_id IN p OR m.origin_topic_id IN t
+                   OR EXISTS(SELECT 1 FROM made_item_input i WHERE i.made_item_id=m.id
+                             AND (i.person_id IN p OR i.topic_id IN t))
+                """, arguments: entities))
+        }
+
+        let affectedExchanges = ForgetSteps.jsonArray(exchanges)
+        try db.execute(sql: """
+            UPDATE ask_exchange SET forget_pending=json_insert(COALESCE(forget_pending,'[]'),'$[#]',?)
+            WHERE id IN (SELECT value FROM json_each(?))
+            """, arguments: [mark, affectedExchanges])
+        try db.execute(sql: """
+            UPDATE made_item SET forget_pending=json_insert(COALESCE(forget_pending,'[]'),'$[#]',?)
+            WHERE (id IN (SELECT value FROM json_each(?)) OR exchange_id IN (SELECT value FROM json_each(?)))
+              AND NOT EXISTS(SELECT 1 FROM ask_exchange e WHERE e.id=made_item.exchange_id AND e.hosted=1)
+            """, arguments: [mark, ForgetSteps.jsonArray(files), affectedExchanges])
+    }
+
+    /// The connector's Undo restores the original forgotten-range rows in its transaction.
+    static func clearUndoneForgetMarks(_ db: Database) throws {
+        for table in ["ask_exchange", "made_item"] {
+            try db.execute(sql: """
+                UPDATE \(table) SET forget_pending=(
+                    SELECT NULLIF(json_group_array(j.value),'[]') FROM json_each(\(table).forget_pending) j
+                    JOIN forgotten_range f ON f.id=j.value)
+                WHERE forget_pending IS NOT NULL
+                """)
+        }
     }
 
     /// In-flight requests can have inputs in memory that aren't recorded yet. Stop
@@ -475,32 +513,27 @@ final class AskStore {
         }
     }
 
+    /// Use marks, not the now-deleted source or entity links, for the final scrub.
     @discardableResult
-    static func redactForForget(_ db: Database, ranges: [ForgottenHull], at: Int64) throws -> [String] {
-        var ids = Set<Int64>()
-        var made = Set<String>()
-        for range in ranges {
-            try ids.formUnion(affectedByForget(db, range: range))
-            try made.formUnion(String.fetchAll(db, sql: """
-                WITH f(segment_id,start_time,end_time) AS (VALUES(?,?,?))
-                SELECT m.uid FROM made_item m,f
-                WHERE NOT EXISTS(SELECT 1 FROM ask_exchange e WHERE e.id=m.exchange_id AND e.hosted=1)
-                  AND \(madeUsesForgottenRange)
-                """, arguments: [range.segmentID, range.start, range.end]))
-        }
-        for uid in made.sorted() {
+    static func finishForget(_ db: Database, rangeIDs: [Int64], at: Int64) throws -> [String] {
+        guard !rangeIDs.isEmpty else { return [] }
+        let marks = ForgetSteps.jsonArray(Set(rangeIDs))
+        let match = "EXISTS(SELECT 1 FROM json_each(forget_pending) WHERE value IN (SELECT value FROM json_each(?)))"
+        let made = try String.fetchAll(db, sql: "SELECT uid FROM made_item WHERE \(match) ORDER BY uid", arguments: [marks])
+        for uid in made {
             for path in try purgePaths(uid: uid) {
                 try db.execute(sql: "INSERT OR IGNORE INTO made_purge(path,requested_at) VALUES(?,?)", arguments: [path, at])
             }
             try db.execute(sql: "DELETE FROM made_item WHERE uid=?", arguments: [uid])
         }
-        for id in ids.sorted() {
+        let exchanges = try Int64.fetchAll(db, sql: "SELECT id FROM ask_exchange WHERE \(match) ORDER BY id", arguments: [marks])
+        for id in exchanges {
             try db.execute(sql: """
-                UPDATE ask_exchange SET answer=?,state='answered',sent_lines=0,scope_label='' WHERE id=?
+                UPDATE ask_exchange SET answer=?,state='answered',sent_lines=0,scope_label='',forget_pending=NULL WHERE id=?
                 """, arguments: [removedAnswer, id])
             try clearDerivedExchangeRows(db, id: id)
         }
-        return made.sorted()
+        return made
     }
 
     private static func clearDerivedExchangeRows(_ db: Database, id: Int64) throws {

@@ -798,7 +798,10 @@ final class ForgetSteps {
 
         // Dependent forgets (Ask F4, IM6), with the entities still in place (decision 18).
         let scope = ForgetScope(ranges: hulls, people: people.map(\.0), threads: threads.map(\.0))
-        if !reversibleConnector { outcome.madeItems += try AskStore.redactForForget(db, ranges: hulls, at: stamp) }
+        try AskStore.markForForget(db, scope: scope)
+        if !reversibleConnector {
+            outcome.madeItems += try AskStore.finishForget(db, rangeIDs: hulls.map(\.id), at: stamp)
+        }
         if !hulls.isEmpty { try AskStore.stopWritingForForget(db) }
         for hook in dependents { outcome.madeItems += try hook(db, scope) }
 

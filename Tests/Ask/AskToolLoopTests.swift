@@ -135,6 +135,8 @@ final class AskToolLoopTests: XCTestCase {
         try f.write { db in
             try db.execute(sql: "INSERT INTO forgotten_range(segment_id,start_time,end_time,chosen_start,chosen_end,local_audio,connector_source_sha256) VALUES(1,?,?,?,?,'pending','fixture-sha')",
                            arguments: [MadeFixture.t1, MadeFixture.t1 + 5_000, MadeFixture.t1, MadeFixture.t1 + 5_000])
+            let range = try ForgetSteps.newestHull(db, segmentID: 1)
+            try AskStore.markForForget(db, scope: ForgetScope(ranges: [range], people: [], threads: []))
             try db.execute(sql: "INSERT INTO ask_action(uid,exchange_id,kind,title,state,detail) VALUES('fixture-action',?,'reminder','Secret action title','proposed','')",
                            arguments: [f.exchange.id])
         }
@@ -179,7 +181,8 @@ final class AskToolLoopTests: XCTestCase {
                                                  title: "Imported file", spec: "{}", specVersion: 2, sources: [])
                 let range = ForgottenHull(id: 1, segmentID: 1, segmentUID: "seg-one", start: start, end: end,
                                            chosenStart: start, chosenEnd: end)
-                try AskStore.redactForForget(db, ranges: [range], at: end)
+                try AskStore.markForForget(db, scope: ForgetScope(ranges: [range], people: [], threads: []))
+                try AskStore.finishForget(db, rangeIDs: [range.id], at: end)
                 return file
             }
             XCTAssertEqual(try f.asks.exchanges(threadID: exchange.threadID).map(\.answer), ["Imported answer", "Imported follow-up"], tool)
