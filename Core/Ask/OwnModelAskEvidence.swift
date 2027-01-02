@@ -60,15 +60,22 @@ struct OwnModelAskEvidence {
         var best: [AnchorKey: (line: ResolvedEvidenceLine, score: Int)] = [:]
 
         func run(_ passes: [Pass]) throws {
+            // Only personal scopes (not .everything, whose ranking stays frozen) opt in to overlapping raw
+            // chunks, so a right-hand Separate piece can be found and checked by its resolved line instead
+            // of being rejected through the parent chunk's owner before resolution.
+            let useOverlappingLookup = !resolvedScope.isEverything
             for pass in passes.sorted(by: { $0.tier > $1.tier }) {
                 guard best.count < searchSlots else { return }
                 let within = pass.spans.map { KeywordSearch.Scope.spans($0) } ?? resolvedScope.keywordScope
-                let hits = try keyword.lines(db, for: pass.text, within: within, limit: evidenceCandidateLimit)
+                let hits = try keyword.lines(db, for: pass.text, within: within, limit: evidenceCandidateLimit,
+                                             includingOverlappingChunks: useOverlappingLookup)
                 let queryTokens = Set(KeywordSearch.words(in: pass.text).map(\.token))
                 for (rank, hit) in hits.enumerated() {
                     guard best.count < searchSlots else { break }
-                    guard resolvedScope.allows(hit) else { continue }
-                    if let dateFilter, !dateFilter.matches(hit.anchor.start) { continue }
+                    if !useOverlappingLookup {
+                        guard resolvedScope.allows(hit) else { continue }
+                        if let dateFilter, !dateFilter.matches(hit.anchor.start) { continue }
+                    }
                     let lines = try lookup.resolveHit(hit, queryTokens: queryTokens)
                     for line in lines {
                         guard resolvedScope.allows(line) else { continue }
@@ -699,7 +706,12 @@ fileprivate final class EvidenceLookup {
         for piece in orderedPieces {
             let key = "\(piece.conversationID)-\(piece.line.segmentID)-\(piece.line.startTime)-\(piece.line.endTime)-\(piece.line.text)"
             guard seen.insert(key).inserted else { continue }
-            result.append(resolved(piece.line, conversationID: piece.conversationID, lane: lane))
+            // Each piece must still be an exact live line, in its own conversation and not covered by
+            // Keep Private or a forgotten range; the parent chunk check above stays fail-safe.
+            guard let verified = try resolveExact(segment: piece.line.segmentID, start: piece.line.startTime,
+                                                  end: piece.line.endTime, quote: piece.line.text),
+                  verified.conversationID == piece.conversationID else { continue }
+            result.append(verified)
         }
         return result
     }

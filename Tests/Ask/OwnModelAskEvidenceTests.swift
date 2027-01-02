@@ -313,4 +313,109 @@ final class OwnModelAskEvidenceTests: XCTestCase {
         XCTAssertEqual(editedLine.anchor.quote, editedText)
         XCTAssertEqual(editedLine.anchor.startTime, MadeFixture.t2 + 10_000)
     }
+
+    // MARK: - Owner Separate inside a word-timed chunk
+
+    private let separateChunkText = "Because they buy the credits. You don't lose them. Does that make sense?"
+    private let separateChunkOffsets: [Int64] = [0, 500, 1_000, 1_500, 2_000, 5_000, 5_400, 5_800, 6_200, 10_000, 10_300, 10_600, 10_900]
+
+    /// The same word-timed chunk and real Separate path as `SentenceSeparateTests`.
+    @discardableResult
+    private func timedChunk(_ f: QueueFixture, _ text: String, start: Int64, end: Int64, offsets: [Int64]) throws -> Int64 {
+        let tokens = text.split(separator: " ").map(String.init)
+        XCTAssertEqual(tokens.count, offsets.count)
+        let words = zip(tokens, offsets).map { word, offset in
+            TimedTranscript.Word(startUnixMilliseconds: UInt64(start + offset), endUnixMilliseconds: UInt64(start + offset + 300), text: word)
+        }
+        var id: Int64 = 0
+        try f.write { db in
+            try db.execute(sql: "INSERT OR IGNORE INTO segment(id,start_time,uid) VALUES(1,0.0,'00000000-0000-0000-0000-000000000001')")
+            try db.execute(sql: "INSERT INTO transcript_chunk(segment_id,start_time,end_time,text,engine,words) VALUES(1,?,?,?,'fixture',?)",
+                           arguments: [Double(start) / 1000, Double(end) / 1000, text, try TranscriptWordCodec.encode(words, chunkStart: UInt64(start))])
+            id = db.lastInsertedRowID
+            try db.execute(sql: "INSERT INTO transcript_change(segment_id,kind,start_time,end_time,words_changed,created_at) VALUES(1,'added',?,?,1,0)", arguments: [start, end])
+        }
+        return id
+    }
+
+    private func separatedFixture(helloStart: Int64 = t0, longStart: Int64 = t0 + 10_000,
+                                  cutOffset: Int64 = 5_000, offsets: [Int64]? = nil) throws -> (f: QueueFixture, left: ProcessingStore.Conversation, right: ProcessingStore.Conversation, long: Int64) {
+        let f = try QueueFixture()
+        try timedChunk(f, "Hello there.", start: helloStart, end: helloStart + 10_000, offsets: [0, 400])
+        let long = try timedChunk(f, separateChunkText, start: longStart, end: longStart + 20_000, offsets: offsets ?? separateChunkOffsets)
+        try f.builder.drain()
+        let id = try XCTUnwrap(f.store.conversations().first).id
+        let operations = ConversationOperations(store: f.store, settings: { f.settings }, now: { f.now })
+        try operations.separate(id, atTime: longStart + cutOffset)
+        let rows = try f.store.conversations()
+        XCTAssertEqual(rows.count, 2)
+        return (f, rows[0], rows[1], long)
+    }
+
+    private func retrieve(_ database: RecapDatabase, _ question: String, scope: AskStore.Scope,
+                          timeZone: TimeZone? = nil) throws -> [OwnModelAskEvidence.Passage] {
+        let evidence = OwnModelAskEvidence(database: database)
+        return try database.queue.read { db in
+            try evidence.retrieve(db, question: question, scope: scope, previousQuestion: nil, previousAnswer: nil,
+                                  previousSources: [], timeZone: timeZone ?? utc)
+        }
+    }
+
+    func testSeparatedRightPieceIsFoundInConversationPersonAndTopicScopesWithoutLeftLeak() throws {
+        let (f, left, right, _) = try separatedFixture()
+        try f.write { db in
+            try db.execute(sql: "INSERT INTO person(id,name) VALUES(7,'Maya'); INSERT INTO conversation_person(conversation_id,person_id,run_id) VALUES(?,7,1)", arguments: [right.id])
+            try db.execute(sql: "INSERT INTO thread(id,title) VALUES(7,'Payments'); INSERT INTO conversation_thread(conversation_id,thread_id,run_id) VALUES(?,7,1)", arguments: [right.id])
+        }
+        let rightQuote = "You don't lose them. Does that make sense?"
+        let leftQuote = "Because they buy the credits."
+        let rightScope = AskStore.Scope.conversation(start: right.startTime, end: right.endTime)
+        let leftScope = AskStore.Scope.conversation(start: left.startTime, end: left.endTime)
+
+        XCTAssertEqual(try retrieve(f.database, "lose", scope: rightScope).map(\.anchor.quote), [rightQuote])
+        XCTAssertEqual(try retrieve(f.database, "lose", scope: .person(id: 7)).map(\.anchor.quote), [rightQuote])
+        XCTAssertEqual(try retrieve(f.database, "lose", scope: .topic(id: 7)).map(\.anchor.quote), [rightQuote])
+        XCTAssertEqual(try retrieve(f.database, "credits", scope: leftScope).map(\.anchor.quote), [leftQuote])
+
+        XCTAssertTrue(try retrieve(f.database, "credits", scope: rightScope).isEmpty, "left words do not leak into the right scope")
+        XCTAssertTrue(try retrieve(f.database, "lose", scope: leftScope).isEmpty, "right words stay out of the left scope")
+        XCTAssertTrue(try retrieve(f.database, "credits", scope: .person(id: 7)).isEmpty)
+        XCTAssertTrue(try retrieve(f.database, "credits", scope: .topic(id: 7)).isEmpty)
+        XCTAssertTrue(try retrieve(f.database, "xyzzynotfound", scope: rightScope).isEmpty)
+    }
+
+    func testSeparatedPieceDateFollowsTheResolvedPieceWhenTheParentChunkCrossesMidnight() throws {
+        let midnight: Int64 = 1_794_441_600_000 // 2026-11-12 00:00:00 UTC
+        let (f, _, right, _) = try separatedFixture(helloStart: midnight - 15_000, longStart: midnight - 5_000)
+        XCTAssertEqual(right.startTime, midnight)
+        let rightScope = AskStore.Scope.conversation(start: right.startTime, end: right.endTime)
+        let rightQuote = "You don't lose them. Does that make sense?"
+
+        XCTAssertEqual(try retrieve(f.database, "lose on 2026-11-12", scope: rightScope).map(\.anchor.quote), [rightQuote])
+        XCTAssertTrue(try retrieve(f.database, "lose on 2026-11-11", scope: rightScope).isEmpty,
+                      "the date filter uses the resolved right piece, not the parent chunk's start")
+    }
+
+    func testSeparatedPieceDoesNotBroadenWhenTheParentChunkIsHiddenOrPrivate() throws {
+        let (f, left, right, _) = try separatedFixture()
+        let rightScope = AskStore.Scope.conversation(start: right.startTime, end: right.endTime)
+        let rightQuote = "You don't lose them. Does that make sense?"
+        XCTAssertEqual(try retrieve(f.database, "lose", scope: rightScope).map(\.anchor.quote), [rightQuote])
+
+        try f.write { db in
+            try db.execute(sql: "UPDATE conversation SET ambient=1,hidden_reason='media' WHERE id=?", arguments: [left.id])
+        }
+        XCTAssertTrue(try retrieve(f.database, "lose", scope: rightScope).isEmpty,
+                      "a hidden parent chunk owner keeps the right piece out")
+
+        try f.write { db in
+            try db.execute(sql: "UPDATE conversation SET ambient=0,hidden_reason=NULL WHERE id=?", arguments: [left.id])
+            try db.execute(sql: """
+                INSERT INTO rule_processing_interval(rule_id,start_time,end_time,private_level,priority)
+                VALUES('private',?,?,'noCloudAI',0)
+                """, arguments: [left.startTime, right.startTime])
+        }
+        XCTAssertTrue(try retrieve(f.database, "lose", scope: rightScope).isEmpty,
+                      "a private parent chunk stays out even though the right span itself is not covered")
+    }
 }

@@ -110,14 +110,20 @@ struct KeywordSearch: @unchecked Sendable {
     }
     static func key(_ hit: Hit) -> String { "\(hit.anchor.segmentID)-\(hit.anchor.start)" }
 
-    func lines(for question: String, within scope: Scope, limit: Int?) throws -> [Hit] {
+    /// `includingOverlappingChunks` opts in to also reading chunks whose raw start is before a span but whose
+    /// time range crosses it, bounded by `TranscriptCut.lookback`: the right-hand pieces of an owner Separate
+    /// live inside their chunk's original row. Callers that do not opt in keep the exact-start rule.
+    func lines(for question: String, within scope: Scope, limit: Int?, includingOverlappingChunks: Bool = false) throws -> [Hit] {
         guard let match = Self.questionMatch(question), Self.usable(scope), Self.usable(limit) else { return [] }
-        return try database.queue.read { try Self.fetchHits($0, match: match, scope: scope, order: .rank, limit: limit) }
+        return try database.queue.read { try Self.fetchHits($0, match: match, scope: scope, order: .rank, limit: limit,
+                                                             includingOverlappingChunks: includingOverlappingChunks) }
     }
     /// The same read inside a write transaction the caller already holds, so it sees that transaction's own rows.
-    func lines(_ db: Database, for question: String, within scope: Scope, limit: Int?) throws -> [Hit] {
+    func lines(_ db: Database, for question: String, within scope: Scope, limit: Int?,
+               includingOverlappingChunks: Bool = false) throws -> [Hit] {
         guard let match = Self.questionMatch(question), Self.usable(scope), Self.usable(limit) else { return [] }
-        return try Self.fetchHits(db, match: match, scope: scope, order: .rank, limit: limit)
+        return try Self.fetchHits(db, match: match, scope: scope, order: .rank, limit: limit,
+                                  includingOverlappingChunks: includingOverlappingChunks)
     }
     /// Terms the caller already chose. Stop words and short terms are kept (the caller decides); a term
     /// may hold spaces and is then one phrase.
@@ -242,7 +248,7 @@ struct KeywordSearch: @unchecked Sendable {
           ORDER BY o.start_time DESC,o.end_time DESC,o.id LIMIT 1)
         """
     private static func fetchHits(_ db: Database, match: String, scope: Scope, order: Order, limit: Int?,
-                                  owners: OwnerFilter? = nil) throws -> [Hit] {
+                                  owners: OwnerFilter? = nil, includingOverlappingChunks: Bool = false) throws -> [Hit] {
         var sql = """
             SELECT t.segment_id,
               CAST(round(t.start_time*1000) AS INTEGER) AS start_ms,
@@ -257,13 +263,23 @@ struct KeywordSearch: @unchecked Sendable {
         var arguments: StatementArguments = [match]
         if case .spans(let spans) = scope {
             let json = "[" + spans.filter { $0.end > $0.start }.map { "[\($0.start),\($0.end)]" }.joined(separator: ",") + "]"
+            let exact = """
+                (t.start_time >= (json_extract(sp.value,'$[0]') - 1)/1000.0
+                  AND t.start_time < (json_extract(sp.value,'$[1]') + 1)/1000.0
+                  AND CAST(round(t.start_time*1000) AS INTEGER) >= json_extract(sp.value,'$[0]')
+                  AND CAST(round(t.start_time*1000) AS INTEGER) < json_extract(sp.value,'$[1]'))
+                """
+            let overlapping = """
+                (t.start_time >= (json_extract(sp.value,'$[0]') - \(TranscriptCut.lookback) - 1)/1000.0
+                  AND t.start_time < json_extract(sp.value,'$[0]')/1000.0
+                  AND t.end_time > (json_extract(sp.value,'$[0]') - 1)/1000.0
+                  AND CAST(round(t.start_time*1000) AS INTEGER) < json_extract(sp.value,'$[0]')
+                  AND CAST(round(t.end_time*1000) AS INTEGER) > json_extract(sp.value,'$[0]'))
+                """
+            let matchSpan = includingOverlappingChunks ? "(\(exact) OR \(overlapping))" : exact
             sql += """
 
-                  AND EXISTS(SELECT 1 FROM json_each(?) sp
-                    WHERE t.start_time >= (json_extract(sp.value,'$[0]') - 1)/1000.0
-                      AND t.start_time < (json_extract(sp.value,'$[1]') + 1)/1000.0
-                      AND CAST(round(t.start_time*1000) AS INTEGER) >= json_extract(sp.value,'$[0]')
-                      AND CAST(round(t.start_time*1000) AS INTEGER) < json_extract(sp.value,'$[1]'))
+                  AND EXISTS(SELECT 1 FROM json_each(?) sp WHERE \(matchSpan))
                 """
             arguments += [json]
         }
