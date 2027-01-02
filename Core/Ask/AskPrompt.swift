@@ -33,7 +33,8 @@ struct AskContextInput: Hashable {
             .map { .span(start: start, end: end, segment: $0) }
     }
 
-    /// Available provenance of a made file: its citation anchors and copied input rows.
+    /// Use the file's saved evidence and the inputs of the exchange that made it.
+    /// Uncited files can have no evidence of their own even when their exchange recorded it.
     static func madeFileInputs(_ db: Database, madeItemID: Int64) throws -> [AskContextInput] {
         var inputs: [AskContextInput] = []
         for row in try Row.fetchAll(db, sql: "SELECT segment_id,start_time,end_time FROM made_item_source WHERE made_item_id=? ORDER BY start_time,end_time,segment_id,ref", arguments: [madeItemID]) {
@@ -46,6 +47,9 @@ struct AskContextInput: Hashable {
             }
             if let person: Int64 = row["person_id"] { inputs.append(.person(person)) }
             if let topic: Int64 = row["topic_id"] { inputs.append(.topic(topic)) }
+        }
+        if let owner = try Int64.fetchOne(db, sql: "SELECT exchange_id FROM made_item WHERE id=?", arguments: [madeItemID]) {
+            inputs += try AskPrompt.inheritedInputs(db, exchangeID: owner)
         }
         return inputs
     }
@@ -303,7 +307,7 @@ struct AskPrompt {
 
     /// What a replayed personal history exchange carried. Old exchanges contribute only rows that exist:
     /// their citations, recorded inputs and scope, never guessed tool evidence.
-    private static func inheritedInputs(_ db: Database, exchangeID: Int64) throws -> [AskContextInput] {
+    fileprivate static func inheritedInputs(_ db: Database, exchangeID: Int64) throws -> [AskContextInput] {
         var inputs: [AskContextInput] = []
         for row in try Row.fetchAll(db, sql: "SELECT segment_id,start_time,end_time FROM ask_exchange_source WHERE exchange_id=? ORDER BY start_time,end_time,segment_id,ref", arguments: [exchangeID]) {
             inputs.append(.span(start: row["start_time"], end: row["end_time"], segment: row["segment_id"]))

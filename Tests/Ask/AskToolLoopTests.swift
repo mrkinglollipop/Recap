@@ -190,6 +190,47 @@ final class AskToolLoopTests: XCTestCase {
         }
     }
 
+    func testForgettingConversationRemovesAnotherThreadsAnswerFromItsUncitedFile() async throws {
+        let f = try AskToolFixture()
+        func ask(_ question: String, reading kind: String, id: String, parts: [String], answer: String) async throws -> AskService.ExchangeID {
+            let http = AskFakeHTTP([
+                AskToolFixture.response(calls: [AskToolFixture.function("read", ["what": kind, "id": id, "parts": parts, "page": ""])]),
+                AskToolFixture.response(text: answer)
+            ])
+            let service = f.service(http)
+            let exchange = try service.start(question: question, scope: .everything, label: "")
+            guard case .answered = await service.run(exchange, question: question, scope: .everything) else {
+                throw AskStore.StoreError.invalidInput
+            }
+            return exchange
+        }
+        func file(from id: String, title: String) async throws -> String {
+            let owner = try await ask("Make notes", reading: "conversation", id: id, parts: ["summary"], answer: title)
+            return try f.write { db in
+                try f.asks.addMadeItem(db, exchangeID: owner.id, exchangeUID: owner.uid, kind: .document,
+                                      title: title, spec: "{}", specVersion: 2, sources: [])
+            }
+        }
+
+        let forgotten = try await file(from: "1", title: "Deck notes")
+        let kept = try await file(from: "2", title: "Footings notes")
+        let dependent = try await ask("Read the deck notes", reading: "file", id: forgotten, parts: [], answer: "Deck file answer")
+        let unrelated = try await ask("Read the footings notes", reading: "file", id: kept, parts: [], answer: "Footings file answer")
+        let root = f.made.root
+        let repository = try TranscriptRepository(database: f.database, root: root, rewriteAfterCommit: false)
+        let store = ProcessingStore(database: f.database)
+        let builder = ConversationBuilder(store: store, coverage: { try repository.coverage(in: $0) }, settings: { .current() })
+        let forget = ProcessingForget(database: f.database, repository: repository, builder: builder, store: store, settings: { .current() },
+                                      stopPlayback: { _ in }, cancelTransfers: {}, root: root, temporaryDirectory: f.made.temporary)
+        let ranges = try forget.ranges(start: MadeFixture.t1 - 60_000, end: MadeFixture.t1 + 1_200_000)
+        let outcome = try forget.commit(ranges: ranges)
+        XCTAssertTrue(outcome.deletedConversations.contains(1))
+        XCTAssertEqual(try f.asks.exchanges(threadID: dependent.threadID).map(\.answer), [AskStore.removedAnswer])
+        XCTAssertEqual(try f.asks.exchanges(threadID: unrelated.threadID).map(\.answer), ["Footings file answer"])
+        XCTAssertNil(try f.asks.madeItem(uid: forgotten))
+        XCTAssertNotNil(try f.asks.madeItem(uid: kept))
+    }
+
     func testDeviceAskRecordsUncitedToolInputs() async throws {
         struct UncitedDevice: AskDeviceEngine {
             func respond(request: AskWireRequest, tools: [ProviderToolDefinition], call: @escaping @Sendable (ProviderToolCall) async throws -> String) async throws -> String {
