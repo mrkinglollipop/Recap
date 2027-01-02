@@ -69,6 +69,82 @@ final class OwnModelSummaryTests: XCTestCase {
         XCTAssertEqual(nextCalls.value, 1)
     }
 
+    func testSummaryThinkingOnlySurfacesItsOwnErrorWithoutRetryingAsIncomplete() async throws {
+        let fixture = try QueueFixture()
+        let defaults = try AccountSettings(database: fixture.database)
+        let selection = OwnModelSelection(defaults: defaults, items: FakeArchiveSecItems())
+        let id = try selection.activate(endpoint: OwnModelEndpoint("https://desk.example.com/proxy"),
+                                        model: .init(id: "fixture", context: 8192), key: nil)
+        let calls = Box(0)
+        let client = OwnModelClient { request, _, _ in
+            calls.value += 1
+            XCTAssertEqual(request.url?.absoluteString, "https://desk.example.com/proxy/v1/chat/completions")
+            return (200, try JSONSerialization.data(withJSONObject: [
+                "choices": [["finish_reason": "length", "message": ["content": "", "reasoning": "A long thought"]]]
+            ]))
+        }
+        let router = OwnModelSummaryRouter(next: OtherRoute(called: Box(0)), selection: selection,
+                                           onDeviceOnly: { false }, client: client)
+        var requested = StructuredRequest(model: OwnModelSelection.modelID(id), system: "Summarize from the input.",
+                                          input: "A fixture summary input.", schemaName: "topic_summary", schema: .object([:]))
+        requested.provider = .ownModel
+        do {
+            _ = try await router.summarize(requested)
+            XCTFail("Thinking-only output must not be treated as an incomplete max_tokens reply")
+        } catch let error as OwnModelError {
+            XCTAssertEqual(error, .thinkingOnly)
+        }
+        XCTAssertEqual(calls.value, 1)
+    }
+
+    func testSummaryFromDetectedOllamaSendsReasoningEffortNone() async throws {
+        let fixture = try QueueFixture()
+        let defaults = try AccountSettings(database: fixture.database)
+        let selection = OwnModelSelection(defaults: defaults, items: FakeArchiveSecItems())
+        let id = try selection.activate(endpoint: OwnModelEndpoint("https://desk.example.com"),
+                                        model: .init(id: "fixture"), key: nil)
+        let bodies = Box<[[String: Any]]>([])
+        let client = OwnModelClient { request, _, _ in
+            switch request.url?.path {
+            case "/api/ps":
+                return (200, Data(#"{"models":[{"name":"fixture","context_length":32768}]}"#.utf8))
+            case "/v1/chat/completions":
+                let object = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+                bodies.value.append(object)
+                return (200, Data(#"{"choices":[{"finish_reason":"stop","message":{"content":"{\"summary\":\"Fixture\"}"}}]}"#.utf8))
+            default: return (404, Data())
+            }
+        }
+        let router = OwnModelSummaryRouter(next: OtherRoute(called: Box(0)), selection: selection,
+                                           onDeviceOnly: { false }, client: client)
+        var requested = StructuredRequest(model: OwnModelSelection.modelID(id), system: "Summarize from the input.",
+                                          input: "A fixture summary input.", schemaName: "topic_summary", schema: .object([:]))
+        requested.provider = .ownModel
+        let result = try await router.summarize(requested)
+        XCTAssertEqual(result.json?["summary"]?.string, "Fixture")
+        XCTAssertEqual(bodies.value.count, 1)
+        XCTAssertEqual(bodies.value.first?["reasoning_effort"] as? String, "none")
+    }
+
+    func testSummaryVisibleJSONCutByLengthStillReturnsIncompleteForRetry() async throws {
+        let fixture = try QueueFixture()
+        let defaults = try AccountSettings(database: fixture.database)
+        let selection = OwnModelSelection(defaults: defaults, items: FakeArchiveSecItems())
+        let id = try selection.activate(endpoint: OwnModelEndpoint("https://desk.example.com/proxy"),
+                                        model: .init(id: "fixture", context: 8192), key: nil)
+        let client = OwnModelClient { _, _, _ in
+            (200, Data(#"{"choices":[{"finish_reason":"length","message":{"content":"{\"summary\":\"Fixture\"}"}}]}"#.utf8))
+        }
+        let router = OwnModelSummaryRouter(next: OtherRoute(called: Box(0)), selection: selection,
+                                           onDeviceOnly: { false }, client: client)
+        var requested = StructuredRequest(model: OwnModelSelection.modelID(id), system: "Summarize from the input.",
+                                          input: "A fixture summary input.", schemaName: "topic_summary", schema: .object([:]))
+        requested.provider = .ownModel
+        let result = try await router.summarize(requested)
+        XCTAssertEqual(result.outcome, .incomplete)
+        XCTAssertEqual(result.stopReason, "max_tokens")
+    }
+
     func testActivatingOwnModelDuringFirstPaidResponseStopsPaidRetryAndFallback() async throws {
         for fallback in [false, true] {
             let fixture = try QueueFixture()

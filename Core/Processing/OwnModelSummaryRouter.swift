@@ -83,7 +83,8 @@ struct OwnModelSummaryRouter: TopicSummaryClient {
         let description = try await client.metadata(profile.model, endpoint: profile.endpoint, key: profile.key, allowWarmup: true)
         do {
             let data = try await client.recap(profile.endpoint, key: profile.key, model: description.id, context: description.context,
-                                              system: request.system, input: request.input, schema: schema, outputCap: request.effectiveOutputCap)
+                                              system: request.system, input: request.input, schema: schema,
+                                              outputCap: request.effectiveOutputCap, runtime: description.runtime)
             _ = try permits()
             return .init(json: try JSONDecoder().decode(ProviderJSON.self, from: data), usage: .init(), cost: Self.free,
                          responseID: nil, outcome: .completed)

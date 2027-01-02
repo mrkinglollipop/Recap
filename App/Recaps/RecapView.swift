@@ -706,7 +706,7 @@ struct RecapView: View {
     private func retryTranscription() {
         guard !retryingTranscription else { return }
         retryingTranscription = true; transcriptionRetryError = nil
-        let ids = Set(conversation.stoppedDraftSpans.map(\.segmentID))
+        let ids = TranscriptionRetry.stoppedSegmentIDs(for: conversation, progress: transcription.transcriptionProgress)
         Task {
             defer { retryingTranscription = false }
             do { try await transcription.reTranscribeOldConversations(segmentIDs: ids) }

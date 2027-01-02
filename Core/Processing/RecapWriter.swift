@@ -3,10 +3,11 @@ import Foundation
 /// First recap: wording for who wrote a recap and why its queued model could not write it.
 /// Nothing here picks another model: no automatic hand-off.
 enum RecapWriter {
-    /// The quiet line at the end of a recap: "Written by Claude Haiku 5.5" or "Written on this iPhone".
-    /// nil for a writer the app no longer names (an older provider's run, a journal replay).
-    static func writtenBy(origin: String, model: String) -> String? {
+    /// The quiet line at the end of a recap: "Written by Claude Haiku 5.5", "Written by Recap Cloud" or
+    /// "Written on this iPhone". nil for a writer the app no longer names (an older provider's run, a journal replay).
+    static func writtenBy(origin: String, model: String, hosted: Bool = false) -> String? {
         if origin == "device" { return "Written on this iPhone" }
+        if hosted, origin == "cloud" { return "Written by Recap Cloud" }
         guard origin == "cloud", AIModels.vendor(of: model) != nil else { return nil }
         return "Written by " + AIModels.fullTitle(model: model)
     }
@@ -51,11 +52,13 @@ enum RecapWriter {
     static func ownModelStep(_ error: String?) -> String {
         switch code(error) {
         case OwnModelRecapRetry.context:
-            "Your transcript is saved. Choose a model with a larger context window."
+            "Your transcript is saved. Raise the model’s context window to at least 16K in Ollama or LM Studio, or choose a larger model."
         case OwnModelRecapRetry.connection:
             "Your transcript is saved. Check the connection in AI Settings and try again."
         case OwnModelRecapRetry.settings:
             "Your transcript is saved. Check that the model is available, or choose another one."
+        case OwnModelRecapRetry.thinking:
+            "Your transcript is saved. This model spent its reply on thinking and wrote no answer. Choose a non-thinking model or turn off thinking in your model server."
         case "incomplete":
             "Your transcript is saved. The answer was cut short. Try another model."
         default:

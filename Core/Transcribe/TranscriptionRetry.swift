@@ -38,6 +38,13 @@ enum TranscriptionRetry {
         try db.execute(sql: "INSERT INTO setting(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                        arguments: [key(segment: segment, engine: engine), value])
     }
+    /// The segment IDs a Retry tap resets: the stopped draft spans when the page shows the
+    /// draft notice, otherwise the stopped segments in transcription progress (imported
+    /// recordings never have draft spans).
+    static func stoppedSegmentIDs(for conversation: RecapConversation, progress: [SegmentTranscriptionProgress]) -> Set<Int64> {
+        guard conversation.draftSpans.isEmpty else { return Set(conversation.stoppedDraftSpans.map(\.segmentID)) }
+        return progress.stoppedSegmentIDs(for: conversation)
+    }
     static func reset(_ db: Database, segment: Int64) throws {
         try db.execute(sql: "INSERT INTO setting(key,value) VALUES(?,'1') ON CONFLICT(key) DO UPDATE SET value=excluded.value", arguments: ["cost1.transcription.reset." + String(segment)])
         try db.execute(sql: "DELETE FROM setting WHERE substr(key,1,?)=?", arguments: [(prefix + String(segment) + ".").count, prefix + String(segment) + "."])

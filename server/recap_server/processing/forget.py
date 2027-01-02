@@ -9,8 +9,8 @@ For one forget on one segment, in the caller's transaction:
 
 1. The tombstone (`processing_forget`): uid and times only, kept until the account is deleted.
 2. A range covering the segment's whole `[start_ms, end_ms]`: the segment row, its chunks, uploads and results go,
-   open jobs are `cancelled` (job ids and states are kept, 6.4), and every file and remote object of every generation
-   is queued for purge.
+   ordinary open jobs are `cancelled` (receipts are kept, 6.4), hosted jobs are removed, and every file and
+   remote object of every generation is queued for purge.
 3. Otherwise the audio is rewritten in memory: each record whose frame the range selects keeps its header and clocks
    and gets the canonical silence packet `f8 ff fe` (the phone's R63 rule, `CaptureFileRewriter.removeFrames`, ported
    line for line). It is stored as `generation + 1`, the old generation is queued for purge, and an open job is
@@ -506,7 +506,14 @@ def _delete_whole(conn, account_id, segment_uid, tier, tag, now_ms, queued):
     for file, location in conn.execute('SELECT file, location FROM processing_chunk WHERE account_id = ? '
                                        'AND segment_uid = ?', (account_id, segment_uid)).fetchall():
         _queue_chunk(conn, account_id, file, location, tier, tag, now_ms, queued)
-    _cancel_open(conn, account_id, segment_uid, now_ms)
+    if hosted_invites.owner_for_storage(conn, account_id) is None:
+        _cancel_open(conn, account_id, segment_uid, now_ms)
+    else:
+        # Keep the feed positions monotonic without retaining the deleted job IDs.
+        conn.execute("UPDATE processing_job_event SET job_id = '' WHERE account_id = ? AND job_id IN "
+                     '(SELECT job_id FROM processing_job WHERE account_id = ? AND segment_uid = ?)',
+                     (account_id, account_id, segment_uid))
+        conn.execute('DELETE FROM processing_job WHERE account_id = ? AND segment_uid = ?', (account_id, segment_uid))
     conn.execute('DELETE FROM processing_result WHERE account_id = ? AND segment_uid = ?', (account_id, segment_uid))
     conn.execute('DELETE FROM processing_speech WHERE account_id = ? AND segment_uid = ?', (account_id, segment_uid))
     conn.execute('DELETE FROM processing_chunk WHERE account_id = ? AND segment_uid = ?', (account_id, segment_uid))

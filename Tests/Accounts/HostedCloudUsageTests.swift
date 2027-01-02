@@ -12,6 +12,26 @@ final class HostedCloudUsageTests: XCTestCase {
         XCTAssertTrue(quota.detail.hasSuffix(notice.detail))
     }
 
+    func testAudioRemainingShowsHoursAndMinutesWithoutRoundingAwaySmallUse() throws {
+        XCTAssertEqual(HostedCloudUsageWords.units(60 * 3_600_000 - 3_000, for: .audio), "59 h 59 min")
+        XCTAssertEqual(HostedCloudUsageWords.units(59 * 3_600_000 + 59 * 60_000, for: .audio), "59 h 59 min")
+        XCTAssertEqual(HostedCloudUsageWords.units(60 * 3_600_000, for: .audio), "60 h")
+        XCTAssertEqual(HostedCloudUsageWords.units(60 * 3_600_000 - 3_000, for: .audio, abbreviated: false), "59 hours 59 minutes")
+        XCTAssertEqual(HostedCloudUsageWords.units(3_600_000, for: .audio, abbreviated: false), "1 hour")
+        XCTAssertEqual(HostedCloudUsageWords.units(29 * 3_600_000, for: .audio, abbreviated: false), "29 hours")
+        XCTAssertEqual(HostedCloudUsageWords.units(90_000, for: .audio), "1 min")
+        XCTAssertEqual(HostedCloudUsageWords.units(30_000, for: .audio), "<1 min")
+        XCTAssertEqual(HostedCloudUsageWords.units(0, for: .audio), "0 h")
+        let usage = try JSONDecoder().decode(HostedCloudUsage.self, from: Data("""
+            {"features":["audio","recap","ask","summary"],"stop_reason":null,"request_limits":{},
+            "audio":{"used":180000003,"reserved":0,"limit":216000000,"reset_at_ms":null},
+            "recap":{"used":0,"reserved":0,"limit":300,"reset_at_ms":null},
+            "ask":{"used":0,"reserved":0,"limit":300,"reset_at_ms":null},
+            "summary":{"used":0,"reserved":0,"limit":400,"reset_at_ms":null}}
+            """.utf8))
+        XCTAssertEqual(HostedCloudUsageNotice.make(from: usage)?.title, "9 hours 59 minutes of Cloud transcription left")
+    }
+
     func testReservationsCountAndOneLimitDoesNotPauseTheOthers() throws {
         let usage = try fixture()
         XCTAssertEqual(usage.status(for: .audio), .near)

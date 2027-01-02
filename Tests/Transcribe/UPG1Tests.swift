@@ -416,3 +416,44 @@ extension UPG1Tests {
         XCTAssertEqual(try texts(r), ["Paid first", "Paid second"])
     }
 }
+
+extension UPG1Tests {
+    /// Imported recordings never carry draft spans. Retry must find the stopped part in
+    /// transcription progress and reset only that part, leaving a finished part alone.
+    func testImportedRetryTargetsOnlyStoppedSegmentAndLeavesFinishedPartAlone() async throws {
+        let r = try fixture(segments: [["Stopped draft"], ["Finished part"]])
+        let cloud = cloud
+        let importID: Int64 = 1
+        try await r.database.queue.write { db in
+            try db.execute(sql: "INSERT INTO outside_import(id,uid,kind,door,recorded_at,time_source,time_known,state,created_at) VALUES(?,'rty-import','audio','picker',100000,'owner',1,'ready',0)", arguments: [importID])
+            try db.execute(sql: "UPDATE segment SET import_id=?", arguments: [importID])
+            try TranscriptionRetry.write(db, segment: 1, engine: cloud.checkpointKey,
+                state: .init(attempts: 3, lastAt: Int64(Self.fixtureNow.timeIntervalSince1970 * 1000), failures: 3, refusals: 3))
+        }
+        let setupCalls = Box(0)
+        let setup = TranscriptionUpgradeQueue(repository: r, now: { Self.fixtureNow }, settle: nil, brief: nil) {
+            .init(provenance: cloud, maxChunkSeconds: 30, makeEngines: self.scripted([.success("Cloud finished part")], calls: setupCalls))
+        }
+        try await setup.catchUp()
+        XCTAssertEqual(setupCalls.value, 1, "Only the finished part upgrades while the other is stopped")
+        let work = try await setup.pendingWork()
+        XCTAssertEqual(work[1]?.blocked, TranscriptionRetry.stoppedMessage)
+        XCTAssertNil(work[2])
+        let values = try await TranscriptionProgressReader().read(repository: r, work: work)
+        let card = RecapConversation(id: "import-1", startMilliseconds: 100_000, endMilliseconds: 500_000, lines: [], importID: importID)
+        XCTAssertTrue(card.draftSpans.isEmpty, "Imports never carry draft spans")
+        XCTAssertEqual(values.blockedReason(for: card), TranscriptionRetry.stoppedMessage)
+        let ids = TranscriptionRetry.stoppedSegmentIDs(for: card, progress: values)
+        XCTAssertEqual(ids, [1], "Only the stopped part of the import is retried")
+        let retryCalls = Box(0)
+        let retry = TranscriptionUpgradeQueue(repository: r, now: { Self.fixtureNow }, settle: nil, brief: nil) {
+            .init(provenance: cloud, maxChunkSeconds: 30, makeEngines: self.scripted([.success("Cloud stopped draft")], calls: retryCalls))
+        }
+        try await retry.enqueueOldConversations(segmentIDs: ids)
+        XCTAssertEqual(try scalar(r, "SELECT count(*) FROM transcription_upgrade_request"), 1)
+        XCTAssertEqual(try scalar(r, "SELECT count(*) FROM transcription_upgrade_request WHERE segment_id=1"), 1)
+        try await retry.catchUp()
+        XCTAssertEqual(retryCalls.value, 1, "The finished part is not bought again")
+        XCTAssertEqual(try texts(r), ["Cloud stopped draft", "Cloud finished part"])
+    }
+}

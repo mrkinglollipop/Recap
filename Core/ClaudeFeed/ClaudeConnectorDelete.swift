@@ -35,6 +35,8 @@ enum ClaudeConnectorDelete {
                         guard hull.start == hull.chosenStart, hull.end == hull.chosenEnd else { throw ambiguous }
                     }
                     let outcome = try engine.steps.apply(db, hulls: hulls, journal: true)
+                    // Keep the range-only server Forget here: Undo can restore the original local
+                    // recording before the rewrite lands, and cannot withdraw a whole server purge.
                     try finish(db)
                     return outcome
                 }

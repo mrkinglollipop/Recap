@@ -61,6 +61,33 @@ final class TP1ProgressTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(values.progress(for: imported)).fraction, 0.5)
         XCTAssertNil(Array(values.prefix(1)).progress(for: conversation))
     }
+
+    func testRetryIDsFindStoppedImportedLiveAndDraftSegments() throws {
+        let importedStopped = SegmentTranscriptionProgress(segmentID: 3, importID: 7, start: 0, end: 1000,
+            progress: .init(completed: 1,total: 1), pending: false, blocked: TranscriptionRetry.stoppedMessage)
+        let importedFinished = SegmentTranscriptionProgress(segmentID: 4, importID: 7, start: 1000, end: 2000,
+            progress: .init(completed: 1,total: 1), pending: false)
+        let liveStopped = SegmentTranscriptionProgress(segmentID: 5, importID: nil, start: 0, end: 1000,
+            progress: .init(completed: 1,total: 1), pending: false, blocked: TranscriptionRetry.stoppedMessage)
+        let liveFinished = SegmentTranscriptionProgress(segmentID: 6, importID: nil, start: 1000, end: 2000,
+            progress: .init(completed: 1,total: 1), pending: false)
+        let values = [importedStopped, importedFinished, liveStopped, liveFinished]
+        var imported = RecapConversation(id: "import", startMilliseconds: 0, endMilliseconds: 2000, lines: [], importID: 7)
+        XCTAssertEqual(TranscriptionRetry.stoppedSegmentIDs(for: imported, progress: values), [3],
+                       "An import retries its stopped segment, not its finished one or a live segment")
+        var live = RecapConversation(id: "live", startMilliseconds: 0, endMilliseconds: 2000, lines: [])
+        XCTAssertTrue(live.draftSpans.isEmpty)
+        XCTAssertEqual(TranscriptionRetry.stoppedSegmentIDs(for: live, progress: values), [5],
+                       "A live conversation without draft spans finds its stopped segment in progress")
+        live.draftSpans = [
+            RecapDraftSpan(segmentID: 8, startMilliseconds: 0, endMilliseconds: 1000, stopped: false),
+            RecapDraftSpan(segmentID: 9, startMilliseconds: 1000, endMilliseconds: 2000, stopped: true)
+        ]
+        XCTAssertEqual(TranscriptionRetry.stoppedSegmentIDs(for: live, progress: values), [9],
+                       "The existing draft case still retries only its stopped draft spans")
+        imported.draftSpans = [RecapDraftSpan(segmentID: 10, startMilliseconds: 0, endMilliseconds: 1000, stopped: true)]
+        XCTAssertEqual(TranscriptionRetry.stoppedSegmentIDs(for: imported, progress: values), [10])
+    }
 }
 
 final class TP1CheckpointTests: XCTestCase {
