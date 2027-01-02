@@ -418,4 +418,66 @@ final class OwnModelAskEvidenceTests: XCTestCase {
         XCTAssertTrue(try retrieve(f.database, "lose", scope: rightScope).isEmpty,
                       "a private parent chunk stays out even though the right span itself is not covered")
     }
+
+    // MARK: - Scoped untimed imports and dated candidate prefilters
+
+    func testScopedUntimedImportUsesItsLaneInsteadOfItsZeroWidthCardSpan() throws {
+        let f = try QueueFixture()
+        try FileManager.default.createDirectory(at: f.uploads, withIntermediateDirectories: true)
+        let repository = try TranscriptRepository(database: f.database, root: f.uploads, rewriteAfterCommit: false)
+        let imports = ImportStore(repository: repository, now: { Date(timeIntervalSince1970: Double(f.now) / 1000) })
+        let confirmed = t0
+        let text = "banana untimed import note"
+        let parsed = try TranscriptParser.parse(pastedText: text)
+        let imported = try imports.commitText(parsed, confirmedTime: Date(timeIntervalSince1970: Double(confirmed) / 1000),
+                                              door: "paste", contentHash: "untimed-import-one", bytes: text.utf8.count, timeKnown: false)
+        let other = "banana other untimed import"
+        let otherParsed = try TranscriptParser.parse(pastedText: other)
+        _ = try imports.commitText(otherParsed, confirmedTime: Date(timeIntervalSince1970: Double(confirmed + 2_000) / 1000),
+                                   door: "paste", contentHash: "untimed-import-two", bytes: other.utf8.count, timeKnown: false)
+        try f.chunk("Me: banana nearby pendant", confirmed - 5_000, confirmed)
+        try f.builder.drain()
+
+        let lane = try f.database.queue.read { db in
+            try XCTUnwrap(Row.fetchOne(db, sql: "SELECT start_time,end_time FROM conversation WHERE import_id=? AND state!='merged'", arguments: [imported.id]))
+        }
+        XCTAssertEqual(lane["start_time"] as Int64, confirmed)
+        XCTAssertEqual(lane["end_time"] as Int64, confirmed)
+
+        let passages = try retrieve(f.database, "banana", scope: .conversation(start: confirmed, end: confirmed))
+        XCTAssertEqual(passages.map(\.anchor.quote), [text])
+    }
+
+    func testDatePrefilterBeforeCandidateLimitFindsOlderDayWithoutGuessingYear() throws {
+        let f = try AskToolFixture()
+        for i in 0..<40 {
+            let start = MadeFixture.t2 + Int64(i) * 1_000
+            try addLine(f, segment: 2, startMilliseconds: start, endMilliseconds: start + 500, text: "Me: banana")
+        }
+        let lastYear = MadeFixture.t1 - 365 * 86_400_000
+        try addLine(f, segment: 1, startMilliseconds: lastYear, endMilliseconds: lastYear + 5_000, text: "Dan: banana last year")
+
+        let passages = try retrieve(f, "banana on November 3?")
+        let quotes = Set(passages.map(\.anchor.quote))
+        XCTAssertTrue(quotes.contains(fixtureLine), "older requested day survives the candidate limit")
+        XCTAssertTrue(quotes.contains("Dan: banana last year"), "a date without a year matches the same month and day in any year")
+        XCTAssertFalse(quotes.contains("Me: banana"))
+    }
+
+    func testDatePrefilterUsesTheDeviceTimeZoneBeforeCandidateLimit() throws {
+        let f = try AskToolFixture()
+        for i in 0..<40 {
+            let start = MadeFixture.t3 + Int64(i) * 1_000
+            try addLine(f, segment: 2, startMilliseconds: start, endMilliseconds: start + 500, text: "Me: banana")
+        }
+        // 2026-11-03 23:30 UTC is 2026-11-04 01:30 in UTC+2.
+        let nearMidnight = MadeFixture.t1 + 8 * 3_600_000 + 15 * 60_000
+        try addLine(f, segment: 2, startMilliseconds: nearMidnight, endMilliseconds: nearMidnight + 5_000, text: "Dan: banana near midnight")
+        let zone = TimeZone(secondsFromGMT: 2 * 3_600)!
+
+        let passages = try retrieve(f, "banana on November 4?", timeZone: zone)
+        let quotes = Set(passages.map(\.anchor.quote))
+        XCTAssertTrue(quotes.contains("Dan: banana near midnight"))
+        XCTAssertFalse(quotes.contains("Me: banana"))
+    }
 }

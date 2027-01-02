@@ -64,18 +64,17 @@ struct OwnModelAskEvidence {
             // chunks, so a right-hand Separate piece can be found and checked by its resolved line instead
             // of being rejected through the parent chunk's owner before resolution.
             let useOverlappingLookup = !resolvedScope.isEverything
+            let dateWindows: [KeywordSearch.Span]? = try dateFilter.map { try $0.prefilterWindows(in: db) }
             for pass in passes.sorted(by: { $0.tier > $1.tier }) {
                 guard best.count < searchSlots else { return }
                 let within = pass.spans.map { KeywordSearch.Scope.spans($0) } ?? resolvedScope.keywordScope
                 let hits = try keyword.lines(db, for: pass.text, within: within, limit: evidenceCandidateLimit,
-                                             includingOverlappingChunks: useOverlappingLookup)
+                                             includingOverlappingChunks: useOverlappingLookup,
+                                             dateWindows: dateWindows)
                 let queryTokens = Set(KeywordSearch.words(in: pass.text).map(\.token))
                 for (rank, hit) in hits.enumerated() {
                     guard best.count < searchSlots else { break }
-                    if !useOverlappingLookup {
-                        guard resolvedScope.allows(hit) else { continue }
-                        if let dateFilter, !dateFilter.matches(hit.anchor.start) { continue }
-                    }
+                    if !useOverlappingLookup, !resolvedScope.allows(hit) { continue }
                     let lines = try lookup.resolveHit(hit, queryTokens: queryTokens)
                     for line in lines {
                         guard resolvedScope.allows(line) else { continue }
@@ -395,9 +394,13 @@ fileprivate extension OwnModelAskEvidence {
             for row in rows {
                 let id: Int64 = row["id"]
                 let start: Int64 = row["start_time"], end: Int64 = row["end_time"]
-                let inclusiveEnd = end == Int64.max ? end : end + 1
                 ids.insert(id)
                 if let uid: String = row["import_uid"] { imports.insert(uid) }
+                // Import lanes are searched by their outside_import identity, never by their card span:
+                // an untimed text import's card is zero-width after its chunks end.
+                let importID: Int64? = row["import_id"]
+                guard importID == nil else { continue }
+                let inclusiveEnd = end == Int64.max ? end : end + 1
                 guard inclusiveEnd > start else { continue }
                 let spanKey = "\(start)-\(inclusiveEnd)"
                 guard seen.insert(spanKey).inserted else { continue }
@@ -415,7 +418,9 @@ fileprivate extension OwnModelAskEvidence {
         }
 
         var keywordScope: KeywordSearch.Scope {
-            isEverything ? .everything : .spans(spans)
+            if isEverything { return .everything }
+            if allowedImportUIDs.isEmpty { return .spans(spans) }
+            return .scoped(spans: spans, importUIDs: allowedImportUIDs.sorted())
         }
 
         func allows(_ hit: KeywordSearch.Hit) -> Bool {
@@ -447,6 +452,45 @@ fileprivate extension OwnModelAskEvidence {
             guard found.month == month, found.day == day else { return false }
             if let year { return found.year == year }
             return true
+        }
+
+        /// Local-day windows in the device time zone, for filtering candidates before LIMIT. A date without
+        /// a year matches every year present in the transcript table (plus a crossing year), never a guess.
+        func prefilterWindows(in db: Database) throws -> [KeywordSearch.Span] {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = timeZone
+            func dayWindow(_ year: Int) -> KeywordSearch.Span? {
+                var components = DateComponents()
+                components.year = year
+                components.month = month
+                components.day = day
+                guard let raw = calendar.date(from: components) else { return nil }
+                let found = calendar.dateComponents([.year, .month, .day], from: raw)
+                guard found.year == year, found.month == month, found.day == day else { return nil }
+                let startDate = calendar.startOfDay(for: raw)
+                guard let next = calendar.date(byAdding: .day, value: 1, to: startDate) else { return nil }
+                let start = Int64((startDate.timeIntervalSince1970 * 1000).rounded())
+                let end = Int64((next.timeIntervalSince1970 * 1000).rounded())
+                guard end > start else { return nil }
+                return .init(start: start, end: end)
+            }
+            if let year {
+                return [dayWindow(year)].compactMap { $0 }
+            }
+            let bounds = try Row.fetchOne(db, sql: """
+                SELECT (SELECT start_time FROM transcript_chunk ORDER BY start_time LIMIT 1) AS lo,
+                       (SELECT start_time FROM transcript_chunk ORDER BY start_time DESC LIMIT 1) AS hi
+                """)
+            guard let loSeconds: Double = bounds?["lo"], let hiSeconds: Double = bounds?["hi"] else { return [] }
+            let loYear = calendar.component(.year, from: Date(timeIntervalSince1970: loSeconds))
+            let hiYear = calendar.component(.year, from: Date(timeIntervalSince1970: hiSeconds)) + 1
+            guard loYear <= hiYear else { return [] }
+            let lastYear = min(hiYear, loYear + 500)
+            var windows: [KeywordSearch.Span] = []
+            for year in loYear...lastYear {
+                if let window = dayWindow(year) { windows.append(window) }
+            }
+            return windows
         }
     }
 
