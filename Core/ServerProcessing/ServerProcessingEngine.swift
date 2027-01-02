@@ -497,12 +497,15 @@ final class ServerProcessingEngine: @unchecked Sendable {
     private func cellularAllowed() throws -> Bool {
         try database.queue.read { try Bool.fetchOne($0, sql: "SELECT upload_on_cellular FROM profile WHERE id=1") } ?? true
     }
-    private func promoteKeepOnly() throws {
+    /// A phone recording sealed now owes a keep-only copy. If an earlier Forget touched it while it was
+    /// still unsealed and nothing wanted remains, catch up its whole-recording tombstone before upload.
+    private func promoteKeepOnly() throws -> [(segment: Int64, forgetID: String, inserted: Bool)] {
         try database.queue.write { db in
             try db.execute(sql: """
                 UPDATE server_processing SET state='keep_only',upload_id=NULL,sha256=NULL,updated_at=? WHERE hosted_origin IS NULL AND state='phone' AND job_id IS NULL
                   AND EXISTS(SELECT 1 FROM transcription_progress p WHERE p.segment_id=server_processing.segment_id AND p.sealed=1)
                 """, arguments: [clock()])
+            return try ServerForgetOutbox.enqueueUnownedKeepOnlyRecordings(db)
         }
     }
     private func set(_ segment: Int64, _ assignments: String, _ arguments: StatementArguments = []) throws {
@@ -1047,9 +1050,24 @@ final class ServerProcessingEngine: @unchecked Sendable {
     /// Phone-processed segments go up for retention only (contract 1.3, `process: false`), last, following the
     /// account's cellular choice. They never count toward "can't be reached".
     private func uploadKeepOnly(_ api: ServerProcessingAPI, reach: ServerReachability) async throws {
-        try promoteKeepOnly()
+        let caughtUp = try promoteKeepOnly()
+        var fenced = Set<Int64>()
+        if !caughtUp.isEmpty {
+            let inserted = Set(caughtUp.filter { $0.inserted }.map { $0.forgetID })
+            if !inserted.isEmpty {
+                await inForgetTurn {
+                    _ = try? await self.outbox.send(api: api, reachability: reach, now: self.clock, ids: inserted)
+                }
+            }
+            // Fence the upload behind a confirmed tombstone: a pending or unreachable forget keeps this
+            // recording in `keep_only` for a later round, while unrelated keep-only copies may go now.
+            let ids = Set(caughtUp.map { $0.forgetID })
+            let pending = (try? outbox.unconfirmedIDs(ids)) ?? ids
+            fenced = Set(caughtUp.filter { pending.contains($0.forgetID) }.map { $0.segment })
+        }
         let cellular = try cellularAllowed()
         for row in try rows("sp.state='keep_only'") {
+            guard !fenced.contains(row.segment) else { continue }
             guard try configuredMode().usesServer else { return }  // as in `uploadWaiting`
             let uploadID = try storedUploadID(row.segment)
             guard try due(row.segment) || uploader.chunks.hasAnswer(uploadID: uploadID), uploader.chunks.mayStart(uploadID: uploadID) else { continue }
