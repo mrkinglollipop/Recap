@@ -550,7 +550,9 @@ The nightly script copies the database, `/srv/recap/objects/` and the deletion r
 
 These steps replace the server's data from a backup. Run them as root on the server with the `dc()` line from step 3.8. **Stop the server first; never restore over a live database.**
 
-1. Stop the service and any voice worker the way the update steps below do. Continue only after a clean stop (exit code `0`, not `137`).
+On a new server, prepare it before step 1: run steps 3.4–3.8 to clone the code, make the folders and build the image, but skip making new keys and starting the service. Put your saved `/etc/recap/recap.env` (with `RECAP_RELEASE` set to the commit you built) and `/etc/recap/secrets` back with the owners and modes from steps 3.6–3.8, copy your backup files into `/var/backups/recap`, and do step 3.9. If you already started the service in step 3.8, stop it before step 1.
+
+1. Stop the service and any voice worker the way the update steps below do (skip this on a new server). Continue only after a clean stop (exit code `0`, not `137`).
 
 2. Save deletion records from the still-present live database, so accounts deleted after the backup stay deleted (on a new server, copy the newest `deletions-DATE.json` from your backup copy to this path instead):
 
@@ -574,8 +576,6 @@ These steps replace the server's data from a backup. Run them as root on the ser
    tar -C /srv/recap -xzf /var/backups/recap/objects-DATE.tgz
    chown -R 10001:10001 /srv/recap
    ```
-
-   On a new server, first run steps 3.4–3.9, then put back `/etc/recap/recap.env` and `/etc/recap/secrets` from your safe copy with the owners and modes from steps 3.6–3.8.
 
 5. Replay the deletion records, then remove the replay file:
 
