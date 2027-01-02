@@ -54,25 +54,72 @@ final class ServerForgetOutbox {
         return recordings.values.sorted { $0.id < $1.id }
     }
 
+    /// The recording has no surviving transcript chunk and no overlapping conversation (including one
+    /// still forming). Returns its deterministic whole-recording id when nothing wanted remains.
+    private static func unownedRecordingID(_ db: Database, recording: Recording) throws -> String? {
+        guard try Bool.fetchOne(db, sql: """
+            SELECT NOT EXISTS(SELECT 1 FROM transcript_chunk WHERE segment_id=?)
+               AND NOT EXISTS(SELECT 1 FROM conversation WHERE import_id IS NULL AND state!='merged'
+                   AND start_time<? AND MAX(start_time+1,end_time)>?)
+            """, arguments: [recording.id, recording.end, recording.start]) == true else { return nil }
+        return "recording-\(recording.uid)-\(recording.start)-\(recording.end)"
+    }
+
+    private static func enqueuePersonalWholeRecording(_ db: Database, recording: Recording, id: String) throws -> Bool {
+        try db.execute(sql: """
+            INSERT OR IGNORE INTO server_forget_outbox(forget_id,segment_uid,start_ms,end_ms) VALUES(?,?,?,?)
+            """, arguments: ["fr-" + id, recording.uid, recording.start, recording.end])
+        return db.changesCount > 0
+    }
+
+    /// #51: the personal whole-recording forget also lets the hosted route purge an older copy.
+    private static func enqueueHostedWholeRecording(_ db: Database, recording: Recording, id: String) throws {
+        try db.execute(sql: """
+            INSERT OR IGNORE INTO hosted_audio_forget(origin,account,forget_id,segment_uid,start_ms,end_ms)
+            SELECT origin,account,?,segment_uid,?,? FROM hosted_audio_copy WHERE segment_uid=?
+            """, arguments: ["hosted-" + id, recording.start, recording.end, recording.uid])
+    }
+
     /// The last conversation on a fully processed recording is gone. Let both server routes purge the
     /// whole copy, including the gaps and tails that don't belong to a conversation. Do not widen the
     /// phone's time-based Forget: it also matches other local and quarantined recordings by time.
     static func enqueueUnownedRecordings(_ db: Database, recordings: [Recording]) throws {
         for recording in recordings {
-            guard try Bool.fetchOne(db, sql: """
-                SELECT NOT EXISTS(SELECT 1 FROM transcript_chunk WHERE segment_id=?)
-                   AND NOT EXISTS(SELECT 1 FROM conversation WHERE import_id IS NULL AND state!='merged'
-                       AND start_time<? AND MAX(start_time+1,end_time)>?)
-                """, arguments: [recording.id, recording.end, recording.start]) == true else { continue }
-            let id = "recording-\(recording.uid)-\(recording.start)-\(recording.end)"
-            try db.execute(sql: """
-                INSERT OR IGNORE INTO server_forget_outbox(forget_id,segment_uid,start_ms,end_ms) VALUES(?,?,?,?)
-                """, arguments: ["fr-" + id, recording.uid, recording.start, recording.end])
-            try db.execute(sql: """
-                INSERT OR IGNORE INTO hosted_audio_forget(origin,account,forget_id,segment_uid,start_ms,end_ms)
-                SELECT origin,account,?,segment_uid,?,? FROM hosted_audio_copy WHERE segment_uid=?
-                """, arguments: ["hosted-" + id, recording.start, recording.end, recording.uid])
+            guard let id = try unownedRecordingID(db, recording: recording) else { continue }
+            try enqueuePersonalWholeRecording(db, recording: recording, id: id)
+            try enqueueHostedWholeRecording(db, recording: recording, id: id)
         }
+    }
+
+    /// A recording that was still unsealed when its last conversation was forgotten could not get the
+    /// whole-recording forget then (`completedRecordings`). Once it seals, its keep-only upload must not
+    /// leave a copy behind when nothing is wanted: catch it up if an earlier forget touched this recording
+    /// and no transcript chunk or conversation survives. This personal late check also requires actual
+    /// recording closure and no unfinished reversible connector delete, and writes only the personal
+    /// outbox, never `hosted_audio_forget` (an older hosted copy has its own #51 route).
+    static func enqueueUnownedKeepOnlyRecordings(_ db: Database) throws -> [(segment: Int64, forgetID: String, inserted: Bool)] {
+        let recordings = try Row.fetchAll(db, sql: """
+            SELECT s.id,s.uid,CAST(round(s.start_time*1000) AS INTEGER) AS start,p.consumed_through_ms AS end
+            FROM segment s JOIN transcription_progress p ON p.segment_id=s.id
+            JOIN server_processing sp ON sp.segment_id=s.id
+            WHERE s.import_id IS NULL AND s.kind='audio'
+              AND sp.hosted_origin IS NULL AND sp.state IN ('phone','keep_only')
+              AND s.end_time IS NOT NULL AND p.sealed=1 AND p.consumed_through_ms IS NOT NULL
+              AND EXISTS(SELECT 1 FROM forgotten_range f WHERE f.segment_id=s.id)
+              AND NOT EXISTS(SELECT 1 FROM forgotten_range f WHERE f.segment_id=s.id AND f.connector_source_sha256 IS NOT NULL)
+            """, arguments: []).compactMap { row -> Recording? in
+                guard let uid: String = row["uid"] else { return nil }
+                let start: Int64 = row["start"], end: Int64 = row["end"]
+                guard start >= 0, end > start else { return nil }
+                return Recording(id: row["id"], uid: uid, start: start, end: end)
+            }
+        var candidates: [(segment: Int64, forgetID: String, inserted: Bool)] = []
+        for recording in recordings {
+            guard let id = try unownedRecordingID(db, recording: recording) else { continue }
+            let inserted = try enqueuePersonalWholeRecording(db, recording: recording, id: id)
+            candidates.append((recording.id, "fr-" + id, inserted))
+        }
+        return candidates
     }
 
     /// Cloud stage 1: deleting an enrollment recording queues an `enrollment-<id>` forget
@@ -110,11 +157,38 @@ final class ServerForgetOutbox {
             """) ?? false }
     }
 
+    /// Which of these forget ids are not confirmed `done` yet (used to fence a keep-only upload behind a
+    /// whole-recording tombstone caught up at seal time).
+    func unconfirmedIDs(_ ids: Set<String>) throws -> Set<String> {
+        let ordered = ids.sorted()
+        guard !ordered.isEmpty else { return [] }
+        return try database.queue.read { db in
+            Set(try String.fetchAll(db, sql: """
+                SELECT forget_id FROM server_forget_outbox
+                WHERE sent_state<>'done' AND forget_id IN (\(databaseQuestionMarks(count: ordered.count)))
+                """, arguments: StatementArguments(ordered)))
+        }
+    }
+
     /// The next batch, read with its unsent rows marked `sending` in one write, so an Undo never withdraws a forget that
-    /// may already be at the server.
-    private func take() throws -> [ServerProcessingWire.Forget] {
+    /// may already be at the server. With `ids`, only those rows are taken (for a just-caught-up whole-recording forget).
+    private func take(ids: Set<String>? = nil) throws -> [ServerProcessingWire.Forget] {
         try database.queue.write { db in
-            let rows = try Self.unconfirmed(db, limit: Self.batch)
+            let rows: [ServerProcessingWire.Forget]
+            if let ids {
+                let ordered = ids.sorted()
+                guard !ordered.isEmpty else { return [] }
+                rows = try Row.fetchAll(db, sql: """
+                    SELECT forget_id,segment_uid,start_ms,end_ms FROM server_forget_outbox
+                    WHERE sent_state<>'done' AND recap_accepts_forget_uid(segment_uid)
+                      AND forget_id IN (\(databaseQuestionMarks(count: ordered.count)))
+                    ORDER BY sent_state='pending',rowid LIMIT ?
+                    """, arguments: StatementArguments(ordered) + [Self.batch])
+                    .map { ServerProcessingWire.Forget(forgetId: $0["forget_id"], segmentUid: $0["segment_uid"],
+                                                       startMs: $0["start_ms"], endMs: $0["end_ms"]) }
+            } else {
+                rows = try Self.unconfirmed(db, limit: Self.batch)
+            }
             for row in rows {
                 try db.execute(sql: "UPDATE server_forget_outbox SET sent_state='sending' WHERE forget_id=? AND sent_state='new'",
                                arguments: [row.forgetId])
@@ -133,8 +207,9 @@ final class ServerForgetOutbox {
 
     /// Sends one batch. True when every row it sent is now `done`. One send at a time (the engine's `inForgetTurn`).
     @discardableResult
-    func send(api: ServerProcessingAPI, reachability: ServerReachability, now: () -> Int64) async throws -> Bool {
-        let rows = try take()
+    func send(api: ServerProcessingAPI, reachability: ServerReachability, now: () -> Int64,
+              ids: Set<String>? = nil) async throws -> Bool {
+        let rows = try take(ids: ids)
         guard !rows.isEmpty else { return true }
         let sent = Set(rows.map(\.forgetId))
         let states: [ServerProcessingWire.ForgetState]
