@@ -126,6 +126,8 @@ ufw allow 443/tcp
 ufw enable
 ```
 
+`ufw enable` asks `Proceed with operation (y|n)?`; answer `y`.
+
 Do **not** open port 8850. The Recap server is only reached through Caddy.
 
 ### 3.3 Install the tools
@@ -136,6 +138,8 @@ Update the system and install the basic tools:
 apt update && apt upgrade -y
 apt install -y git python3 sqlite3 gettext-base ca-certificates curl
 ```
+
+If the upgrade asks which services to restart, press Enter. If it asks for a reboot (or `/var/run/reboot-required` exists afterwards), run `reboot`, reconnect, and continue.
 
 Install Docker Engine from Docker's own repository ([Docker's instructions](https://docs.docker.com/engine/install/ubuntu/)):
 
@@ -321,17 +325,25 @@ curl https://recap.yourdomain.com/.well-known/apple-app-site-association
 
 It should print your Team ID and bundle id, like `{"webcredentials":{"apps":["ABCDE12345.com.yourname.recap"]}}`. Your iPhone reads this file to trust your server for passkeys.
 
-### 3.11 Copy your keys somewhere safe
+### 3.11 Copy your keys and settings somewhere safe
 
-Copy the whole `/etc/recap/secrets` folder off the server into a place only you can open, such as an encrypted folder in your password manager. Do this now, and again whenever you add a key. Never put these files in git, email or a chat.
+Copy the whole `/etc/recap/secrets` folder and `/etc/recap/recap.env` off the server into a place only you can open, such as an encrypted folder in your password manager. Do this now, and again whenever you add a key or change a setting. Never put these files in git, email or a chat.
 
 From your own computer:
 
 ```sh
 scp -r root@recap.yourdomain.com:/etc/recap/secrets ./recap-server-secrets
+scp root@recap.yourdomain.com:/etc/recap/recap.env ./recap.env
 ```
 
-Then move `recap-server-secrets` into your safe place and delete the copy from your Downloads or desktop. The folder holds `server_keys.json`, `mirror.key`, `processing_master.key` and any Apple `.p8` keys you add later. Without `mirror.key`, the server's copy of your recaps cannot be read; without `processing_master.key`, server transcription data cannot be decrypted.
+Move `recap-server-secrets` and `recap.env` into your safe place. Treat `recap.env` like the secrets folder: it may hold secrets (for example if you add optional services). The copied secrets folder (and `recap.env`) keeps the server's read-only mode, so before deleting either copy from your Downloads or desktop run:
+
+```sh
+chmod -R u+w recap-server-secrets
+chmod u+w recap.env
+```
+
+The secrets folder holds `server_keys.json`, `mirror.key`, `processing_master.key` and any Apple `.p8` keys you add later. Without `mirror.key`, the server's copy of your recaps cannot be read; without `processing_master.key`, server transcription data cannot be decrypted. Without `recap.env`, you must fill in your settings again.
 
 Your server is ready. Go on to the app.
 
@@ -484,7 +496,8 @@ sed -i 's/^RECAP_RELEASE=.*/RECAP_RELEASE=NEWRELEASE/' /etc/recap/recap.env
 chmod 0400 /etc/recap/recap.env
 dc run --rm --no-deps service migrate
 dc up -d --no-deps service
-sleep 20; curl -fsS http://127.0.0.1:8850/v1/health
+until curl -fsS http://127.0.0.1:8850/v1/health >/dev/null 2>&1; do sleep 2; done
+curl -fsS http://127.0.0.1:8850/v1/health
 ```
 
 If you use transcription and speaker labels on the server, rebuild and restart the voice worker at the new commit too:
@@ -508,10 +521,11 @@ To go back, select the previous commit and image with `RECAP_RELEASE` only if yo
 
 What the server stores:
 
-- `/srv/recap/recap-server.sqlite`: the database (accounts, the encrypted copy of your recaps, processing job records).
+- `/srv/recap/recap-server.sqlite`: the database (accounts, the encrypted copy of your recaps, processing job records and transcript results).
 - `/srv/recap/objects/`: your phone's backup files. The phone encrypts these before upload; the server cannot read them.
-- `/srv/recap/processing/`: if you use server transcription, the encrypted audio, voice data and results kept there. It is **not** included in the nightly script below.
+- `/srv/recap/processing/`: if you use server transcription, the server's upload copies of recordings and voice-enrollment audio, plus queued first-recap requests. The phone keeps its own recording in this setup, and the database holds results and voiceprints, so it is not in the nightly script below; losing it means the phone can send the audio again.
 - `/etc/recap/secrets/`: the keys (`server_keys.json`, `mirror.key`, `processing_master.key` and any `.p8` files). Without `mirror.key` the database's copy of your recaps cannot be read; without `processing_master.key` server transcription data cannot be decrypted. Keep your safe copy from step 3.11.
+- `/etc/recap/recap.env`: your settings. It may hold secrets, so copy it off the server with your keys (step 3.11) and keep it separate from the nightly backups.
 
 A simple nightly backup, as root on the server:
 
@@ -523,13 +537,63 @@ set -e
 day=$(date +%F)
 sqlite3 /srv/recap/recap-server.sqlite ".backup '/var/backups/recap/recap-$day.sqlite'"
 tar -C /srv/recap -czf /var/backups/recap/objects-$day.tgz objects
+/usr/bin/docker compose -p recap -f /opt/recap/deploy/compose.yaml --env-file /etc/recap/recap.env run -T --rm --no-deps service export-deletions > /var/backups/recap/deletions-$day.json
 find /var/backups/recap -type f -mtime +7 -delete
 EOF
 chmod 0755 /etc/cron.daily/recap-backup
 /etc/cron.daily/recap-backup && ls -l /var/backups/recap
 ```
 
-The nightly script copies the database and `/srv/recap/objects/`. It does **not** copy `/srv/recap/processing/` or `/etc/recap/secrets/`; copy `/srv/recap/processing/` separately if you use server transcription, and keep the keys from step 3.11 off the server. The script keeps a week of copies **on the same server**, which protects you from mistakes but not from losing the server. Copy `/var/backups/recap` (and any processing copy) off the server regularly (your provider's backup service, `rclone` to cloud storage, or `scp` to your own computer). Keep the keys from step 3.11 separate from these copies.
+The nightly script copies the database, `/srv/recap/objects/` and the deletion records (`deletions-*.json`, so a restore does not bring back an account deleted after the backup). It does **not** copy `/srv/recap/processing/`, `/etc/recap/secrets/` or `/etc/recap/recap.env`; keep your safe copies from step 3.11 off the server. The script keeps a week of copies **on the same server**, which protects you from mistakes but not from losing the server. Copy `/var/backups/recap` off the server regularly (your provider's backup service, `rclone` to cloud storage, or `scp` to your own computer). Keep the keys and `recap.env` from step 3.11 separate from these copies.
+
+### Restore from a backup
+
+These steps replace the server's data from a backup. Run them as root on the server with the `dc()` line from step 3.8. **Stop the server first; never restore over a live database.**
+
+On a new server, prepare it before step 1: run steps 3.4–3.8 to clone the code, make the folders and build the image, but skip making new keys and starting the service. Put your saved `/etc/recap/recap.env` (with `RECAP_RELEASE` set to the commit you built) and `/etc/recap/secrets` back with the owners and modes from steps 3.6–3.8, copy your backup files into `/var/backups/recap`, and do step 3.9. If you already started the service in step 3.8, stop it before step 1.
+
+1. Stop the service and any voice worker the way the update steps above do (skip this on a new server). Continue only after a clean stop (exit code `0`, not `137`).
+
+2. Save deletion records from the still-present live database, so accounts deleted after the backup stay deleted (on a new server, copy the newest `deletions-DATE.json` from your backup copy to this path instead):
+
+   ```sh
+   dc run --rm --no-deps service export-deletions > /srv/recap/deletions-to-replay.json
+   ```
+
+3. Replace the database. This refuses if the live database is still open, keeps the old database beside it as `recap-server.sqlite.before-...`, and starts a new epoch. Use the backup file you want in place of `DATE`:
+
+   ```sh
+   cd /opt/recap
+   cp /var/backups/recap/recap-DATE.sqlite /srv/recap/restore-input.sqlite
+   chown 10001:10001 /srv/recap/restore-input.sqlite
+   dc run --rm --no-deps service restore /srv/recap/restore-input.sqlite
+   rm /srv/recap/restore-input.sqlite
+   ```
+
+4. Put the backup files back and give them to user `10001`:
+
+   ```sh
+   tar -C /srv/recap -xzf /var/backups/recap/objects-DATE.tgz
+   chown -R 10001:10001 /srv/recap
+   ```
+
+5. Replay the deletion records, then remove the replay file:
+
+   ```sh
+   dc run --rm --no-deps service reconcile-deletions /srv/recap/deletions-to-replay.json
+   rm /srv/recap/deletions-to-replay.json
+   ```
+
+6. Start the service, wait until the API answers, then check its health. Restart the voice worker too if you use it:
+
+   ```sh
+   dc up -d --no-deps service
+   until curl -fsS http://127.0.0.1:8850/v1/health >/dev/null 2>&1; do sleep 2; done
+   curl -fsS http://127.0.0.1:8850/v1/health
+   RECAP_SRC=/opt/recap bash deploy/start-worker.sh
+   ```
+
+After checking your transcript and backup in the app, remove the old `recap-server.sqlite.before-...` file if you do not need it.
 
 ## 7. Optional extras
 

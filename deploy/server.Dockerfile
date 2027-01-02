@@ -4,7 +4,7 @@
 ARG PYTHON_IMAGE=python:3.12.14-slim@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1ac9b536e184ea
 FROM ${PYTHON_IMAGE}
 ARG UV_SHA256_AMD64=560b00403b9cf82e2ae7d6d680c6d54c3f5c709b3b6357e092059c5d4b682baa
-ARG UV_SHA256_ARM64=c366847fc6260c3fa101be0a99ed1ac8613537ea3ec4fa6e4aac5d1a173945ec
+ARG UV_SHA256_ARM64=996f50ba85a21da7bb3d6b08be952d3fe06bede3573a50fb576d2fa77d72b1ed
 ARG TARGETARCH
 # SRVAUD1: get_audio decodes the server's own recordings (server_audio.py), with the worker's libopus (worker.Dockerfile).
 ARG LIBOPUS_VERSION=1.5.2-2*
