@@ -2,6 +2,8 @@ import SwiftUI
 
 struct TranscriptCorrectionSheet: View {
     let line: TranscriptChunk
+    /// Confirmed display text for this line: an imported heading strips its prefix; a recording keeps its words.
+    let displayText: String?
     let conversation: Int64
     let database: RecapDatabase
     let speaker: String?
@@ -16,9 +18,9 @@ struct TranscriptCorrectionSheet: View {
     @State private var matchCount = 1
     @State private var error: String?
 
-    init(line: TranscriptChunk, selectedWords: String? = nil, conversation: Int64, database: RecapDatabase, speaker: String?, time: String?,
+    init(line: TranscriptChunk, selectedWords: String? = nil, displayText: String? = nil, conversation: Int64, database: RecapDatabase, speaker: String?, time: String?,
          play: @escaping () -> Void, saved: @escaping () -> Void) {
-        self.line = line; self.conversation = conversation; self.database = database
+        self.line = line; self.displayText = displayText; self.conversation = conversation; self.database = database
         self.speaker = speaker; self.time = time; self.play = play; self.saved = saved
         let words = selectedWords ?? Self.spokenText(line.text)
         _original = State(initialValue: words)
@@ -41,7 +43,7 @@ struct TranscriptCorrectionSheet: View {
                         Spacer()
                         Button("Play", systemImage: "play.fill", action: play)
                     }
-                    Text(line.text).textSelection(.enabled)
+                    Text(displayText ?? line.text).textSelection(.enabled)
                 }
                 Section {
                     TextField("Words to replace", text: $original, axis: .vertical)

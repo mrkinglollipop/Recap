@@ -331,8 +331,8 @@ struct LongTaskRow: View {
 /// Stable across launches and independent of list order. Database person IDs start at 1.
 /// Avoid Swift's randomized Hasher: inserting or reordering people must not change their colour.
 func speakerColor(personID: Int64?, isMe: Bool = false) -> Color {
-    guard let personID else { return .gray }
     if isMe { return .blue }
+    guard let personID else { return .gray }
     let colors: [Color] = [.orange, .green, .purple, .pink, .teal, .indigo, .brown]
     let index = ((personID % 7) + 6) % 7
     return colors[Int(index)]
