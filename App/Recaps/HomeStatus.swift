@@ -6,6 +6,21 @@ enum HomeStatusRefreshPolicy {
     static func interval(transcriptionBusy: Bool) -> TimeInterval { transcriptionBusy ? 5 : 60 }
 }
 
+/// The hosted membership Home should present: active, matching this build, and not overridden by On-Device Only.
+enum HostedHomeStatus {
+    static let beforeJoin = HostedConversationEligibility.beforeJoinNotice
+
+    static func active(defaults: AccountSettings = .standard,
+                       items: any ArchiveSecItemAccess = SystemArchiveSecItems(),
+                       info: [String: Any] = Bundle.main.infoDictionary ?? [:]) -> HostedCloudMembership? {
+        guard !defaults.bool(forKey: ServerProcessingMode.onDeviceOnlyKey),
+              let configuration = HostedCloudConfiguration(info: info),
+              let membership = try? HostedCloudMembershipStore(items: items).read(),
+              membership.active, membership.origin == configuration.origin else { return nil }
+        return membership
+    }
+}
+
 /// Why no first recap can be written on this iPhone right now, in the words shown under the conversation.
 /// Display only: both nil whenever a key, account or server might write it, and the queue is unchanged.
 struct RecapWait: Equatable {
@@ -15,18 +30,35 @@ struct RecapWait: Equatable {
     var recent: String?
     /// For one that ended before the on-device writer's 48 hours.
     var older: String?
+    /// Active hosted membership: conversations up to this boundary predate Recap Cloud.
+    var hostedJoinedAt: Int64? = nil
+    /// What a conversation from before joining shows instead of "Writing recap…", or nil while a personal writer can run.
+    var preJoin: String? = nil
 
-    func reason(endMilliseconds: Int64, now: Int64) -> String? {
-        endMilliseconds >= now - LocalExtractorRunner.recencyWindow ? recent : older
+    func reason(startMilliseconds: Int64? = nil, endMilliseconds: Int64, now: Int64) -> String? {
+        if let joinedAt = hostedJoinedAt {
+            let start = startMilliseconds ?? endMilliseconds
+            return start <= joinedAt ? preJoin : nil
+        }
+        return endMilliseconds >= now - LocalExtractorRunner.recencyWindow ? recent : older
     }
 
     static func current(database: RecapDatabase, root: URL, defaults: AccountSettings = .standard, keys: KeyStore = KeyStore(),
                         items: any ArchiveSecItemAccess = SystemArchiveSecItems(),
-                        apple: SystemLanguageModel.Availability = SystemLanguageModel.default.availability) -> RecapWait {
+                        apple: SystemLanguageModel.Availability = SystemLanguageModel.default.availability,
+                        info: [String: Any] = Bundle.main.infoDictionary ?? [:]) -> RecapWait {
+        let onDeviceOnly = defaults.bool(forKey: ServerProcessingMode.onDeviceOnlyKey)
+        if let hosted = HostedHomeStatus.active(defaults: defaults, items: items, info: info) {
+            // Hosted writing covers new conversations. Without a personal key or own model, a pre-join
+            // conversation would otherwise stay "Writing recap…" forever and Home would ask for a key.
+            if OwnModelSelection(defaults: defaults, items: items).id == nil, (try? keys.allAIKeysAbsent()) == true {
+                return RecapWait(hostedJoinedAt: hosted.joinedAt, preJoin: HostedHomeStatus.beforeJoin)
+            }
+            return RecapWait(hostedJoinedAt: hosted.joinedAt, preJoin: nil)
+        }
         guard (try? keys.allAIKeysAbsent()) == true,
               (try? AccountSessionStore(items: items).read() == nil && RecapServerChoiceStore(items: items).read() == nil) == true
         else { return RecapWait() }
-        let onDeviceOnly = defaults.bool(forKey: ServerProcessingMode.onDeviceOnlyKey)
         if !onDeviceOnly, OwnModelSelection(defaults: defaults, items: items).id != nil { return RecapWait() }
         let needsKey = HomeStatusWording.missingKey(AIPreferences.firstRecapVendor(defaults))
         // The device writer takes older ones too where Recap set the switch, or is about to; not where the owner did.
@@ -52,18 +84,21 @@ enum HomeEmptyStart {
 
     /// Shown only while Apple's model is neither ready nor still downloading, no AI key is saved and no signed-in
     /// server may write recaps instead.
-    nonisolated static func showsRecapHelp(apple: SystemLanguageModel.Availability, keysAbsent: Bool, signedIn: Bool) -> Bool {
+    nonisolated static func showsRecapHelp(apple: SystemLanguageModel.Availability, keysAbsent: Bool, signedIn: Bool,
+                                           hostedActive: Bool = false) -> Bool {
         let waitingForApple = apple == .available || apple == .unavailable(.modelNotReady)
-        return !waitingForApple && keysAbsent && !signedIn
+        return !waitingForApple && keysAbsent && !signedIn && !hostedActive
     }
 
     /// A saved server address without a sign-in cannot write recaps, so only a signed-in session counts as a server.
     nonisolated static func showsRecapHelp(apple: SystemLanguageModel.Availability, keys: KeyStore = KeyStore(),
-        items: any ArchiveSecItemAccess = SystemArchiveSecItems(), defaults: AccountSettings = .standard) throws -> Bool {
+        items: any ArchiveSecItemAccess = SystemArchiveSecItems(), defaults: AccountSettings = .standard,
+        info: [String: Any] = Bundle.main.infoDictionary ?? [:]) throws -> Bool {
         if !defaults.bool(forKey: ServerProcessingMode.onDeviceOnlyKey),
            OwnModelSelection(defaults: defaults, items: items).id != nil { return false }
         let signedIn = try AccountSessionStore(items: items).read() != nil
-        return showsRecapHelp(apple: apple, keysAbsent: try keys.allAIKeysAbsent(), signedIn: signedIn)
+        let hosted = HostedHomeStatus.active(defaults: defaults, items: items, info: info) != nil
+        return showsRecapHelp(apple: apple, keysAbsent: try keys.allAIKeysAbsent(), signedIn: signedIn, hostedActive: hosted)
     }
 
     /// Reads the true state for an unsigned phone with no key and no Apple model ready or downloading.
@@ -108,13 +143,15 @@ enum HomeStatusWording {
         return nil
     }
 
-    static func processing(defaults: AccountSettings = .standard) -> String? {
+    static func processing(defaults: AccountSettings = .standard, hostedActive: Bool = false) -> String? {
         guard !defaults.bool(forKey: "processing.onDeviceOnly") else { return nil }
         // Improve is an owner's separate action; its pause does not stop new recaps.
         let model = AIPreferences.firstRecapModel(defaults)
         let provider = AIModels.vendor(of: model, defaults: defaults) ?? .anthropic
         let pauses = ProcessingPauseStore(defaults: defaults)
         guard let error = pauses.pause(provider: provider, model: model) else { return nil }
+        // Hosted writing does not use the phone's key; asking a hosted member for one is misleading.
+        if hostedActive, case .authentication = error { return nil }
         switch error {
         // A device without a key gets setup instructions, not a rejection. The notice clears when a key
         // arrives from iCloud Keychain or is added.
@@ -186,7 +223,8 @@ final class HomeStatusModel: ObservableObject {
             return try await PriorityWork.run(.utility) {
                 let cost = HeatActivity.begin()
                 defer { HeatActivity.end("home_status_processing", cost, scheduleFlush: false) }
-                return HomeStatusWording.processing(defaults: defaults)
+                let hosted = HostedHomeStatus.active(defaults: defaults) != nil
+                return HomeStatusWording.processing(defaults: defaults, hostedActive: hosted)
             }
         } catch {
             return nil

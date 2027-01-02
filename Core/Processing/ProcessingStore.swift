@@ -235,12 +235,15 @@ final class ProcessingStore {
         // A Restore puts back an earlier version's words but keeps the card's run, so after one the
         // run names no writer until a newer run is applied.
         if hasRecap, let run = try Row.fetchOne(db, sql: """
-            SELECT r.origin,r.model FROM conversation c JOIN run r ON r.id=c.run_id WHERE c.id=?
+            SELECT r.id,r.origin,r.model FROM conversation c JOIN run r ON r.id=c.run_id WHERE c.id=?
               AND NOT EXISTS(SELECT 1 FROM recap_version v WHERE v.conversation_id=c.id AND v.source='Restore' AND v.created_at>=r.finished_at)
             """, arguments: [id]) {
             let origin: String = run["origin"], model: String = run["model"]
+            let runID: Int64 = run["id"]
+            let hosted = try ProcessingQueue.isHostedRun(db, run: runID)
             detail.writerModel = origin == "device" ? "device" : model
-            detail.writtenBy = OwnModelSelection.isModelID(model) ? "Written on your computer" : RecapWriter.writtenBy(origin: origin, model: model)
+            detail.writtenBy = OwnModelSelection.isModelID(model) ? "Written on your computer"
+                : RecapWriter.writtenBy(origin: origin, model: model, hosted: hosted)
         }
         if hasRecap, let row = try Row.fetchOne(db, sql: "SELECT template_name,template_outline FROM conversation WHERE id=?", arguments: [id]),
            let name = row["template_name"] as String?, !RecapTemplates.isAuto(row["template_outline"] as String?) {

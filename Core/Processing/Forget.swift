@@ -1269,8 +1269,12 @@ final class ProcessingForget {
     @discardableResult
     func commit(ranges: [ForgetRange]) throws -> ForgetSteps.Outcome {
         try database.queue.write { db in
+            let recordings = try ServerForgetOutbox.completedRecordings(db, touchedBy: ranges)
             let hulls = try steps.step1(db, ranges: ranges)
             let outcome = try steps.apply(db, hulls: hulls, journal: true)
+            if !outcome.deletedConversations.isEmpty {
+                try ServerForgetOutbox.enqueueUnownedRecordings(db, recordings: recordings)
+            }
             try transactionCompletion(db)
             return outcome
         }
