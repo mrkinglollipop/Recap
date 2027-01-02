@@ -22,6 +22,7 @@ import AuthenticationServices
     private let now: () -> Date
     private let newReceipt: () throws -> String
     var membershipChanged: @MainActor () -> Void
+    /// While "Deleting hosted data…" is on screen, check gently so a finished deletion shows without a tap.
     private var busy = false
 
     init(membershipStore: HostedCloudMembershipStore = HostedCloudMembershipStore(),
@@ -41,8 +42,18 @@ import AuthenticationServices
 
     private var nowMs: Int64 { Int64(now().timeIntervalSince1970 * 1000) }
 
+    /// Re-read the stored receipt only while the screen is open and the server still reports deleting.
+    /// Cancellation (leaving the screen) stops polling; receipt recovery semantics stay in `refresh()`.
+    func pollWhileDeleting(interval: Duration = .seconds(5)) async {
+        while !Task.isCancelled, phase == .deleting {
+            do { try await Task.sleep(for: interval) } catch { return }
+            guard !Task.isCancelled, phase == .deleting else { return }
+            await refresh(quiet: true)
+        }
+    }
+
     /// On opening or relaunching, follow a saved receipt with its secret before any further PUT is considered.
-    func refresh() async {
+    func refresh(quiet: Bool = false) async {
         guard !busy else { return }
         busy = true; defer { busy = false }
         guard let record = try? receipts.read() else {
@@ -79,7 +90,9 @@ import AuthenticationServices
         } catch HostedDeletionFailure.signedOut {
             phase = .failed("Sign in to your Recap account again, then try deleting hosted data.")
         } catch {
-            phase = .failed("Couldn’t check hosted deletion. Try again when connected.")
+            // A transient scheduled check says nothing about an accepted deletion. A manual
+            // check still reports its failure, and an explicit refusal above still needs action.
+            if !quiet, !Task.isCancelled { phase = .failed("Couldn’t check hosted deletion. Try again when connected.") }
         }
     }
 

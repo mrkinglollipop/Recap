@@ -125,6 +125,9 @@ private struct StoredRecapsHome: View {
                 }
             }
             .modifier(HomeStatusSessionRefresh(homeStatus: homeStatus))
+            .onReceive(NotificationCenter.default.publisher(for: .hostedMembershipChanged)) { _ in
+                Task { await homeStatus.refresh() }
+            }
             // Home's cards changed (an import deleted, a recap added): recount, so the line never lags them.
             .recountsDay(when: model.conversations, model: day)
     }

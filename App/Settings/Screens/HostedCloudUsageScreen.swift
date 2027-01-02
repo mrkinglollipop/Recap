@@ -258,6 +258,11 @@ private struct HostedCloudManagementSection: View {
                 }
             }
         }.task { await deletion.refresh() }
+        // Poll only while this screen is open and the receipt is still deleting; leaving cancels the task.
+        .task(id: deletion.phase) {
+            guard deletion.phase == .deleting else { return }
+            await deletion.pollWhileDeleting()
+        }
     }
 
     private var hasUnverifiedRestore: Bool {
@@ -483,7 +488,7 @@ struct HostedCloudUsageNotice: Equatable {
     }
 }
 
-private enum HostedCloudUsageWords {
+enum HostedCloudUsageWords {
     static func label(_ feature: HostedCloudFeature) -> String {
         switch feature {
         case .audio: return "Transcription"
@@ -499,13 +504,19 @@ private enum HostedCloudUsageWords {
 
     static func units(_ value: Int64, for feature: HostedCloudFeature, abbreviated: Bool = true) -> String {
         guard feature == .audio else { return value.formatted() }
-        if value > 0 && value < 60_000 { return abbreviated ? "<1 min" : "Less than 1 minute" }
-        if value > 0 && value < 3_600_000 {
-            let minutes = value / 60_000
+        guard value > 0 else { return "0 \(abbreviated ? "h" : "hours")" }
+        if value < 60_000 { return abbreviated ? "<1 min" : "Less than 1 minute" }
+        let totalMinutes = value / 60_000
+        let hours = totalMinutes / 60, minutes = totalMinutes % 60
+        if hours == 0 {
             return "\(minutes.formatted()) \(abbreviated ? "min" : minutes == 1 ? "minute" : "minutes")"
         }
-        let hours = value / 3_600_000
-        return "\(hours.formatted()) \(abbreviated ? "h" : hours == 1 ? "hour" : "hours")"
+        if abbreviated {
+            return minutes == 0 ? "\(hours.formatted()) h" : "\(hours.formatted()) h \(minutes.formatted()) min"
+        }
+        let hourText = "\(hours.formatted()) \(hours == 1 ? "hour" : "hours")"
+        guard minutes > 0 else { return hourText }
+        return hourText + " \(minutes.formatted()) \(minutes == 1 ? "minute" : "minutes")"
     }
 
     static func date(_ value: Int64) -> String {

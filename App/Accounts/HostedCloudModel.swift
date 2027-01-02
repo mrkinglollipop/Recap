@@ -1,6 +1,11 @@
 import SwiftUI
 import Combine
 
+extension Notification.Name {
+    /// Membership changed (joined, left, turned back on, or erased): Home re-reads its hosted guidance.
+    static let hostedMembershipChanged = Notification.Name("recap.hosted.membershipChanged")
+}
+
 /// Live hosted state for this installation. Nil configuration keeps every hosted surface and request off.
 @MainActor final class HostedCloudModel: ObservableObject {
     private static var cached: HostedCloudModel?
@@ -57,8 +62,10 @@ import Combine
     }
 
     func reload() {
+        let previous = membership
         membership = try? store.read()
         if isActive { Task { await usage.refresh() } }
+        if membership != previous { NotificationCenter.default.post(name: .hostedMembershipChanged, object: self) }
         #if os(iOS)
         ProcessingRuntime.shared()?.kick()
         ServerProcessingEngine.current?.kick()

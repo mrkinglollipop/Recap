@@ -60,6 +60,39 @@ final class ClaudeConnectorDeleteTests: ForgetTestCase {
         return try Data(contentsOf: file)
     }
 
+    @MainActor func testUndoBeforeAudioRewriteKeepsExistingRangeForgetButDoesNotQueueWholeRecording() async throws {
+        for sendState in ["new", "done"] {
+            let fixture = try ForgetFixture()
+            let id = try seed(fixture)
+            let audio = try recording(fixture, at: start)
+            try attach(audio, to: fixture)
+            let original = try Data(contentsOf: audio)
+            try fixture.write { db in
+                try db.execute(sql: "UPDATE transcription_progress SET consumed_through_ms=? WHERE segment_id=1",
+                               arguments: [end + 40])
+            }
+
+            let applier = ClaudeFeedApplier(repository: fixture.repository)
+            let item = ClaudeFeedItem(id: 1, kind: "delete_conversation", payload: .init(conversation_id: String(id)))
+            try await applier.apply(item, account: "fixture")
+            let activity = try XCTUnwrap(ClaudeFeedStore(database: fixture.database).activity(account: "fixture").first)
+            XCTAssertNil(activity.undoReason)
+            XCTAssertEqual(try fixture.count("SELECT COUNT(*) FROM conversation WHERE id=?", [id]), 0)
+            XCTAssertEqual(try fixture.count("SELECT COUNT(*) FROM server_forget_outbox"), 1)
+            try fixture.write { db in
+                try db.execute(sql: "UPDATE server_forget_outbox SET sent_state=?", arguments: [sendState])
+            }
+
+            try await applier.undo(activity, account: "fixture")
+            XCTAssertEqual(try Data(contentsOf: audio), original)
+            XCTAssertEqual(try fixture.count("SELECT COUNT(*) FROM conversation WHERE id=?", [id]), 1)
+            XCTAssertEqual(try fixture.count("SELECT COUNT(*) FROM forgotten_range"), 0)
+            XCTAssertEqual(try fixture.count("SELECT COUNT(*) FROM server_forget_outbox WHERE start_ms=? AND end_ms=? AND sent_state=?",
+                                             [start, end, sendState]), 1)
+            XCTAssertEqual(try fixture.count("SELECT COUNT(*) FROM server_forget_outbox WHERE forget_id LIKE 'fr-recording-%'"), 0)
+        }
+    }
+
     @MainActor func testSealMismatchRefusesBeforePlanningOrCommitAndRejectsReplay() async throws {
         for beforeCommit in [false, true] {
             let f = try ForgetFixture(rewriteAfterCommit: true)

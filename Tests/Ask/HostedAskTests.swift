@@ -362,7 +362,7 @@ final class HostedAskTests: XCTestCase {
         XCTAssertFalse(wire.contains("Personal-key prior secret"), "A chat begun with a personal key never sends its history to hosted")
     }
 
-    func testHostedFollowUpKeepsEarlierAnswerOnThePhone() async throws {
+    func testHostedFollowUpReplaysAnEarlierAnswerWithoutCitations() async throws {
         let fixture = try AskToolFixture(), server = HostedAskFakeServer()
         server.rounds = [try textResult("Hosted first answer fixture"), try textResult("Hosted second answer")]
         let service = makeService(fixture, server, try route(try joined(at: 4_500)))
@@ -370,8 +370,8 @@ final class HostedAskTests: XCTestCase {
         guard case .answered = await service.run(first, question: "First hosted question", scope: .everything) else { return XCTFail("Expected first answer") }
         let second = try service.start(question: "Second hosted question", scope: .everything, label: "Everything", threadID: first.threadID)
         guard case .answered = await service.run(second, question: "Second hosted question", scope: .everything) else { return XCTFail("Expected second answer") }
-        let wire = String(decoding: try JSONSerialization.data(withJSONObject: try XCTUnwrap(server.putBodies[1])), as: UTF8.self)
-        XCTAssertFalse(wire.contains("Hosted first answer fixture"))
+        let wire = try userContent(XCTUnwrap(server.putBodies[1]))
+        XCTAssertTrue(wire.contains("Assistant: Hosted first answer fixture"))
         XCTAssertEqual(try fixture.asks.exchanges(threadID: first.threadID).first?.answer, "Hosted first answer fixture")
     }
 
@@ -482,6 +482,7 @@ final class HostedAskTests: XCTestCase {
         XCTAssertTrue(wire.contains("Second hosted question"))
         XCTAssertFalse(wire.contains("[a1]"), "Citation markers are stripped from history")
         XCTAssertFalse(wire.contains("Old pasted hosted text"), "Only the current exchange's attachments travel with a hosted follow-up")
+        XCTAssertFalse(wire.contains("An answer about the attachment"), "An answer derived from an earlier attachment is not replayed")
     }
 
     func testHostedContinueAfterCutOffSendsOriginalQuestionAndEligiblePartialResponse() async throws {
@@ -592,10 +593,10 @@ final class HostedAskTests: XCTestCase {
     }
 
     func testForgottenOrPrivateSourceBetweenHostedQuestionsKeepsEarlierAnswerOffTheWire() async throws {
-        for forget in [true, false] {
+        for (forget, citation) in [(true, " [s1]"), (false, " [s1]"), (true, ""), (false, "")] {
             let fixture = try AskToolFixture(), server = HostedAskFakeServer()
             server.rounds = [try toolRound("read", try AskTools.json(AskToolFixture.read)),
-                             try textResult("Earlier marker answer [s1]."),
+                             try textResult("Earlier marker answer\(citation)."),
                              try toolRound("read", try AskTools.json(AskToolFixture.read)),
                              try textResult("Follow-up answer")]
             let service = makeService(fixture, server, try route(try joined(at: 4_500)))
@@ -604,7 +605,7 @@ final class HostedAskTests: XCTestCase {
                 return XCTFail("Expected first hosted answer")
             }
             let saved = try XCTUnwrap(fixture.asks.exchanges(threadID: first.threadID).first { $0.uid == first.uid })
-            XCTAssertEqual(saved.sources.count, 1)
+            XCTAssertEqual(saved.sources.count, citation.isEmpty ? 0 : 1)
             try await fixture.database.queue.write { db in
                 if forget {
                     try db.execute(sql: "INSERT INTO forgotten_range(segment_id,start_time,end_time,local_audio) VALUES(1,?,?,'none')",
@@ -636,7 +637,7 @@ final class HostedAskTests: XCTestCase {
                 try toolRound("read", try AskTools.json(AskToolFixture.read)),
                 try textResult("Alpha answer marker [s1]."),
                 try toolRound("read", try AskTools.json(["what": "conversation", "id": "2", "parts": [], "page": ""])),
-                try textResult("Beta derivative marker [s1]."),
+                try textResult("Beta derivative marker."),
                 try textResult("Gamma answer marker")
             ]
             let service = makeService(fixture, server, try route(try joined(at: 4_500)))
@@ -649,7 +650,10 @@ final class HostedAskTests: XCTestCase {
                 return XCTFail("Expected B hosted answer")
             }
             let savedB = try XCTUnwrap(fixture.asks.exchanges(threadID: a.threadID).first { $0.uid == b.uid })
-            XCTAssertEqual(savedB.sources.map(\.segmentID), [2], "B cites only its independent source visibly")
+            XCTAssertTrue(savedB.sources.isEmpty, "B depends on evidence it did not cite")
+            let before = try AskPrompt(database: fixture.database).hostedRequest(
+                question: "Check history", scope: .everything, threadID: a.threadID, joinedAt: 4_500)
+            XCTAssertTrue(before.request.input.contains("Beta derivative marker"))
             try await fixture.database.queue.write { db in
                 let inherited = try XCTUnwrap(Int.fetchOne(db, sql: "SELECT count(*) FROM ask_exchange_input WHERE exchange_id=? AND kind='context' AND segment_id=1", arguments: [savedB.id]))
                 XCTAssertEqual(inherited, 1, "B persists the inherited A span in ask_exchange_input, not ask_exchange_source")
@@ -673,6 +677,25 @@ final class HostedAskTests: XCTestCase {
             XCTAssertFalse(wire.contains("Alpha answer marker"), "A stops replaying once its source is private or missing")
             XCTAssertFalse(wire.contains("Beta derivative marker"), "B stops replaying when its inherited evidence is private or missing")
         }
+    }
+
+    func testHostedAnswerWithoutRecordedProvenanceIsNotReplayedEvenWithACitation() async throws {
+        let fixture = try AskToolFixture(), server = HostedAskFakeServer()
+        server.rounds = [try toolRound("read", try AskTools.json(AskToolFixture.read)),
+                         try textResult("Unproven answer marker [s1]."), try textResult("Follow-up answer")]
+        let service = makeService(fixture, server, try route(try joined(at: 4_500)))
+        let first = try service.start(question: "First marker question", scope: .everything, label: "Everything")
+        guard case .answered = await service.run(first, question: "First marker question", scope: .everything) else {
+            return XCTFail("Expected first hosted answer")
+        }
+        try await fixture.database.queue.write { db in
+            try db.execute(sql: "DELETE FROM setting WHERE key=?", arguments: [HostedAskProvenance.key(first.uid)])
+            try db.execute(sql: "DELETE FROM ask_exchange_input WHERE exchange_id=? AND kind='context'", arguments: [first.id])
+        }
+        let second = try service.start(question: "Follow-up question", scope: .everything, label: "Everything", threadID: first.threadID)
+        _ = await service.run(second, question: "Follow-up question", scope: .everything)
+        let wire = try userContent(XCTUnwrap(server.putBodies[2]))
+        XCTAssertFalse(wire.contains("Unproven answer marker"))
     }
 
     func testHostedHistoryEvidenceSentEarlierIsStillRecheckedAfterRebuildDropsIt() async throws {
