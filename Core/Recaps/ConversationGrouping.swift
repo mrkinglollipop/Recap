@@ -77,7 +77,7 @@ struct RecapConversation: Identifiable, Equatable {
     var isText = false
     var estimated = false
     var fromClaude = false
-    var importLabel: String { fromClaude ? "From Claude" : "Added from a file" }
+    var importLabel: String { fromClaude ? "From Claude" : "Imported" }
     /// The Show hidden row's words: "TV or radio", or "Not a conversation" when the owner hid it.
     var hiddenLabel: String { ConversationRules.Reason.label(hiddenReason) }
     var timeLabel: String { timeKnown ? start.formatted(date: .omitted, time: .shortened) : "Time unknown" }

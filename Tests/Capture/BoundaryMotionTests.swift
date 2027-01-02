@@ -5,7 +5,12 @@ import UIKit
 
 final class FakeBoundaryMotionManager: BoundaryMotionManager {
     var available = true
-    var authorization: CMAuthorizationStatus = .authorized
+    private var storedAuthorization: CMAuthorizationStatus = .authorized
+    var authorizationReads = 0
+    var authorization: CMAuthorizationStatus {
+        get { authorizationReads += 1; return storedAuthorization }
+        set { storedAuthorization = newValue }
+    }
     var starts = 0
     var stops = 0
     var live: ((BoundaryMotionEvent?) -> Void)?
@@ -29,6 +34,41 @@ final class FakeBoundaryMotionManager: BoundaryMotionManager {
         try store.update { $0.enabledAt = base; $0.asked = true }
         let restored = BoundaryMotionSource(manager: manager, evidence: store)
         restored.resume(); XCTAssertTrue(manager.queries.isEmpty)
+    }
+    /// A fresh install with the setting off must not touch Core Motion at launch, because creating the
+    /// activity manager, reading its authorization or stopping updates can raise the motion prompt.
+    func testDisabledSourceNeverTouchesMotionManagerAtLaunch() {
+        let manager = FakeBoundaryMotionManager()
+        let source = BoundaryMotionSource(manager: manager, evidence: BoundaryMotionEvidence())
+        source.resume(); source.resume()
+        XCTAssertFalse(source.enabled)
+        XCTAssertEqual(manager.authorizationReads, 0)
+        XCTAssertEqual(manager.stops, 0)
+        XCTAssertEqual(manager.starts, 0)
+        XCTAssertTrue(manager.queries.isEmpty)
+        XCTAssertEqual(source.status, .notDetermined)
+        source.stopForAccountDeletion()
+        XCTAssertEqual(manager.authorizationReads, 0)
+        XCTAssertEqual(manager.stops, 0)
+        XCTAssertEqual(manager.starts, 0)
+        XCTAssertTrue(manager.queries.isEmpty)
+    }
+    /// People who already turned the setting on keep it running after an update: launch resumes
+    /// authorization refresh, live updates and the catch-up history query.
+    func testEnabledOptInStillResumesAndStreamsAfterUpdate() throws {
+        let store = BoundaryMotionEvidence()
+        try store.update { $0.enabledAt = base; $0.asked = true }
+        let manager = FakeBoundaryMotionManager()
+        let source = BoundaryMotionSource(manager: manager, evidence: store, now: { self.base.addingTimeInterval(120) })
+        XCTAssertTrue(source.enabled)
+        source.resume()
+        XCTAssertGreaterThanOrEqual(manager.authorizationReads, 1)
+        XCTAssertEqual(manager.starts, 1)
+        XCTAssertEqual(manager.queries.count, 1)
+        XCTAssertEqual(manager.queries[0].0, base)
+        XCTAssertEqual(manager.queries[0].1, base.addingTimeInterval(120))
+        source.setEnabled(false)
+        XCTAssertEqual(manager.stops, 1)
     }
     func testExplicitEnableAsksOnlyOnceAndDenialDoesNotRetry() {
         let manager = FakeBoundaryMotionManager(); manager.authorization = .notDetermined

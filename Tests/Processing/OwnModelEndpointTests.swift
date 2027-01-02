@@ -25,6 +25,28 @@ final class OwnModelEndpointTests: XCTestCase {
         }
     }
 
+    func testContextErrorExplainsHowToRaiseOllamaAndLMStudioWindows() throws {
+        let message = try XCTUnwrap(OwnModelError.contextLimit.errorDescription)
+        XCTAssertTrue(message.contains("16K"))
+        XCTAssertTrue(message.contains("Ollama"))
+        XCTAssertTrue(message.contains("LM Studio"))
+        let step = RecapWriter.ownModelStep(OwnModelRecapRetry.context)
+        XCTAssertTrue(step.contains("16K"))
+        XCTAssertTrue(step.contains("Ollama"))
+        XCTAssertTrue(step.contains("LM Studio"))
+    }
+
+    func testThinkingOnlyFailureHasADistinctCodeAndActionableNextStep() throws {
+        XCTAssertEqual(OwnModelRecapRetry.thinking, "own_model_thinking")
+        let message = try XCTUnwrap(OwnModelError.thinkingOnly.errorDescription)
+        XCTAssertTrue(message.contains("thinking"))
+        XCTAssertTrue(message.contains("non-thinking"))
+        let step = RecapWriter.ownModelStep(OwnModelRecapRetry.thinking)
+        XCTAssertNotEqual(step, RecapWriter.ownModelStep(nil))
+        XCTAssertTrue(step.contains("thinking"))
+        XCTAssertTrue(step.contains("non-thinking"))
+    }
+
     func testAmbiguousAddressesCannotPointRequestsElsewhere() {
         for input in ["http://user@desk.local", "http://desk.local\\@public.example",
                       "http://desk%2elocal", "http://0x7f000001", "http://127.1",
