@@ -5,19 +5,55 @@ import SQLite3
 private enum AskQueryLimit: Error { case exceeded }
 
 struct AskTools {
+    fileprivate struct Page {
+        let tool: String
+        let arguments: String
+        let output: String
+        let inputs: [AskContextInput]
+        let refs: [String]
+    }
+
+    // Tool builders carry typed, local-only evidence beside the values they return.
+    // The pager strips it before measuring or encoding any payload.
+    private struct PageValue {
+        let value: Any
+        var inputs: [AskContextInput] = []
+        var refs: [String] = []
+    }
+    private static let pageInputs = "__recapPageInputs"
+
     struct State {
         var nextRef = 1
         fileprivate var searchedMirror = false
         var refs: [String: AskStore.Anchor] = [:]
         var hostedConversations: Set<Int64> = []
         var hostedSummaryRuns: Set<Int64> = []
+        /// Known personal inputs: tool refs, summaries and entity scopes the model was shown.
+        var contextInputs: [AskContextInput] = []
+        // Snapshot from before the current round's tool results are delivered.
+        var fileInputs: [AskContextInput] = []
+        var fileRefs: [String: AskStore.Anchor]?
+        func personalInputs(initial: [AskContextInput]) -> [AskContextInput] {
+            initial + contextInputs + refs.values.map(AskContextInput.init(anchor:))
+        }
+        private var inputKeys = Set<AskContextInput>()
         private var numbers: [AnchorKey: String] = [:]
-        fileprivate var pages: [String: (tool: String, arguments: String, output: String)] = [:]
+        fileprivate var pages: [String: Page] = [:]
+        fileprivate var referenceCatalog: [String: AskStore.Anchor] = [:]
+        mutating func recordInput(_ input: AskContextInput) {
+            if let start = input.startTime, let end = input.endTime, start > end { return }
+            if inputKeys.insert(input).inserted { contextInputs.append(input) }
+        }
         mutating func reference(_ anchor: AskStore.Anchor) -> String {
             let key = AnchorKey(anchor)
             if let existing = numbers[key] { return existing }
-            let ref = "s\(nextRef)"; nextRef += 1; refs[ref] = anchor; numbers[key] = ref
+            let ref = "s\(nextRef)"; nextRef += 1; referenceCatalog[ref] = anchor; numbers[key] = ref
             return ref
+        }
+        fileprivate mutating func deliver(_ page: Page) -> String {
+            for input in page.inputs { recordInput(input) }
+            for ref in page.refs { refs[ref] = referenceCatalog[ref] }
+            return page.output
         }
     }
     let database: RecapDatabase
@@ -188,7 +224,7 @@ struct AskTools {
         let signature = try Self.json(args)
         if !page.isEmpty {
             guard let saved = state.pages[page], saved.tool == call.name, saved.arguments == signature else { return try Self.json(["error": "Unknown page token"]) }
-            return saved.output
+            return state.deliver(saved)
         }
         do {
             if call.name == "redo_recap" {
@@ -225,10 +261,10 @@ struct AskTools {
                     guard let decoded = Data(base64Encoded: args["content"] as! String) else { return try Self.json(["error": "Invalid base64"]) }; bytes = decoded
                 } else { bytes = Data((args["content"] as! String).utf8) }
                 guard kind == .file || String(data: bytes, encoding: .utf8) != nil else { return try Self.json(["error": "Rendered files require UTF-8 text"]) }
-                let rewrite = AskCitations.rewrite(String(data: bytes, encoding: .utf8) ?? "", refs: state.refs)
+                let rewrite = AskCitations.rewrite(String(data: bytes, encoding: .utf8) ?? "", refs: state.fileRefs ?? state.refs)
                 let filename = args["filename"] as! String, title = args["title"] as! String
                 let format: String = [.document: "md", .sheet: "csv", .chart: "chart", .diagram: "mmd"][kind] ?? URL(fileURLWithPath: filename).pathExtension.lowercased()
-                let uid = try AskLocalActions(database: database).proposeFile(.init(kind: kind.rawValue, title: title, spec: kind == .file ? "" : rewrite.text, format: format, filename: filename, bytes: kind == .file ? bytes : nil, sources: kind == .file ? [] : rewrite.sources), exchangeID: exchangeID, exchangeUID: exchangeUID)
+                let uid = try AskLocalActions(database: database).proposeFile(.init(kind: kind.rawValue, title: title, spec: kind == .file ? "" : rewrite.text, format: format, filename: filename, bytes: kind == .file ? bytes : nil, sources: kind == .file ? [] : rewrite.sources), exchangeID: exchangeID, exchangeUID: exchangeUID, inputs: state.fileInputs)
                 return try Self.json(["status": "proposed", "uid": uid, "note": "Review the confirmation card. No file created yet."])
             }
             if let action = AskLocalAction(rawValue: call.name) {
@@ -404,7 +440,7 @@ struct AskTools {
             rows.append(row.copy())
         }
         var columns = statement.columnNames
-        var values: [[Any]] = rows.map { Array($0.databaseValues).map(Self.value) }
+        var values = rows.map { PageValue(value: Array($0.databaseValues).map(Self.value)) }
         if query.localizedCaseInsensitiveContains("transcript") {
             columns.append("refs")
             for index in rows.indices {
@@ -415,7 +451,8 @@ struct AskTools {
                         refs.append(state.reference(.init(segmentID: anchor["segment_id"], startTime: Int64(((anchor["start_time"] as Double) * 1000).rounded()), endTime: Int64(((anchor["end_time"] as Double) * 1000).rounded()), quote: anchor["text"])))
                     }
                 }
-                values[index].append(refs)
+                let cells = Array(rows[index].databaseValues).map(Self.value) + [refs]
+                values[index] = PageValue(value: cells, refs: refs)
             }
         }
         return ["columns": columns, "rows": values]
@@ -518,9 +555,14 @@ struct AskTools {
             // doesn't, nor one retired into it. The row's own id is checked: SQLite matches "2.0" or " 2 " to row 2.
             guard let conversation = try objects(db, "SELECT *,NOT \(ConversationOperations.shownSQL) AS hidden FROM conversation c WHERE c.id=?", [id]).first,
                   let conversationID = conversation["id"] as? Int64, try !AskKeptPrivate(db).conversationIDs.contains(conversationID) else { return ["error": "Conversation not found"] }
-            let parts = args["parts"] as! [String]; var output: [String: Any] = ["conversation": conversation]
+            let evidence = try conversationInputs(db, row: conversation, start: "start_time", end: "end_time")
+            let parts = args["parts"] as! [String]
+            var output: [String: Any] = ["conversation": PageValue(value: conversation, inputs: evidence)]
             if parts.isEmpty || parts.contains("transcript") { output["lines"] = try transcript(db, conversation: conversationID, state: &state) }
-            if parts.isEmpty || parts.contains("summary") { output["summary"] = try objects(db, "SELECT body FROM summary WHERE scope='conversation' AND scope_key=?", [String(conversationID)]) }
+            if parts.isEmpty || parts.contains("summary") {
+                output["summary"] = try objects(db, "SELECT body FROM summary WHERE scope='conversation' AND scope_key=?", [String(conversationID)])
+                    .map { PageValue(value: $0, inputs: evidence) }
+            }
             if parts.isEmpty || parts.contains("items") { output["items"] = try items(db, condition: "i.conversation_id=?", id: id, state: &state) }
             return output
         case "person", "topic":
@@ -531,17 +573,21 @@ struct AskTools {
             if !person, try RuleProcessingIntervals.topicIsPrivate(db, id: entityID) { return ["error": "Not found"] }
             if person, let personID = Int64(id) {
                 let details = try profile(db, person: personID, state: &state)
-                return [what: entity, "profile": details,
+                return [what: PageValue(value: entity, inputs: [.person(personID)]), "profile": details,
                         "conversations": try conversations(db, whereSQL: "c.id IN (SELECT conversation_id FROM \(link) WHERE \(column)=? UNION SELECT conversation_id FROM item WHERE \(column)=?)", arguments: [id, id]), "items": try items(db, condition: "i.\(column)=?", id: id, state: &state)]
             }
-            return [what: entity,"conversations": try conversations(db, whereSQL: "c.id IN (SELECT conversation_id FROM \(link) WHERE \(column)=? UNION SELECT conversation_id FROM item WHERE \(column)=?)", arguments: [id, id]), "items": try items(db, condition: "i.\(column)=?", id: id, state: &state)]
+            return [what: PageValue(value: entity, inputs: person ? [.person(entityID)] : [.topic(entityID)]),"conversations": try conversations(db, whereSQL: "c.id IN (SELECT conversation_id FROM \(link) WHERE \(column)=? UNION SELECT conversation_id FROM item WHERE \(column)=?)", arguments: [id, id]), "items": try items(db, condition: "i.\(column)=?", id: id, state: &state)]
         case "place":
             // R36: names and times only; coordinates never reach the model.
             return ["place": try objects(db, "SELECT p.id,\(PlaceStore.displayNameSQL) AS name,p.created_at FROM place p WHERE p.id=?", [id]), "conversations": try conversations(db, whereSQL: "c.place_id=?", arguments: [id]), "visits": try objects(db, "SELECT arrival,departure FROM place_visit WHERE place_id=? ORDER BY COALESCE(arrival,departure) DESC", [id])]
         case "day":
             // ASK-6: a day line built from a kept-private conversation is left out with it.
-            var dayLine: [[String: Any]] = []
-            if try !AskKeptPrivate(db).rollupKeys.contains(id) { dayLine = try objects(db, "SELECT body FROM summary WHERE scope='day' AND scope_key=?", [id]) }
+            var dayLine: [PageValue] = []
+            if try !AskKeptPrivate(db).rollupKeys.contains(id) {
+                let rows = try objects(db, "SELECT body FROM summary WHERE scope='day' AND scope_key=?", [id])
+                let evidence = rows.isEmpty ? [] : try summaryInputs(db, scope: "day", key: id)
+                dayLine = rows.map { PageValue(value: $0, inputs: evidence) }
+            }
             return ["day_line": dayLine, "conversations": try conversations(db, whereSQL: "c.day=?", arguments: [id])]
         case "import":
             let kept = try AskKeptPrivate(db)
@@ -555,11 +601,14 @@ struct AskTools {
             }
             return ["import": try objects(db, "SELECT * FROM outside_import WHERE uid=?", [id]), "lines": lines.map { line(.init(segmentID: $0["segment_id"], startTime: Int64((($0["start_time"] as Double) * 1000).rounded()), endTime: Int64((($0["end_time"] as Double) * 1000).rounded()), quote: $0["text"]), state: &state) }]
         case "file":
-            guard let row = try Row.fetchOne(db, sql: "SELECT * FROM made_item WHERE uid=? AND retained_until IS NULL", arguments: [id]),
+            guard let row = try Row.fetchOne(db, sql: "SELECT m.* FROM made_item m WHERE m.uid=? AND m.retained_until IS NULL AND \(AskStore.madeAvailableDuringForget)", arguments: [id]),
                   try !fileIsPrivate(db, id: row["id"], kept: try AskKeptPrivate(db)) else { return ["error": "File not found"] }
+            let evidence = try AskContextInput.madeFileInputs(db, madeItemID: row["id"])
             let bytes: Data? = row["content"]
-            return ["uid": id, "title": row["title"] as String, "kind": row["kind"] as String, "format": row["format"] as String,
-                    "content": bytes.flatMap { $0.contains(0) ? nil : String(data: $0, encoding: .utf8) } ?? (bytes.map { "<binary \($0.count) bytes; \(row["format"] as String)>" } ?? (row["spec"] as String))]
+            let content = bytes.flatMap { $0.contains(0) ? nil : String(data: $0, encoding: .utf8) }
+                ?? (bytes.map { "<binary \($0.count) bytes; \(row["format"] as String)>" } ?? (row["spec"] as String))
+            return ["uid": id, "title": PageValue(value: row["title"] as String, inputs: evidence),
+                    "kind": row["kind"] as String, "format": row["format"] as String, "content": PageValue(value: content, inputs: evidence)]
         default: return ["error": "Unknown read kind"]
         }
     }
@@ -576,6 +625,7 @@ struct AskTools {
         let keptTopics = try rows.isEmpty ? Set<Int64>() : AskKeptPrivate(db).topicIDs
         for index in rows.indices {
             let id = rows[index]["id"] as! Int64
+            rows[index][Self.pageInputs] = try conversationInputs(db, row: rows[index], start: "start", end: "end")
             rows[index]["people"] = try objects(db, "SELECT p.id,p.name FROM person p JOIN conversation_person l ON l.person_id=p.id WHERE l.conversation_id=?", [id])
             rows[index]["topics"] = try objects(db, "SELECT t.id,t.title FROM thread t JOIN conversation_thread l ON l.thread_id=t.id WHERE l.conversation_id=?", [id])
                 .filter { !keptTopics.contains($0["id"] as? Int64 ?? -1) }
@@ -608,9 +658,9 @@ struct AskTools {
             for i in rows.indices where kept.rollupKeys.contains(rows[i]["date"] as? String ?? "") { rows[i]["has_day_line"] = Int64(0) }
         case "imports": rows = try objects(db, "SELECT i.uid,COALESCE((SELECT json_extract(su.body,'$.title') FROM summary su JOIN conversation c ON su.scope='conversation' AND su.scope_key=CAST(c.id AS TEXT) WHERE c.import_id=i.id),'') AS title,i.kind,i.created_at AS imported_at,i.time_known,(SELECT COUNT(*) FROM transcript_chunk t JOIN segment s ON s.id=t.segment_id WHERE s.import_id=i.id) AS line_count FROM outside_import i WHERE NOT EXISTS(SELECT 1 FROM conversation c WHERE c.import_id=i.id AND \(privateSQL)) ORDER BY i.created_at DESC,i.id DESC")
         case "files":
-            rows = try Row.fetchAll(db, sql: "SELECT id,uid,title,kind,format,created_at,exchange_id FROM made_item WHERE retained_until IS NULL ORDER BY created_at DESC,id DESC")
+            rows = try Row.fetchAll(db, sql: "SELECT m.id,m.uid,m.title,m.kind,m.format,m.created_at,m.exchange_id FROM made_item m WHERE m.retained_until IS NULL AND \(AskStore.madeAvailableDuringForget) ORDER BY m.created_at DESC,m.id DESC")
                 .filter { row in try !fileIsPrivate(db, id: row["id"], kept: kept) }
-                .map { row in Dictionary(uniqueKeysWithValues: zip(row.columnNames, row.databaseValues.map(Self.value)).filter { $0.0 != "id" }) }
+                .map { row in Dictionary(uniqueKeysWithValues: zip(row.columnNames, row.databaseValues.map(Self.value))) }
         default: return ["error": "Unknown list kind"]
         }
         rows = rows.filter { row in
@@ -627,6 +677,15 @@ struct AskTools {
                 let day = String((row["date"] as? String ?? row["created_at"] as? String ?? row["imported_at"] as? String ?? row["last_seen"] as? String ?? "").prefix(10))
                 let from = args["from"] as! String, to = args["to"] as! String
                 return (from.isEmpty || day >= from) && (to.isEmpty || day <= to)
+            }
+        }
+        for index in rows.indices {
+            if what == "people", let id = rows[index]["id"] as? Int64 {
+                rows[index][Self.pageInputs] = [AskContextInput.person(id)]
+            } else if what == "topics", let id = rows[index]["id"] as? Int64 {
+                rows[index][Self.pageInputs] = [AskContextInput.topic(id)]
+            } else if what == "files", let id = rows[index].removeValue(forKey: "id") as? Int64 {
+                rows[index][Self.pageInputs] = try AskContextInput.madeFileInputs(db, madeItemID: id)
             }
         }
         return [what: rows]
@@ -692,8 +751,8 @@ struct AskTools {
                 }
             }
         }
-        for (kind, table, field, id) in [("summary", "summary", "body", "id"), ("item", "item", "text", "id"), ("person", "person", "name", "id"), ("topic", "thread", "title", "id"), ("place", "place", "COALESCE(NULLIF(trim(name),''),map_name)", "id"), ("file", "made_item", "title || ' ' || spec", "uid")] where kinds.isEmpty || kinds.contains(kind) {
-            for row in try Row.fetchAll(db, sql: "SELECT *,\(field) AS matched FROM \(table) WHERE \(kind == "file" ? "retained_until IS NULL AND " : "")instr(lower(\(field)),lower(?))>0 ORDER BY \(id) DESC", arguments: [query]) {
+        for (kind, table, field, id) in [("summary", "summary", "body", "id"), ("item", "item", "text", "id"), ("person", "person", "name", "id"), ("topic", "thread", "title", "id"), ("place", "place", "COALESCE(NULLIF(trim(name),''),map_name)", "id"), ("file", "made_item m", "m.title || ' ' || m.spec", "uid")] where kinds.isEmpty || kinds.contains(kind) {
+            for row in try Row.fetchAll(db, sql: "SELECT *,\(field) AS matched FROM \(table) WHERE \(kind == "file" ? "m.retained_until IS NULL AND \(AskStore.madeAvailableDuringForget) AND " : "")instr(lower(\(field)),lower(?))>0 ORDER BY \(id) DESC", arguments: [query]) {
                 if try keptPrivate(db, kind: kind, row: row, kept: kept) { continue }
                 var result: [String: Any] = ["kind": kind, "id": Self.value(row[id]), "snippet": row["matched"] as String, "conversation_id": NSNull(), "time": "", "ref": ""]
                 if kind == "item" { result["conversation_id"] = Self.value(row["conversation_id"]) }
@@ -702,6 +761,20 @@ struct AskTools {
                 if kind == "file" { result["time"] = date(row["created_at"]) }
                 let day = String((result["time"] as! String).prefix(10)), from = args["from"] as! String, to = args["to"] as! String
                 if (!from.isEmpty || !to.isEmpty) && (day.isEmpty || (!from.isEmpty && day < from) || (!to.isEmpty && day > to)) { continue }
+                if kind == "summary" {
+                    let scope: String = row["scope"], key: String = row["scope_key"]
+                    result[Self.pageInputs] = try summaryInputs(db, scope: scope, key: key)
+                } else if kind == "item", let cid: Int64 = row["conversation_id"] {
+                    if let span = try Row.fetchOne(db, sql: "SELECT start_time,end_time,import_id FROM conversation WHERE id=?", arguments: [cid]) {
+                        result[Self.pageInputs] = try AskContextInput.conversation(db, start: span["start_time"], end: span["end_time"], importID: span["import_id"])
+                    }
+                } else if kind == "person", let person: Int64 = row["id"] {
+                    result[Self.pageInputs] = [AskContextInput.person(person)]
+                } else if kind == "topic", let topic: Int64 = row["id"] {
+                    result[Self.pageInputs] = [AskContextInput.topic(topic)]
+                } else if kind == "file", let itemID: Int64 = row["id"] {
+                    result[Self.pageInputs] = try AskContextInput.madeFileInputs(db, madeItemID: itemID)
+                }
                 hits.append(result)
             }
         }
@@ -730,41 +803,102 @@ struct AskTools {
         default: return false
         }
     }
+    private func conversationInputs(_ db: Database, row: [String: Any], start: String, end: String) throws -> [AskContextInput] {
+        guard let lo = row[start] as? Int64, let hi = row[end] as? Int64 else { return [] }
+        return try AskContextInput.conversation(db, start: lo, end: hi, importID: row["import_id"] as? Int64)
+    }
+
+    private func summaryInputs(_ db: Database, scope: String, key: String) throws -> [AskContextInput] {
+        switch scope {
+        case "conversation":
+            guard let id = Int64(key), let row = try Row.fetchOne(db, sql: "SELECT start_time,end_time,import_id FROM conversation WHERE id=?", arguments: [id]) else { return [] }
+            return try AskContextInput.conversation(db, start: row["start_time"], end: row["end_time"], importID: row["import_id"])
+        case "day", "week":
+            let inputs = try Row.fetchAll(db, sql: """
+                SELECT i.segment_id,i.start_time,i.end_time
+                FROM summary s JOIN run r ON r.id=s.run_id JOIN job_input i ON i.job_id=r.job_id
+                WHERE s.scope=? AND s.scope_key=? AND i.start_time IS NOT NULL
+                """, arguments: [scope, key])
+            if !inputs.isEmpty {
+                return inputs.map { .span(start: $0["start_time"], end: $0["end_time"], segment: $0["segment_id"]) }
+            }
+            // Device and older rollups may have no job ledger. The existing day
+            // keys still identify the conversation spans their rollup represents.
+            guard let days = RollupScopes.days(of: key, timeZone: timeZone), let first = days.first, let last = days.last else { return [] }
+            return try Row.fetchAll(db, sql: """
+                SELECT start_time,end_time,import_id FROM conversation WHERE day BETWEEN ? AND ? AND state!='merged'
+                """, arguments: [first, last]).flatMap { row in
+                try AskContextInput.conversation(db, start: row["start_time"], end: row["end_time"], importID: row["import_id"])
+            }
+        default: return []
+        }
+    }
     /// ASK-6: a made file (`made_item`) that cites a kept-private line is kept private with it.
     private func fileIsPrivate(_ db: Database, id: Int64, kept: AskKeptPrivate) throws -> Bool {
         guard !kept.intervals.isEmpty else { return false }
         return try Row.fetchAll(db, sql: "SELECT src.start_time,src.end_time,s.import_id AS lane FROM made_item_source src LEFT JOIN segment s ON s.id=src.segment_id WHERE src.made_item_id=?", arguments: [id])
             .contains { source in kept.covers(start: source["start_time"], end: source["end_time"], importID: source["lane"]) }
     }
+    private func pageValue(_ raw: Any) -> PageValue {
+        if let value = raw as? PageValue { return value }
+        guard var row = raw as? [String: Any] else { return PageValue(value: raw) }
+        let inputs = row.removeValue(forKey: Self.pageInputs) as? [AskContextInput] ?? []
+        var refs = row["refs"] as? [String] ?? []
+        if let ref = row["ref"] as? String, !ref.isEmpty { refs.append(ref) }
+        return PageValue(value: row, inputs: inputs, refs: refs)
+    }
+
     private func paged(_ result: [String: Any], tool: String, arguments: String, state: inout State) throws -> String {
-        var pages: [[String: Any]] = [], current: [String: Any] = [:], size = 0
-        func flush() { if !current.isEmpty { pages.append(current); current = [:]; size = 0 } }
+        var pages: [(body: [String: Any], inputs: [AskContextInput], refs: [String])] = []
+        var current: [String: Any] = [:], inputs: [AskContextInput] = [], refs: [String] = [], size = 0
+        func appendEvidence(_ value: PageValue) {
+            inputs.append(contentsOf: value.inputs)
+            refs.append(contentsOf: value.refs)
+        }
+        func flush() {
+            guard !current.isEmpty else { return }
+            pages.append((current, inputs, refs))
+            current = [:]; inputs = []; refs = []; size = 0
+        }
         for key in result.keys.sorted() {
-            let value = result[key]!
-            if let array = value as? [Any], key != "columns" {
+            let value = pageValue(result[key]!)
+            if let array = value.value as? [Any], key != "columns" {
                 if array.isEmpty { current[key] = array }
-                for element in array {
-                    let count = (try Self.json(["v": element])).count
+                for raw in array {
+                    let element = pageValue(raw)
+                    let count = (try Self.json(["v": element.value])).count
                     if size > 0 && size + count > Self.pageCharacters { flush() }
-                    var entries = current[key] as? [Any] ?? []; entries.append(element); current[key] = entries; size += count
+                    var entries = current[key] as? [Any] ?? []
+                    entries.append(element.value); current[key] = entries; size += count
+                    appendEvidence(element)
                 }
-            } else if let text = value as? String, text.count > Self.pageCharacters {
+            } else if let text = value.value as? String, text.count > Self.pageCharacters {
                 var start = text.startIndex
                 while start < text.endIndex {
                     let end = text.index(start, offsetBy: Self.pageCharacters, limitedBy: text.endIndex) ?? text.endIndex
-                    if size > 0 { flush() }; current[key] = String(text[start..<end]); size = Self.pageCharacters; flush(); start = end
+                    if size > 0 { flush() }
+                    current[key] = String(text[start..<end]); size = Self.pageCharacters
+                    appendEvidence(value); flush(); start = end
                 }
-            } else { current[key] = value; size += (try Self.json([key: value])).count }
+            } else {
+                current[key] = value.value; size += (try Self.json([key: value.value])).count
+                appendEvidence(value)
+            }
         }
         flush()
         if pages.isEmpty { return "{}" }
         let tokens = pages.map { _ in UUID().uuidString }
         for i in pages.indices {
-            if let columns = result["columns"] { pages[i]["columns"] = columns }
-            if i + 1 < pages.count { pages[i]["next_page"] = tokens[i + 1] }
-            state.pages[tokens[i]] = (tool, arguments, try Self.json(pages[i]))
+            var body = pages[i].body
+            if let columns = result["columns"] { body["columns"] = columns }
+            if i + 1 < pages.count { body["next_page"] = tokens[i + 1] }
+            state.pages[tokens[i]] = Page(tool: tool, arguments: arguments, output: try Self.json(body),
+                                          inputs: pages[i].inputs, refs: pages[i].refs)
         }
-        return state.pages[tokens[0]]!.output
+        // Recap Cloud has its own eligibility and provenance checks. Its existing reference set is unchanged.
+        if hostedEligibility != nil { state.refs = state.referenceCatalog }
+        let first = state.pages[tokens[0]]!
+        return state.deliver(first)
     }
     static func json(_ object: [String: Any]) throws -> String {
         String(decoding: try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .fragmentsAllowed]), as: UTF8.self)

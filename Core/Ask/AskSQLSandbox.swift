@@ -45,7 +45,9 @@ enum AskSQLSandbox {
                 + " AND NOT EXISTS(SELECT 1 FROM main.item i JOIN \(conversations) k ON k.id=i.conversation_id WHERE i.id=t.item_id)"
         case "thread": return "NOT EXISTS(SELECT 1 FROM temp.\"\(kept)_topic\" k WHERE k.id=t.id)"
         case "conversation_person", "conversation_thread", "collection_item", "conversation_color": return linked
-        case "made_item": return "NOT EXISTS(SELECT 1 FROM main.made_item_source s WHERE s.made_item_id=t.id AND " + span("s.start_time", "s.end_time", segment: "s.segment_id") + ")"
+        case "made_item":
+            return "NOT EXISTS(SELECT 1 FROM main.made_item_source s WHERE s.made_item_id=t.id AND " + span("s.start_time", "s.end_time", segment: "s.segment_id") + ")"
+                + " AND EXISTS(SELECT 1 FROM main.made_item m WHERE m.id=t.id AND \(AskStore.madeAvailableDuringForget))"
         default: return "1"
         }
     }

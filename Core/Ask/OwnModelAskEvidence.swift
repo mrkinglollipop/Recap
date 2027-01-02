@@ -38,6 +38,7 @@ struct OwnModelAskEvidence {
         let prior = try Self.previousPassages(previousSources, lookup: lookup, scope: resolvedScope)
         guard prior.count < evidenceMaxPassages else { return Array(prior.prefix(evidenceMaxPassages)) }
         let searchSlots = evidenceMaxPassages - prior.count
+        let priorKeys = Set(prior.map { AnchorKey($0.anchor) })
 
         let currentTerms = KeywordSearch.questionWords(question)
         let previousQ = previousQuestion?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -64,6 +65,7 @@ struct OwnModelAskEvidence {
                 KeywordSearch.PersonalExclusions.ConversationRange(start: $0.start, end: $0.end, importID: $0.importID)
             })
         var best: [AnchorKey: (line: ResolvedEvidenceLine, score: Int)] = [:]
+        var newCount = 0
 
         func run(_ passes: [Pass]) throws {
             // Only personal scopes (not .everything, whose ranking stays frozen) opt in to overlapping raw
@@ -72,14 +74,14 @@ struct OwnModelAskEvidence {
             let useOverlappingLookup = !resolvedScope.isEverything
             let dateWindows: [KeywordSearch.Span]? = try dateFilter.map { try $0.prefilterWindows(in: db) }
             for pass in passes.sorted(by: { $0.tier > $1.tier }) {
-                guard best.count < searchSlots else { return }
+                guard newCount < searchSlots else { return }
                 let within = pass.spans.map { KeywordSearch.Scope.spans($0) } ?? resolvedScope.keywordScope
                 let hits = try keyword.lines(db, for: pass.text, within: within, limit: evidenceCandidateLimit,
                                              includingOverlappingChunks: useOverlappingLookup,
                                              dateWindows: dateWindows, personalExclusions: personalExclusions)
                 let queryTokens = Set(KeywordSearch.words(in: pass.text).map(\.token))
                 for (rank, hit) in hits.enumerated() {
-                    guard best.count < searchSlots else { break }
+                    guard newCount < searchSlots else { break }
                     if !useOverlappingLookup, !resolvedScope.allows(hit) { continue }
                     let lines = try lookup.resolveHit(hit, queryTokens: queryTokens)
                     for line in lines {
@@ -88,6 +90,11 @@ struct OwnModelAskEvidence {
                         let score = pass.tier - rank
                         let key = AnchorKey(line.anchor)
                         if let existing = best[key], existing.score >= score { continue }
+                        if best[key] == nil, !priorKeys.contains(key) {
+                            // A matching prior citation keeps its rank but has already reserved its own slot.
+                            guard newCount < searchSlots else { continue }
+                            newCount += 1
+                        }
                         best[key] = (line, score)
                     }
                 }
@@ -129,7 +136,6 @@ struct OwnModelAskEvidence {
         var passages: [Passage] = []
         var seen = Set<AnchorKey>()
         for item in ordered {
-            guard passages.count < searchSlots else { break }
             let key = AnchorKey(item.line.anchor)
             guard seen.insert(key).inserted else { continue }
             passages.append(Passage(anchor: item.line.anchor, label: try lookup.label(for: item.line, timeZone: timeZone)))

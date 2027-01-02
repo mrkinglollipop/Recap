@@ -402,7 +402,7 @@ final class ForgetSteps {
 
     /// Steps 2 to 6 over the hulls step 1 wrote (or replay recreated), then step 7 when `journal`.
     @discardableResult
-    func apply(_ db: Database, hulls stored: [ForgottenHull], journal: Bool) throws -> Outcome {
+    func apply(_ db: Database, hulls stored: [ForgottenHull], journal: Bool, reversibleConnector: Bool = false) throws -> Outcome {
         var outcome = Outcome(hulls: stored)
         let stamp = now()
         // Steps 2 to 6 match on the part of each hull that held forgotten words (`narrow`); the
@@ -798,6 +798,11 @@ final class ForgetSteps {
 
         // Dependent forgets (Ask F4, IM6), with the entities still in place (decision 18).
         let scope = ForgetScope(ranges: hulls, people: people.map(\.0), threads: threads.map(\.0))
+        try AskStore.markForForget(db, scope: scope)
+        if !reversibleConnector {
+            outcome.madeItems += try AskStore.finishForget(db, rangeIDs: hulls.map(\.id), at: stamp)
+        }
+        if !hulls.isEmpty { try AskStore.stopWritingForForget(db) }
         for hook in dependents { outcome.madeItems += try hook(db, scope) }
 
         // Last, the step-4 entities. A surviving repeat's pointer is cleared first (decision 8): a
@@ -1339,6 +1344,7 @@ final class ProcessingForget {
                 else { remove(url) }
             } catch where isMissing(error) {} catch { ok = false }
         }
+        if !MadeSweep.purge(root: root, temporaryDirectory: temporaryDirectory, database: database) { ok = false }
         if !silenceQuarantinedAudio(root: root, database: database) { ok = false }
         return ok
     }

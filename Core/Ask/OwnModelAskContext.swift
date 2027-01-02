@@ -63,7 +63,7 @@ struct OwnModelAskContext {
         guard try evidence.scopeAllowed(db, scope: scope, kept: kept, conversationIDs: exchange.conversationIDs),
               let row = try Row.fetchOne(db, sql: """
                 SELECT * FROM ask_exchange
-                WHERE thread_id=? AND id<? AND state='answered'
+                WHERE thread_id=? AND id<? AND state='answered' AND forget_pending IS NULL
                 ORDER BY id DESC LIMIT 1
                 """, arguments: [exchange.threadID, exchange.id]),
               (row["own_model_selection"] as String?) == selectionID, Self.scope(row) == scope else { return nil }
@@ -99,7 +99,7 @@ struct OwnModelAskContext {
     private static func requireCurrent(_ db: Database, exchange: AskService.ExchangeID, question: String,
                                        scope: AskStore.Scope, selectionID: String) throws {
         guard let row = try Row.fetchOne(db, sql: """
-                SELECT * FROM ask_exchange WHERE id=? AND uid=? AND thread_id=? AND state='asking'
+                SELECT * FROM ask_exchange WHERE id=? AND uid=? AND thread_id=? AND state='asking' AND forget_pending IS NULL
                 """, arguments: [exchange.id, exchange.uid, exchange.threadID]) else { throw AskStore.StoreError.notFound }
         guard (row["own_model_selection"] as String?) == selectionID, (row["question"] as String) == question,
               Self.scope(row) == scope else { throw OwnModelError.privacyChanged }

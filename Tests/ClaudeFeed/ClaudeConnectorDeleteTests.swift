@@ -93,6 +93,70 @@ final class ClaudeConnectorDeleteTests: ForgetTestCase {
         }
     }
 
+    @MainActor func testAskAnswerIsHiddenUntilUndoOrPermanentlyRemovedWithTheAudio() async throws {
+        for undo in [true, false] {
+            let fixture = try ForgetFixture()
+            let id = try seed(fixture)
+            let audio = try recording(fixture, at: start)
+            try attach(audio, to: fixture)
+            let marker = "A derived fixture answer"
+            let rendered = fixture.root.appendingPathComponent("made/fixture-file")
+            try FileManager.default.createDirectory(at: rendered, withIntermediateDirectories: true)
+            try Data(marker.utf8).write(to: rendered.appendingPathComponent("fixture.txt"))
+            try fixture.write { db in
+                try db.execute(sql: """
+                    INSERT INTO person(id,name) VALUES(101,'Fixture person');
+                    INSERT INTO thread(id,title) VALUES(101,'Fixture topic');
+                    INSERT INTO conversation_person(conversation_id,person_id,run_id) SELECT ?,101,id FROM run WHERE target=? LIMIT 1;
+                    INSERT INTO conversation_thread(conversation_id,thread_id,run_id) SELECT ?,101,id FROM run WHERE target=? LIMIT 1;
+                    INSERT INTO ask_thread(id,title,created_at,updated_at) VALUES(1,'Ask question',1,1);
+                    INSERT INTO ask_exchange(id,uid,thread_id,scope_kind,question,answer,state,asked_at)
+                        VALUES(1,'fixture-answer',1,'everything','What happened?',?,'answered',1),
+                              (2,'entity-answer',1,'everything','Who was there?','Fixture entity answer','answered',2);
+                    INSERT INTO ask_exchange_input(exchange_id,kind,person_id) VALUES(2,'context',101);
+                    INSERT INTO ask_exchange_input(exchange_id,kind,topic_id) VALUES(2,'context',101);
+                    INSERT INTO ask_exchange_source(exchange_id,ref,segment_id,start_time,end_time,quote)
+                        VALUES(1,'a1',1,?,?,?);
+                    INSERT INTO made_item(uid,kind,title,spec,spec_version,exchange_id,created_at)
+                        VALUES('fixture-file','document','A derived file','{}',1,2,1);
+                    """, arguments: [id, String(id), id, String(id), marker, start, end, marker])
+            }
+            let applier = ClaudeFeedApplier(repository: fixture.repository)
+            try await applier.apply(.init(id: 1, kind: "delete_conversation", payload: .init(conversation_id: String(id))),
+                                    account: "fixture")
+            let ask = AskStore(database: fixture.database)
+            let hidden = try XCTUnwrap(ask.exchanges(threadID: 1).first)
+            XCTAssertTrue(hidden.sources.isEmpty)
+            XCTAssertTrue(try ask.madeItems().isEmpty)
+            XCTAssertEqual(try fixture.count("SELECT count(*) FROM ask_exchange_input WHERE exchange_id=2"), 0)
+            XCTAssertEqual(try ask.exchanges(threadID: 1).last?.answer, AskStore.removedAnswer)
+            XCTAssertFalse(hidden.answer.contains(marker))
+            let prompt = try AskPrompt(database: fixture.database).request(question: "Follow up", scope: .everything, threadID: 1)
+            XCTAssertFalse(prompt.input.contains(marker))
+            XCTAssertFalse(prompt.input.contains("Fixture entity answer"))
+            XCTAssertTrue(prompt.input.contains("Who was there?"))
+            if undo {
+                let activity = try XCTUnwrap(ClaudeFeedStore(database: fixture.database).activity(account: "fixture").first)
+                try await applier.undo(activity, account: "fixture")
+                let restored = try XCTUnwrap(ask.exchanges(threadID: 1).first)
+                XCTAssertEqual(restored.answer, marker)
+                XCTAssertEqual(restored.sources.map(\.quote), [marker])
+                XCTAssertEqual(try ask.exchanges(threadID: 1).last?.answer, "Fixture entity answer")
+                XCTAssertEqual(try ask.madeItems().map(\.uid), ["fixture-file"])
+                XCTAssertTrue(FileManager.default.fileExists(atPath: rendered.path))
+            } else {
+                try fixture.repository.rewriter.removeForgottenFrames(segmentID: 1)
+                let persisted: String? = try fixture.value("SELECT answer FROM ask_exchange WHERE id=1")
+                XCTAssertFalse(try XCTUnwrap(persisted).contains(marker))
+                let entityAnswer: String? = try fixture.value("SELECT answer FROM ask_exchange WHERE id=2")
+                XCTAssertEqual(entityAnswer, AskStore.removedAnswer)
+                XCTAssertEqual(try fixture.count("SELECT count(*) FROM ask_exchange_source"), 0)
+                XCTAssertEqual(try fixture.count("SELECT count(*) FROM made_item"), 0)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: rendered.path))
+            }
+        }
+    }
+
     @MainActor func testSealMismatchRefusesBeforePlanningOrCommitAndRejectsReplay() async throws {
         for beforeCommit in [false, true] {
             let f = try ForgetFixture(rewriteAfterCommit: true)

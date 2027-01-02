@@ -36,22 +36,28 @@ private actor AskDeviceTools {
     let tools: AskTools
     let exchangeID: Int64
     let uid: String
+    let initialInputs: [AskContextInput]
     var state = AskTools.State()
     var steps: [AskActivity.Step] = []
     private var toolIsRunning = false
     private var toolWaiters: [CheckedContinuation<Void, Never>] = []
-    init(tools: AskTools, exchangeID: Int64, uid: String) { self.tools = tools; self.exchangeID = exchangeID; self.uid = uid }
+    init(tools: AskTools, exchangeID: Int64, uid: String, initialInputs: [AskContextInput]) {
+        self.tools = tools; self.exchangeID = exchangeID; self.uid = uid; self.initialInputs = initialInputs
+    }
     func run(_ call: ProviderToolCall) async throws -> String {
         await acquireTool()
         defer { releaseTool() }
         try Task.checkCancellation()
         var nextState = state
+        nextState.fileInputs = state.personalInputs(initial: initialInputs)
+        nextState.fileRefs = state.refs
         let output = try await tools.runAsync(call: call, exchangeID: exchangeID, exchangeUID: uid, state: &nextState)
         state = nextState
         if let step = AskActivity.step(call: call, output: output) { steps.append(step) }
         return output
     }
     func refs() -> [String: AskStore.Anchor] { state.refs }
+    func inputs() -> [AskContextInput] { state.contextInputs }
     func activity() -> [AskActivity.Step] { steps }
     private func acquireTool() async {
         if !toolIsRunning {
@@ -182,8 +188,9 @@ struct AskService {
                     return .init(request: request, historySources: built.historySources, historyScopes: built.historyScopes,
                                  hadAttachments: !built.request.attachments.isEmpty)
                 }
-                var request = try AskPrompt(database: database).request(question: question, scope: scope, threadID: exchange.threadID,
-                                                                         excluding: exchange.id, model: model, screenHint: screenHint ?? label)
+                var built = try AskPrompt(database: database).personalRequest(question: question, scope: scope, threadID: exchange.threadID,
+                                                                              excluding: exchange.id, model: model, screenHint: screenHint ?? label)
+                var request = built.request
                 request.snapshot = snapshot
                 if provider == .anthropic {
                     // R175 + GPT1 + GEM2: questions use Claude, OpenAI or Gemini, with their own model ("Same as Recaps" by
@@ -193,7 +200,8 @@ struct AskService {
                     request.effort = AIModels.effort(ClaudePreferences.effort(defaults, ask: true), for: request.model)
                     if request.provider != .anthropic { request.snapshot = nil }
                 }
-                return .init(request: request)
+                built.request = request
+                return built
             }
             let initialRequest = try makeRequest()
             let request = initialRequest.request
@@ -211,7 +219,7 @@ struct AskService {
                          historySources: initialRequest.historySources, historyScopes: initialRequest.historyScopes,
                          hadAttachments: initialRequest.hadAttachments, rebuildRequest: { try makeRequest() })
             } else if onDevice {
-                let context = AskDeviceTools(tools: tools, exchangeID: exchange.id, uid: exchange.uid)
+                let context = AskDeviceTools(tools: tools, exchangeID: exchange.id, uid: exchange.uid, initialInputs: initialRequest.contextInputs)
                 do {
                     var deviceRequest = request
                     deviceRequest.input = request.inlinedInput; deviceRequest.attachments = []
@@ -220,15 +228,18 @@ struct AskService {
                         await progress(.init(phrase: AskToolLoop.phrase(call.name), costMicroUSD: 0, hasUnknownCost: false, steps: await context.activity()))
                         return output
                     }
-                    result = .init(state: Task.isCancelled ? .cancelled : .answered, text: Self.deviceDisclosure + (text.isEmpty ? "" : "\n\n" + text), refs: await context.refs(), finalAttempt: nil)
+                    result = .init(state: Task.isCancelled ? .cancelled : .answered, text: Self.deviceDisclosure + (text.isEmpty ? "" : "\n\n" + text), refs: await context.refs(), finalAttempt: nil,
+                                   contextInputs: await context.inputs())
                 } catch {
-                    result = .init(state: Task.isCancelled || error is CancellationError ? .cancelled : .failed(.transport), text: "", refs: await context.refs(), finalAttempt: nil)
+                    result = .init(state: Task.isCancelled || error is CancellationError ? .cancelled : .failed(.transport), text: "", refs: await context.refs(), finalAttempt: nil,
+                                   contextInputs: await context.inputs())
                 }
             } else {
                 result = await AskToolLoop(database: database, asks: asks, tools: tools, http: http, keys: keys, defaults: defaults, isOnDeviceOnly: isOnDeviceOnly, progress: progress)
-                    .run(exchangeID: exchange.id, exchangeUID: exchange.uid, request: request)
+                    .run(exchangeID: exchange.id, exchangeUID: exchange.uid, request: request, initialInputs: initialRequest.contextInputs)
             }
-            let saved = try apply(result, exchange: exchange, engine: onDevice ? "device" : "cloud")
+            let saved = try apply(result, exchange: exchange, engine: onDevice ? "device" : "cloud",
+                                  inputs: initialRequest.contextInputs)
             if let id = result.hostedExchangeID, let hosted = hosted, let accountID = hostedAccountID {
                 var answered = false
                 if case .answered = result.state { answered = true }
@@ -392,12 +403,14 @@ struct AskService {
 
     /// The final write: identity re-read, citations, file links, paid receipt and state share one commit.
     @discardableResult
-    func apply(_ result: AskToolLoop.Outcome, exchange: ExchangeID, engine: String) throws -> Bool {
+    func apply(_ result: AskToolLoop.Outcome, exchange: ExchangeID, engine: String, inputs: [AskContextInput] = []) throws -> Bool {
         try database.queue.write { db in
-            guard try Bool.fetchOne(db, sql: "SELECT 1 FROM ask_exchange WHERE id=? AND uid=? AND state='asking'", arguments: [exchange.id, exchange.uid]) == true else {
+            guard let existing = try Row.fetchOne(db, sql: "SELECT hosted FROM ask_exchange WHERE id=? AND uid=? AND state='asking'",
+                                                  arguments: [exchange.id, exchange.uid]) else {
                 if let receipt = result.finalAttempt { try asks.closeAttempt(db, attemptID: receipt.id, outcome: .ok, usage: receipt.usage, cost: receipt.cost, responseID: receipt.responseID) }
                 return false
             }
+            let hostedExchange = existing.hasColumn("hosted") && (existing["hosted"] as Int64) == 1
             let rewritten = AskCitations.rewrite(result.text, refs: result.refs)
             try db.execute(sql: "DELETE FROM ask_exchange_source WHERE exchange_id=?", arguments: [exchange.id])
             try asks.finishExchange(db, exchangeID: exchange.id, exchangeUID: exchange.uid, answer: rewritten.text, sources: rewritten.sources, engine: engine)
@@ -405,6 +418,11 @@ struct AskService {
                 try Self.persistHistoryInputs(db, exchange: exchange, anchors: result.historySources,
                                               scopes: result.historyScopes, visibleSourceCount: rewritten.sources.count,
                                               hadAttachments: result.hadHostedAttachments)
+            } else if !hostedExchange {
+                var context = inputs
+                context.append(contentsOf: result.contextInputs)
+                context.append(contentsOf: result.refs.values.map(AskContextInput.init(anchor:)))
+                try Self.persistContextInputs(db, exchangeID: exchange.id, inputs: context)
             }
             let state: String, outcome: AskStore.AttemptOutcome
             switch result.state {
@@ -420,6 +438,31 @@ struct AskService {
             }
             return true
         }
+    }
+    /// Store every known input of a personal, on-device or own-model exchange as context rows.
+    @discardableResult
+    static func persistContextInputs(_ db: Database, exchangeID: Int64, inputs: [AskContextInput]) throws -> [Int64] {
+        guard !inputs.isEmpty else { return [] }
+        let rows = try Row.fetchAll(db, sql: """
+            SELECT start_time,end_time,segment_id,person_id,topic_id FROM ask_exchange_input
+            WHERE exchange_id=? AND kind='context'
+            """, arguments: [exchangeID])
+        var seen = Set(rows.map {
+            AskContextInput(startTime: $0["start_time"], endTime: $0["end_time"], segmentID: $0["segment_id"],
+                            personID: $0["person_id"], topicID: $0["topic_id"])
+        })
+        var inserted: [Int64] = []
+        for input in inputs where seen.insert(input).inserted {
+            // A person/topic/import can be edited away by actions outside the Forget flow
+            // while the request runs. Do not let a missing metadata FK discard the answer.
+            if let id = input.personID, try Bool.fetchOne(db, sql: "SELECT 1 FROM person WHERE id=?", arguments: [id]) != true { continue }
+            if let id = input.topicID, try Bool.fetchOne(db, sql: "SELECT 1 FROM thread WHERE id=?", arguments: [id]) != true { continue }
+            if let id = input.segmentID, try Bool.fetchOne(db, sql: "SELECT 1 FROM segment WHERE id=?", arguments: [id]) != true { continue }
+            try db.execute(sql: "INSERT INTO ask_exchange_input(exchange_id,kind,start_time,end_time,segment_id,person_id,topic_id) VALUES(?,'context',?,?,?,?,?)",
+                           arguments: [exchangeID, input.startTime, input.endTime, input.segmentID, input.personID, input.topicID])
+            inserted.append(db.lastInsertedRowID)
+        }
+        return inserted
     }
     /// Store inherited history spans as exchange inputs (not visible citations), with a count marker so import
     /// deletion that removes segment-linked rows is detected instead of silently making the derivative look safe.
@@ -440,6 +483,7 @@ struct AskService {
     static func keep(_ db: Database, asks: AskStore, exchangeID: Int64, uid: String, text: String, refs: [String: AskStore.Anchor]) throws {
         let rewritten = AskCitations.rewrite(text, refs: refs)
         try db.execute(sql: "UPDATE ask_exchange SET answer=? WHERE id=? AND uid=? AND state='asking'", arguments: [rewritten.text, exchangeID, uid])
+        guard db.changesCount > 0 else { return }
         try db.execute(sql: "DELETE FROM ask_exchange_source WHERE exchange_id=?", arguments: [exchangeID])
         for (index, anchor) in rewritten.sources.enumerated() {
             try db.execute(sql: "INSERT INTO ask_exchange_source(exchange_id,ref,segment_id,start_time,end_time,quote) VALUES(?,?,?,?,?,?)",

@@ -50,16 +50,18 @@ struct AskSheet: View {
                                 }
                                 let live = model.running && exchange.uid == model.exchanges.last?.uid
                                 let steps = model.steps(for: exchange)
-                                if live || !steps.isEmpty {
+                                if !exchange.isForgetNotice && (live || !steps.isEmpty) {
                                     AskActivityLine(steps: steps, running: live, phrase: model.progress.phrase, cost: live ? model.costText : nil, isStreaming: live && model.progress.isStreaming)
                                         .id(live ? "ask.progress" : "activity-" + exchange.uid)
                                 }
                                 let files = model.files(for: exchange)
-                                if !exchange.answer.isEmpty || !files.isEmpty {
+                                if !exchange.isForgetNotice && (!exchange.answer.isEmpty || !files.isEmpty) {
                                     Text(exchange.modelLabel).font(.caption).foregroundStyle(.recapQuiet)
                                         .accessibilityIdentifier("ask.answer-model")
                                 }
-                                if !exchange.answer.isEmpty {
+                                if exchange.isForgetNotice {
+                                    Text(exchange.answer).font(.footnote).foregroundStyle(.recapQuiet)
+                                } else if !exchange.answer.isEmpty {
                                     let answer = AskCitationText(exchange.answer, sources: exchange.sources)
                                     AskMarkdown(text: answer.markdown)
                                         .environment(\.openURL, OpenURLAction { url in
@@ -110,7 +112,7 @@ struct AskSheet: View {
                                         }.accessibilityIdentifier("ask.failed")
                                     }
                                 }
-                                if !exchange.answer.isEmpty && !model.running && exchange.uid == model.exchanges.last?.uid {
+                                if !exchange.isForgetNotice && !exchange.answer.isEmpty && !model.running && exchange.uid == model.exchanges.last?.uid {
                                     HStack(spacing: 20) {
                                         Button { UIPasteboard.general.string = AskCitationText(exchange.answer, sources: exchange.sources).sharingText } label: { Label("Copy Answer", systemImage: "doc.on.doc") }
                                         ShareLink(item: AskCitationText(exchange.answer, sources: exchange.sources).sharingText) { Label("Share Answer", systemImage: "square.and.arrow.up") }
@@ -161,6 +163,9 @@ struct AskSheet: View {
         .onAppear { if model.threadID != nil { detent = .large } }
         // Leaving Ask (closing or swiping the sheet down) stops its clip.
         .onDisappear { model.stopDictation(); model.stopClip() }
+        .onReceive(NotificationCenter.default.publisher(for: ProcessingForget.didCommit).receive(on: RunLoop.main)) { _ in
+            model.reloadAfterForget()
+        }
         .task {
             await model.reloadForPresentation()
             while !Task.isCancelled {
