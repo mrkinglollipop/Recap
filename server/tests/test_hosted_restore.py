@@ -10,10 +10,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from recap_server import db, hosted_delete, hosted_invites, hosted_jobs, hosted_restore
+from recap_server import db, hosted_delete, hosted_invites, hosted_jobs, hosted_restore, restore
 from recap_server.__main__ import main
 from recap_server.processing import store as stores
 from test_processing_store import master_harness, seed, snapshot
+from test_restore import _backup
 
 
 @pytest.fixture
@@ -31,18 +32,6 @@ def hosted_harness(tmp_path, monkeypatch):
         hosted_endpoint='https://provider.example/v1/chat/completions', hosted_model='fixture-model',
         hosted_key_file=secret, hosted_input_per_million=1_000_000, hosted_output_per_million=2_000_000,
     )
-
-
-def _backup(path):
-    target = path.parent / 'hourly-backup.sqlite'
-    source = sqlite3.connect(path)
-    dest = sqlite3.connect(target)
-    try:
-        source.backup(dest)
-    finally:
-        dest.close()
-        source.close()
-    return target
 
 
 def _job_id():
@@ -121,89 +110,6 @@ def test_restore_discards_all_hosted_state_before_dispatch_and_preserves_ordinar
     assert not hosted_jobs.tick(h.app.state.context, send=lambda *_: pytest.fail('restored job dispatched again'))
 
 
-def test_restore_refuses_a_bad_backup_without_touching_the_live_database(hosted_harness, tmp_path, monkeypatch):
-    h = hosted_harness
-    person = h.account()
-    epoch_before = h.rows('SELECT epoch FROM server')[0][0]
-    bad = tmp_path / 'not-a-backup.sqlite'
-    bad.write_bytes(b'not sqlite')
-    monkeypatch.setenv('RECAP_DATA_DIR', str(h.data_dir))
-    with pytest.raises(SystemExit):
-        main(['restore', str(bad)])
-    assert h.rows('SELECT epoch FROM server')[0][0] == epoch_before
-    assert h.rows('SELECT count(*) FROM account WHERE id=?', (person.account_id,)) == [(1,)]
-
-
-def test_failure_before_the_final_rename_keeps_the_old_database_openable(
-        hosted_harness, tmp_path, monkeypatch):
-    h = hosted_harness
-    h.account()
-    live = h.config.database_path
-    backup = _backup(live)
-    marker = h.account()
-    epoch_before = h.rows('SELECT epoch FROM server')[0][0]
-    real_replace = hosted_restore.os.replace
-
-    def fail_on_final(src, dst):
-        if Path(src).name.startswith('.restore-') and Path(dst) == live:
-            raise OSError('injected failure right before final rename')
-        return real_replace(src, dst)
-
-    monkeypatch.setenv('RECAP_DATA_DIR', str(h.data_dir))
-    monkeypatch.setattr(hosted_restore.os, 'replace', fail_on_final)
-    with pytest.raises(SystemExit):
-        main(['restore', str(backup)])
-    monkeypatch.setattr(hosted_restore.os, 'replace', real_replace)
-    with sqlite3.connect(live) as conn:
-        assert conn.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
-        assert conn.execute('SELECT count(*) FROM account WHERE id=?', (marker.account_id,)).fetchone() == (1,)
-    assert h.rows('SELECT epoch FROM server')[0][0] == epoch_before
-    assert not list(h.data_dir.glob('.restore-*'))
-
-
-def test_restore_refuses_while_another_process_has_the_database_open(
-        hosted_harness, tmp_path, monkeypatch):
-    h = hosted_harness
-    h.account()
-    live = h.config.database_path
-    holder = subprocess.Popen(
-        [sys.executable, '-c', 'import sys,time; f=open(sys.argv[1], "rb"); print("open", flush=True); time.sleep(30)',
-         str(live)], stdout=subprocess.PIPE, text=True)
-    try:
-        assert holder.stdout.readline().strip() == 'open'
-        assert holder.pid in hosted_restore._open_holders([live])
-        backup = _backup(live)
-        monkeypatch.setenv('RECAP_DATA_DIR', str(h.data_dir))
-        with pytest.raises(SystemExit) as refused:
-            main(['restore', str(backup)])
-        assert 'open by another process' in str(refused.value)
-        assert live.exists()
-    finally:
-        holder.terminate()
-        holder.wait(timeout=10)
-        holder.stdout.close()
-
-def test_restore_moves_a_damaged_live_database_and_leftover_sidecars_aside_unchanged(
-        hosted_harness, monkeypatch, capsys):
-    h = hosted_harness
-    person = h.account()
-    live = h.config.database_path
-    backup = _backup(live)
-    live.write_bytes(b'not a sqlite database')
-    Path(str(live) + '-wal').write_bytes(b'leftover wal bytes')
-    Path(str(live) + '-shm').write_bytes(b'leftover shm bytes')
-    monkeypatch.setenv('RECAP_DATA_DIR', str(h.data_dir))
-    main(['restore', str(backup)])
-    out = capsys.readouterr().out
-    assert 'could not be checkpointed; moved it aside unchanged at ' in out
-    previous = Path(out.split('unchanged at ', 1)[1].strip())
-    assert previous.read_bytes() == b'not a sqlite database'
-    assert Path(str(previous) + '-wal').read_bytes() == b'leftover wal bytes'
-    assert Path(str(previous) + '-shm').read_bytes() == b'leftover shm bytes'
-    with sqlite3.connect(live) as conn:
-        assert conn.execute('SELECT count(*) FROM account WHERE id=?', (person.account_id,)).fetchone() == (1,)
-
-
 def test_restore_preserves_committed_wal_frames_in_the_saved_old_database(
         hosted_harness, monkeypatch, capsys):
     h = hosted_harness
@@ -230,84 +136,6 @@ os._exit(0)"""
         assert old.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
         assert old.execute('SELECT count(*) FROM account WHERE id=?', (marker,)).fetchone() == (1,)
     assert h.rows('SELECT spent_microusd FROM hosted_spend_total') == [(975,)]
-
-
-def test_restore_refuses_a_busy_checkpoint_and_leaves_the_live_database_intact(
-        hosted_harness, monkeypatch):
-    h = hosted_harness
-    h.account()
-    live = h.config.database_path
-    backup = _backup(live)
-    marker = h.account()
-    def busy(_live):
-        raise hosted_restore.RestoreError('live database is busy at checkpoint; stop the server first')
-    monkeypatch.setattr(hosted_restore, '_checkpoint', busy)
-    monkeypatch.setenv('RECAP_DATA_DIR', str(h.data_dir))
-    with pytest.raises(SystemExit) as refused:
-        main(['restore', str(backup)])
-    assert 'busy at checkpoint' in str(refused.value)
-    assert h.rows('SELECT count(*) FROM account WHERE id=?', (marker.account_id,)) == [(1,)]
-    assert not list(h.data_dir.glob('.restore-*'))
-
-def test_restore_moves_orphan_sidecars_without_replaying_them(hosted_harness, monkeypatch, capsys):
-    h = hosted_harness
-    person = h.account()
-    live = h.config.database_path
-    backup = _backup(live)
-    marker = str(uuid.uuid4())
-    script = """import sqlite3,os,sys
-c=sqlite3.connect(sys.argv[1])
-c.execute('PRAGMA journal_mode=WAL')
-c.execute('PRAGMA wal_autocheckpoint=0')
-c.execute('INSERT INTO account(id,created_at) VALUES (?,1)',(sys.argv[2],))
-c.commit()
-os._exit(0)"""
-    subprocess.run([sys.executable, '-c', script, str(live), marker], check=True)
-    wal, shm = Path(str(live) + '-wal'), Path(str(live) + '-shm')
-    assert wal.stat().st_size > 0 and shm.exists()
-    wal_bytes = wal.read_bytes()
-    live.unlink()
-    monkeypatch.setenv('RECAP_DATA_DIR', str(h.data_dir))
-    main(['restore', str(backup)])
-    out = capsys.readouterr().out
-    assert 'moved leftover sidecars aside unchanged at ' in out
-    previous = Path(out.split('moved leftover sidecars aside unchanged at ', 1)[1].split(' (sidecars', 1)[0])
-    assert not previous.exists()
-    assert Path(str(previous) + '-wal').read_bytes() == wal_bytes
-    assert Path(str(previous) + '-shm').exists()
-    assert not Path(str(live) + '-wal').exists()
-    with sqlite3.connect(live) as conn:
-        assert conn.execute('SELECT count(*) FROM account WHERE id=?', (person.account_id,)).fetchone() == (1,)
-        assert conn.execute('SELECT count(*) FROM account WHERE id=?', (marker,)).fetchone() == (0,)
-
-
-def test_restore_rolls_back_a_sidecar_move_failure(hosted_harness, monkeypatch):
-    h = hosted_harness
-    h.account()
-    live = h.config.database_path
-    backup = _backup(live)
-    live.write_bytes(b'not a sqlite database')
-    wal, shm = Path(str(live) + '-wal'), Path(str(live) + '-shm')
-    wal.write_bytes(b'leftover wal bytes')
-    shm.write_bytes(b'leftover shm bytes')
-    real_replace = hosted_restore.os.replace
-
-    def fail_sidecar(src, dst):
-        if Path(src) == shm and Path(dst).name.startswith(live.name + '.before-'):
-            raise OSError('injected sidecar move failure')
-        return real_replace(src, dst)
-
-    monkeypatch.setenv('RECAP_DATA_DIR', str(h.data_dir))
-    monkeypatch.setattr(hosted_restore.os, 'replace', fail_sidecar)
-    with pytest.raises(SystemExit) as refused:
-        main(['restore', str(backup)])
-    assert 'could not move the previous database aside' in str(refused.value)
-    monkeypatch.setattr(hosted_restore.os, 'replace', real_replace)
-    assert live.read_bytes() == b'not a sqlite database'
-    assert wal.read_bytes() == b'leftover wal bytes'
-    assert shm.read_bytes() == b'leftover shm bytes'
-    assert not list(h.data_dir.glob(live.name + '.before-*'))
-    assert not list(h.data_dir.glob('.restore-*'))
 
 
 @pytest.mark.parametrize('live_spent,expected_spent', [(600, 830), (900, 930)])
@@ -338,7 +166,7 @@ def test_restore_preserves_spending_and_uncertain_sends_but_not_unsent_holds(
         conn.execute('UPDATE hosted_spend_total SET reserved_microusd=reserved_microusd-?+30 WHERE one=1', (ceiling,))
         assert hosted_meter._spend(conn)[1] > 30
 
-    hosted_restore.restore_backup(h.config, backup)
+    restore.restore_backup(h.config, backup)
     assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(expected_spent, 0)]
 
 
@@ -374,9 +202,9 @@ def test_restore_with_unreadable_live_ledger_requires_explicit_spending_confirma
         conn.execute('UPDATE hosted_spend_total SET spent_microusd=50 WHERE one=1')
     backup = _backup(live)
     live.write_bytes(b'not a sqlite database')
-    hosted_restore.restore_backup(h.config, backup)
+    restore.restore_backup(h.config, backup)
     # A second restore with an older, healthy snapshot must not silently clear the pause.
-    hosted_restore.restore_backup(h.config, backup)
+    restore.restore_backup(h.config, backup)
     with db.transaction(live) as conn:
         hosted_invites.enroll(conn, person.account_id, now_ms=h.clock.now_ms())
     job = _job_id()
@@ -415,6 +243,6 @@ def test_pre_hosted_backup_can_restore_current_spending(hosted_harness, tmp_path
     with db.transaction(h.config.database_path) as conn:
         conn.execute('UPDATE hosted_spend_total SET spent_microusd=501 WHERE one=1')
 
-    hosted_restore.restore_backup(h.config, backup)
+    restore.restore_backup(h.config, backup)
     assert h.rows('SELECT spent_microusd,reserved_microusd,restore_confirmation_required '
                   'FROM hosted_spend_total') == [(501, 0, 0)]
