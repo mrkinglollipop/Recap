@@ -117,6 +117,25 @@ final class HomeStatusTests: XCTestCase {
         XCTAssertNil(HostedHomeStatus.active(defaults: defaults, items: items, info: info))
     }
 
+    func testOwnModelChoiceHidesMissingKeyNoticeUntilSwitchedBack() throws {
+        let defaults = try AccountSettings(database: RecapDatabase(path: ":memory:"))
+        let selection = OwnModelSelection(defaults: defaults, items: FakeArchiveSecItems())
+        let pauses = ProcessingPauseStore(defaults: defaults)
+        pauses.pauseProviderForMissingKey(.anthropic)
+        XCTAssertEqual(HomeStatusWording.processing(defaults: defaults), "Recaps wait for your Claude key. Add it in Settings")
+
+        _ = try selection.activate(endpoint: OwnModelEndpoint("https://computer.example.com"),
+                                   model: .init(id: "fixture-model"), key: nil)
+        XCTAssertNil(HomeStatusWording.processing(defaults: defaults), "Recaps use the owner's computer, not a Claude key")
+
+        try selection.deactivate()
+        XCTAssertEqual(HomeStatusWording.processing(defaults: defaults), "Recaps wait for your Claude key. Add it in Settings",
+                       "Switching back to a provider without a key asks for it again")
+
+        defaults.set(true, forKey: ServerProcessingMode.onDeviceOnlyKey)
+        XCTAssertNil(HomeStatusWording.processing(defaults: defaults))
+    }
+
     func testImproveWithPauseDoesNotSayFirstRecapsAreWaiting() throws {
         let defaults = try AccountSettings(database: RecapDatabase(path: ":memory:"))
         AIPreferences.setModel("claude-opus-5-5", defaults: defaults)
