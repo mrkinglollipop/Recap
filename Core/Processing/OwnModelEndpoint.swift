@@ -4,7 +4,7 @@ import Foundation
 /// Fixed messages: the address, credentials and the server's response never appear in errors.
 enum OwnModelError: Error, Equatable, LocalizedError {
     case invalidAddress, publicHTTP, unreachable, localNetworkDenied, authentication, wrongServer, noModels
-    case unavailable, contextLimit, invalidReply, doesNotUseTools, secureConnection, settingsUnavailable, outputLimit, textOnly, selectionChanged, privacyChanged
+    case unavailable, contextLimit, invalidReply, doesNotUseTools, secureConnection, settingsUnavailable, outputLimit, thinkingOnly, textOnly, selectionChanged, privacyChanged
 
     var errorDescription: String? {
         switch self {
@@ -16,9 +16,10 @@ enum OwnModelError: Error, Equatable, LocalizedError {
         case .wrongServer: "This address doesn’t serve an OpenAI-compatible model list."
         case .noModels: "Your computer answered. Load a model on it, then check again."
         case .unavailable: "Your computer couldn’t use the selected model. Check that it’s available and try again."
-        case .contextLimit: "This model can’t fit all the text. Choose a model with a larger context window."
+        case .contextLimit: "This model can’t fit all the text. Raise its context window to at least 16K in Ollama or LM Studio, or choose a larger model."
         case .textOnly: "This model only receives text. Remove images and other non-text files, then try again."
         case .outputLimit: "This model stopped before its answer was complete."
+        case .thinkingOnly: "This model spent its reply on thinking and wrote no answer. Choose a non-thinking model or turn off thinking in your model server."
         case .invalidReply: "This model didn’t return a usable answer. Choose another model or try again."
         case .doesNotUseTools: "This model doesn’t support the tools Ask needs. Choose another model."
         case .privacyChanged: "Privacy settings changed before Ask could finish. Your question is saved; try again."

@@ -183,6 +183,140 @@ final class OwnModelQueueTests: XCTestCase {
         XCTAssertTrue(cloud.uploads.isEmpty)
     }
 
+    func testThinkingOnlyReplyFailsTerminallyWithoutDoublingCap() async throws {
+        let fixture = try QueueFixture()
+        let defaults = try AccountSettings(database: fixture.database)
+        let selection = OwnModelSelection(defaults: defaults, items: FakeArchiveSecItems())
+        let route = try selection.activate(endpoint: OwnModelEndpoint("https://computer.example.com"),
+                                           model: .init(id: "fixture-model", context: 32768), key: nil)
+        fixture.settings = .init(provider: "own_model", model: OwnModelSelection.modelID(route), effort: "none")
+        let conversation = try fixture.conversation([("Synthetic meeting", t0, t0 + 5_000)])
+        let cloud = FakeProcessingHTTP { _, _ in XCTFail("Personal-model jobs must not use cloud"); return (Data(), 500, [:]) }
+        let bodies = Box<[Int]>([])
+        let client = OwnModelClient { request, _, _ in
+            switch request.url?.path {
+            case "/api/v1/models":
+                return (200, Data(#"{"models":[{"key":"fixture-model","type":"llm","loaded_instances":[{"id":"fixture-model","config":{"context_length":32768}}]}]}"#.utf8))
+            case "/v1/chat/completions":
+                let body = try XCTUnwrap(request.httpBody)
+                let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+                bodies.value.append(object["max_tokens"] as? Int ?? 0)
+                return (200, try JSONSerialization.data(withJSONObject: [
+                    "choices": [["finish_reason": "length", "message": ["content": "", "reasoning": String(repeating: "thinking ", count: 100)]]]
+                ]))
+            default: return (404, Data())
+            }
+        }
+        let transport = ProcessingTransport(queue: fixture.queue, http: cloud, keys: FakeKeys(), pauses: fixture.pauses,
+                                            isOnDeviceOnly: { false }, now: { fixture.now },
+                                            defaults: defaults, ownModel: selection, ownModelClient: client)
+        try await transport.launch()
+        let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+        XCTAssertEqual(job.state, "failed")
+        XCTAssertEqual(job.error, OwnModelRecapRetry.thinking)
+        XCTAssertEqual(bodies.value, [1800], "A thinking-only reply fails once; the output cap is not doubled")
+        XCTAssertEqual(job.outputCap, 1800)
+        XCTAssertTrue(cloud.uploads.isEmpty)
+        XCTAssertTrue(RecapWriter.ownModelStep(job.error).contains("non-thinking"))
+    }
+
+    func testTrueLengthReplyWithVisibleJSONStillDoublesTheCapOnce() async throws {
+        let fixture = try QueueFixture()
+        let defaults = try AccountSettings(database: fixture.database)
+        let selection = OwnModelSelection(defaults: defaults, items: FakeArchiveSecItems())
+        let route = try selection.activate(endpoint: OwnModelEndpoint("https://computer.example.com"),
+                                           model: .init(id: "fixture-model", context: 32768), key: nil)
+        fixture.settings = .init(provider: "own_model", model: OwnModelSelection.modelID(route), effort: "none")
+        let conversation = try fixture.conversation([("Synthetic meeting", t0, t0 + 5_000)])
+        let cloud = FakeProcessingHTTP { _, _ in XCTFail("Personal-model jobs must not use cloud"); return (Data(), 500, [:]) }
+        let bodies = Box<[Int]>([])
+        let content = extraction(items: [XItem(text: "A recovered recap")])
+        let client = OwnModelClient { request, _, _ in
+            switch request.url?.path {
+            case "/api/v1/models":
+                return (200, Data(#"{"models":[{"key":"fixture-model","type":"llm","loaded_instances":[{"id":"fixture-model","config":{"context_length":32768}}]}]}"#.utf8))
+            case "/v1/chat/completions":
+                let body = try XCTUnwrap(request.httpBody)
+                let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+                let cap = object["max_tokens"] as? Int ?? 0
+                bodies.value.append(cap)
+                let finish = bodies.value.count == 1 ? "length" : "stop"
+                return (200, try JSONSerialization.data(withJSONObject: [
+                    "choices": [["finish_reason": finish, "message": ["content": content]]]
+                ]))
+            default: return (404, Data())
+            }
+        }
+        let transport = ProcessingTransport(queue: fixture.queue, http: cloud, keys: FakeKeys(), pauses: fixture.pauses,
+                                            isOnDeviceOnly: { false }, now: { fixture.now },
+                                            defaults: defaults, ownModel: selection, ownModelClient: client)
+        try await transport.launch()
+        XCTAssertEqual(bodies.value, [1800, 3600], "Visible JSON cut by the token limit still retries once with a doubled cap")
+        XCTAssertEqual(try fixture.jobs(conversation).map(\.state), ["done"])
+        XCTAssertEqual(try fixture.items(conversation).map(\.text), ["A recovered recap"])
+        XCTAssertTrue(cloud.uploads.isEmpty)
+    }
+
+    func testDetectedOllamaRecapSendsReasoningEffortNone() async throws {
+        let fixture = try QueueFixture()
+        let defaults = try AccountSettings(database: fixture.database)
+        let selection = OwnModelSelection(defaults: defaults, items: FakeArchiveSecItems())
+        let route = try selection.activate(endpoint: OwnModelEndpoint("https://computer.example.com"),
+                                           model: .init(id: "fixture-model"), key: nil)
+        fixture.settings = .init(provider: "own_model", model: OwnModelSelection.modelID(route), effort: "none")
+        let conversation = try fixture.conversation([("Synthetic meeting", t0, t0 + 5_000)])
+        let cloud = FakeProcessingHTTP { _, _ in XCTFail("Personal-model jobs must not use cloud"); return (Data(), 500, [:]) }
+        let bodies = Box<[[String: Any]]>([])
+        let content = extraction(items: [XItem(text: "A local Ollama recap")])
+        let client = OwnModelClient { request, _, _ in
+            switch request.url?.path {
+            case "/api/ps":
+                return (200, Data(#"{"models":[{"name":"fixture-model","context_length":32768}]}"#.utf8))
+            case "/v1/chat/completions":
+                let object = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+                bodies.value.append(object)
+                return (200, try JSONSerialization.data(withJSONObject: [
+                    "choices": [["finish_reason": "stop", "message": ["content": content]]]
+                ]))
+            default: return (404, Data())
+            }
+        }
+        let transport = ProcessingTransport(queue: fixture.queue, http: cloud, keys: FakeKeys(), pauses: fixture.pauses,
+                                            isOnDeviceOnly: { false }, now: { fixture.now },
+                                            defaults: defaults, ownModel: selection, ownModelClient: client)
+        try await transport.launch()
+        let sent = bodies.value
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertEqual(sent.first?["reasoning_effort"] as? String, "none")
+        XCTAssertEqual(try fixture.jobs(conversation).map(\.state), ["done"])
+        XCTAssertTrue(cloud.uploads.isEmpty)
+    }
+
+    func testGatewayErrorDuringMetadataLeavesTheJobWaiting() async throws {
+        let fixture = try QueueFixture()
+        let defaults = try AccountSettings(database: fixture.database)
+        let selection = OwnModelSelection(defaults: defaults, items: FakeArchiveSecItems())
+        let route = try selection.activate(endpoint: OwnModelEndpoint("https://computer.example.com"),
+                                           model: .init(id: "fixture-model"), key: nil)
+        fixture.settings = .init(provider: "own_model", model: OwnModelSelection.modelID(route), effort: "none")
+        let conversation = try fixture.conversation([("Synthetic meeting", t0, t0 + 5_000)])
+        let cloud = FakeProcessingHTTP { _, _ in XCTFail("Personal-model jobs must not use cloud"); return (Data(), 500, [:]) }
+        let chats = Box(0)
+        let client = OwnModelClient { request, _, _ in
+            if request.url?.path == "/v1/chat/completions" { chats.value += 1 }
+            return (502, Data())
+        }
+        let transport = ProcessingTransport(queue: fixture.queue, http: cloud, keys: FakeKeys(), pauses: fixture.pauses,
+                                            isOnDeviceOnly: { false }, now: { fixture.now },
+                                            defaults: defaults, ownModel: selection, ownModelClient: client)
+        try await transport.launch()
+        let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+        XCTAssertEqual(job.state, "queued")
+        XCTAssertEqual(job.error, OwnModelRecapRetry.waiting)
+        XCTAssertEqual(chats.value, 0, "A gateway error during metadata must not send a partial or doomed recap")
+        XCTAssertTrue(cloud.uploads.isEmpty)
+    }
+
     func testAllDayOnlySavedBodiesAreGatedWhenCalendarIsOff() throws {
         let fixture = try QueueFixture()
         let defaults = try AccountSettings(database: fixture.database)

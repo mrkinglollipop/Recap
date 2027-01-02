@@ -181,8 +181,10 @@ def main(argv=None):
     # addresses. One worker: the in-flight PUT count and BEGIN IMMEDIATE assume one process (addendum 4.1).
     # The Compose network has a fixed gateway used only by host-side Caddy. Uvicorn discards
     # forwarding headers from every other peer, so passkey throttles retain the public source.
+    # Bound the request drain so an idle event stream cannot hold shutdown open.
+    # Uvicorn then runs lifespan cleanup, which has its own 30-second drain for interrupted uploads.
     uvicorn.run(create_app(config), host=host, port=port, access_log=False, workers=1,
-                proxy_headers=True, forwarded_allow_ips='172.30.0.1')
+                proxy_headers=True, forwarded_allow_ips='172.30.0.1', timeout_graceful_shutdown=30)
 
 
 if __name__ == '__main__':

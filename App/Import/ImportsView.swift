@@ -14,7 +14,11 @@ final class ImportsModel: ObservableObject {
     var duration: TimeInterval { text.map { $0.timing == .given ? Double($0.spanMs)/1000 : 0 } ?? probe?.duration ?? 3240 }
     @Published var rows: [OutsideImport] = []
     @Published var ready = false
-    @Published var screen: Screen?
+    @Published var screen: Screen? { didSet { if let screen { lastScreen = screen } } }
+    /// The screen the flow last showed. Closing sets `screen` to nil while the sheet is still sliding away,
+    /// so the flow keeps showing this until the presentation is gone.
+    private(set) var lastScreen: Screen?
+    var shownScreen: Screen? { screen ?? lastScreen }
     @Published var probe: OutsideAudioProbe?
     @Published var evidence: ImportTimeEvidence?
     @Published var cleared = false
@@ -186,7 +190,12 @@ final class ImportsModel: ObservableObject {
         close(); failure = "Recap couldn't open that file. Nothing was added."; screen = .failed
     }
     func togglePicker() {
-        if !pickerOpen { pickerDraft = evidence?.start ?? max(ImportTimeEvidence.earliest, Date().addingTimeInterval(-duration)) }
+        if !pickerOpen {
+            pickerDraft = evidence?.start ?? max(ImportTimeEvidence.earliest, Date().addingTimeInterval(-duration))
+            // The date and time the picker shows on opening are the chosen ones; a prefilled day that opened the
+            // picker by itself still waits for the owner to change or confirm it.
+            if evidence == nil { chooseTime(pickerDraft) }
+        }
         pickerOpen.toggle()
     }
     func chooseTime(_ date: Date) { pickerDraft = date; evidence = ImportTimeEvidence(start: date, source: "owner") }
@@ -556,7 +565,7 @@ struct ImportPresentation: ViewModifier {
     }
     @ViewBuilder private var flow: some View {
         if sizeClass == .regular {
-            if model.screen == .check || typeSize.isAccessibilitySize {
+            if model.shownScreen == .check || typeSize.isAccessibilitySize {
                 ImportFlowView(model: model).presentationSizing(.form)
             } else {
                 ImportFlowView(model: model)
@@ -566,7 +575,7 @@ struct ImportPresentation: ViewModifier {
             }
         } else {
             ImportFlowView(model: model)
-                .presentationDetents(model.screen == .check || typeSize.isAccessibilitySize ? [.large] : [.medium, .large])
+                .presentationDetents(model.shownScreen == .check || typeSize.isAccessibilitySize ? [.large] : [.medium, .large])
                 .presentationDragIndicator(.visible)
         }
     }
