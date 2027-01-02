@@ -442,9 +442,20 @@ final class OwnModelAskEvidenceTests: XCTestCase {
         let otherParsed = try TranscriptParser.parse(pastedText: other)
         _ = try imports.commitText(otherParsed, confirmedTime: Date(timeIntervalSince1970: Double(confirmed + 2_000) / 1000),
                                    door: "paste", contentHash: "untimed-import-two", bytes: other.utf8.count, timeKnown: false)
-        let pendantText = "Me: banana nearby pendant"
-        try f.chunk(pendantText, confirmed, confirmed)
         try f.builder.drain()
+        let pendantText = "Me: banana nearby pendant"
+        // The imports already allocated segment 1; this chunk needs its own pendant segment.
+        let pendantSegment: Int64 = 1001
+        try f.chunk(pendantText, confirmed, confirmed + 1_000, segment: pendantSegment)
+        // Seed the collision deliberately; the builder is not required to keep zero-duration pendant rows.
+        try f.write { db in
+            XCTAssertTrue(try Bool.fetchOne(db, sql: "SELECT import_id IS NULL FROM segment WHERE id=?",
+                                            arguments: [pendantSegment]) == true)
+            try db.execute(sql: """
+                INSERT INTO conversation(start_time,end_time,day,state)
+                VALUES(?,?,'2026-11-05','closed')
+                """, arguments: [confirmed, confirmed])
+        }
 
         let rows = try f.database.queue.read { db -> [(id: Int64, start: Int64, end: Int64, importID: Int64?)] in
             try Row.fetchAll(db, sql: "SELECT id,start_time,end_time,import_id FROM conversation WHERE state!='merged' ORDER BY id").map { row in
