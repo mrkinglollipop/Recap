@@ -23,7 +23,7 @@ struct OwnModelAskContext {
                         scope: AskStore.Scope, timeZone: TimeZone, evidence: OwnModelAskEvidence) throws -> Self {
         try requireCurrent(db, exchange: exchange, question: question, scope: scope, selectionID: selectionID)
         let kept = try AskKeptPrivate(db)
-        guard try scopeAllowed(db, scope, kept: kept) else {
+        guard try evidence.scopeAllowed(db, scope: scope, kept: kept, foldedConversationIDs: exchange.foldedConversationIDs) else {
             return .init(question: question, scope: scope, selectionID: selectionID, timeZone: timeZone,
                          passages: [], history: nil)
         }
@@ -31,12 +31,13 @@ struct OwnModelAskContext {
                                           evidence: evidence, kept: kept)
         var passages = try evidence.retrieve(db, question: question, scope: scope, previousQuestion: history?.question,
                                              previousAnswer: history?.answer, previousSources: history?.sources ?? [],
-                                             timeZone: timeZone)
+                                             timeZone: timeZone, foldedConversationIDs: exchange.foldedConversationIDs)
         // If any prior citation no longer belongs in the current scope, do not replay that turn's words either.
         if let previous = history, !previous.sources.allSatisfy({ source in passages.contains { $0.anchor == source } }) {
             history = nil
             passages = try evidence.retrieve(db, question: question, scope: scope, previousQuestion: nil,
-                                             previousAnswer: nil, previousSources: [], timeZone: timeZone)
+                                             previousAnswer: nil, previousSources: [], timeZone: timeZone,
+                                             foldedConversationIDs: exchange.foldedConversationIDs)
         }
         return .init(question: question, scope: scope, selectionID: selectionID, timeZone: timeZone,
                      passages: passages, history: history)
@@ -46,8 +47,9 @@ struct OwnModelAskContext {
         try Task.checkCancellation()
         try Self.requireCurrent(db, exchange: exchange, question: question, scope: scope, selectionID: selectionID)
         let kept = try AskKeptPrivate(db)
-        guard try Self.scopeAllowed(db, scope, kept: kept) || (sent.isEmpty && history == nil),
-              try evidence.checkPassages(db, passages: sent, scope: scope, kept: kept, timeZone: timeZone) else {
+        guard try evidence.scopeAllowed(db, scope: scope, kept: kept, foldedConversationIDs: exchange.foldedConversationIDs) || (sent.isEmpty && history == nil),
+              try evidence.checkPassages(db, passages: sent, scope: scope, kept: kept, timeZone: timeZone,
+                                         foldedConversationIDs: exchange.foldedConversationIDs) else {
             throw OwnModelError.privacyChanged
         }
         if let history {
@@ -58,7 +60,7 @@ struct OwnModelAskContext {
 
     private static func eligibleHistory(_ db: Database, exchange: AskService.ExchangeID, scope: AskStore.Scope,
                                         selectionID: String, evidence: OwnModelAskEvidence, kept: AskKeptPrivate) throws -> History? {
-        guard try scopeAllowed(db, scope, kept: kept),
+        guard try evidence.scopeAllowed(db, scope: scope, kept: kept, foldedConversationIDs: exchange.foldedConversationIDs),
               let row = try Row.fetchOne(db, sql: """
                 SELECT * FROM ask_exchange
                 WHERE thread_id=? AND id<? AND state='answered'
@@ -80,7 +82,8 @@ struct OwnModelAskContext {
             return AnchorKey(segmentID: segment, start: start, end: end)
         }
         guard spans.count == count,
-              let inputs = try evidence.eligibleAnchors(db, spans: spans, scope: scope, kept: kept) else { return nil }
+              let inputs = try evidence.eligibleAnchors(db, spans: spans, scope: scope, kept: kept,
+                                                       foldedConversationIDs: exchange.foldedConversationIDs) else { return nil }
         let sources = try Row.fetchAll(db, sql: """
             SELECT segment_id,start_time,end_time,quote FROM ask_exchange_source
             WHERE exchange_id=? ORDER BY start_time,end_time,segment_id,ref
@@ -98,21 +101,6 @@ struct OwnModelAskContext {
                 """, arguments: [exchange.id, exchange.uid, exchange.threadID]) else { throw AskStore.StoreError.notFound }
         guard (row["own_model_selection"] as String?) == selectionID, (row["question"] as String) == question,
               Self.scope(row) == scope else { throw OwnModelError.privacyChanged }
-    }
-
-    private static func scopeAllowed(_ db: Database, _ scope: AskStore.Scope, kept: AskKeptPrivate) throws -> Bool {
-        switch scope {
-        case .conversation(let start, let end):
-            let lanes = try Row.fetchAll(db, sql: """
-                SELECT c.import_id FROM conversation c
-                WHERE c.start_time=? AND c.end_time=? AND c.state!='merged' AND \(ConversationOperations.shownSQL)
-                """, arguments: [start, end])
-            return lanes.contains { !kept.covers(start: start, end: end, importID: $0["import_id"]) }
-        case .topic(let id):
-            return !kept.topicIDs.contains(id)
-        case .everything, .person:
-            return true
-        }
     }
 
     private static func scope(_ row: Row) -> AskStore.Scope? {

@@ -28,10 +28,10 @@ struct OwnModelAskEvidence {
     /// Every returned anchor is a whole current transcript line; no snippet or stale coordinate is invented.
     func retrieve(_ db: Database, question: String, scope: AskStore.Scope,
                   previousQuestion: String?, previousAnswer: String?, previousSources: [AskStore.Anchor],
-                  timeZone: TimeZone) throws -> [Passage] {
+                  timeZone: TimeZone, foldedConversationIDs: [Int64] = []) throws -> [Passage] {
         let kept = try AskKeptPrivate(db)
         let lookup = EvidenceLookup(database: database, db: db, kept: kept)
-        let resolvedScope = try resolveScope(db, scope: scope, kept: kept)
+        let resolvedScope = try resolveScope(db, scope: scope, kept: kept, foldedConversationIDs: foldedConversationIDs)
         guard !resolvedScope.isEmpty else { return [] }
 
         let prior = try Self.previousPassages(previousSources, lookup: lookup, scope: resolvedScope)
@@ -151,10 +151,10 @@ struct OwnModelAskEvidence {
     /// A prior-source passage may keep the stable `earlierCitedLabel`; every other label must match
     /// what the current time, import metadata and live speaker label produce.
     func checkPassages(_ db: Database, passages: [Passage], scope: AskStore.Scope, kept: AskKeptPrivate,
-                       timeZone: TimeZone) throws -> Bool {
+                       timeZone: TimeZone, foldedConversationIDs: [Int64] = []) throws -> Bool {
         guard !passages.isEmpty else { return true }
         let lookup = EvidenceLookup(database: database, db: db, kept: kept)
-        let resolvedScope = try resolveScope(db, scope: scope, kept: kept)
+        let resolvedScope = try resolveScope(db, scope: scope, kept: kept, foldedConversationIDs: foldedConversationIDs)
         guard !resolvedScope.isEmpty else { return false }
         for passage in passages {
             guard let line = try lookup.resolveExact(segment: passage.anchor.segmentID, start: passage.anchor.startTime,
@@ -169,10 +169,10 @@ struct OwnModelAskEvidence {
     /// Resolves stored history spans in order with one transcript cache and one scope resolution.
     /// Returns nil when any span is no longer a current, shown, in-scope line.
     func eligibleAnchors(_ db: Database, spans: [AnchorKey], scope: AskStore.Scope,
-                         kept: AskKeptPrivate) throws -> [AskStore.Anchor]? {
+                         kept: AskKeptPrivate, foldedConversationIDs: [Int64] = []) throws -> [AskStore.Anchor]? {
         guard !spans.isEmpty else { return [] }
         let lookup = EvidenceLookup(database: database, db: db, kept: kept)
-        let resolvedScope = try resolveScope(db, scope: scope, kept: kept)
+        let resolvedScope = try resolveScope(db, scope: scope, kept: kept, foldedConversationIDs: foldedConversationIDs)
         guard !resolvedScope.isEmpty else { return nil }
         var anchors: [AskStore.Anchor] = []
         anchors.reserveCapacity(spans.count)
@@ -182,6 +182,18 @@ struct OwnModelAskEvidence {
             anchors.append(line.anchor)
         }
         return anchors
+    }
+
+    func scopeAllowed(_ db: Database, scope: AskStore.Scope, kept: AskKeptPrivate,
+                      foldedConversationIDs: [Int64]) throws -> Bool {
+        switch scope {
+        case .conversation:
+            return try !resolveScope(db, scope: scope, kept: kept, foldedConversationIDs: foldedConversationIDs).isEmpty
+        case .topic(let id):
+            return !kept.topicIDs.contains(id)
+        case .person, .everything:
+            return true
+        }
     }
 
     private func eligibleAnchor(_ db: Database, segment: Int64, start: Int64, end: Int64,
@@ -295,24 +307,40 @@ fileprivate extension OwnModelAskEvidence {
         return spans
     }
 
-    func resolveScope(_ db: Database, scope: AskStore.Scope, kept: AskKeptPrivate) throws -> ScopeResolution {
+    func resolveScope(_ db: Database, scope: AskStore.Scope, kept: AskKeptPrivate,
+                      foldedConversationIDs: [Int64]) throws -> ScopeResolution {
+        let visibleImport = "(c.import_id IS NULL OR i.local_only=0)"
         switch scope {
         case .everything:
             return .everything
         case .conversation(let start, let end):
+            let condition: String
+            let arguments: StatementArguments
+            if foldedConversationIDs.isEmpty {
+                condition = "c.start_time=? AND c.end_time=?"
+                arguments = [start, end]
+            } else {
+                // Use the actual builder rows, never another recording in the folded card's outer span.
+                let ids = Array(Set(foldedConversationIDs)).sorted()
+                condition = "c.import_id IS NULL AND c.id IN (\(ids.map { _ in "?" }.joined(separator: ",")))"
+                arguments = StatementArguments(ids)
+            }
             let rows = try Row.fetchAll(db, sql: """
                 SELECT c.id,c.start_time,c.end_time,c.import_id,i.uid AS import_uid
                 FROM conversation c LEFT JOIN outside_import i ON i.id=c.import_id
-                WHERE c.start_time=? AND c.end_time=? AND c.state!='merged' AND \(ConversationOperations.shownSQL)
+                WHERE \(condition) AND c.state!='merged' AND \(ConversationOperations.shownSQL)
+                  AND \(visibleImport)
                 ORDER BY c.id
-                """, arguments: [start, end])
-            return ScopeResolution(rows: rows)
+                """, arguments: arguments)
+            return ScopeResolution(rows: rows.filter {
+                !kept.covers(start: $0["start_time"], end: $0["end_time"], importID: $0["import_id"])
+            })
         case .topic(let id):
             if kept.topicIDs.contains(id) { return .empty }
             let rows = try Row.fetchAll(db, sql: """
                 SELECT c.id,c.start_time,c.end_time,c.import_id,i.uid AS import_uid
                 FROM conversation c LEFT JOIN outside_import i ON i.id=c.import_id
-                WHERE c.state!='merged' AND \(ConversationOperations.shownSQL) AND (
+                WHERE c.state!='merged' AND \(ConversationOperations.shownSQL) AND \(visibleImport) AND (
                   EXISTS(SELECT 1 FROM conversation_thread WHERE conversation_id=c.id AND thread_id=?)
                   OR EXISTS(SELECT 1 FROM item WHERE conversation_id=c.id AND thread_id=?
                     AND owner_state!='dropped' AND dup_of IS NULL)
@@ -323,7 +351,7 @@ fileprivate extension OwnModelAskEvidence {
             let rows = try Row.fetchAll(db, sql: """
                 SELECT c.id,c.start_time,c.end_time,c.import_id,i.uid AS import_uid
                 FROM conversation c LEFT JOIN outside_import i ON i.id=c.import_id
-                WHERE c.state!='merged' AND \(ConversationOperations.shownSQL) AND (
+                WHERE c.state!='merged' AND \(ConversationOperations.shownSQL) AND \(visibleImport) AND (
                   EXISTS(SELECT 1 FROM conversation_person WHERE conversation_id=c.id AND person_id=?)
                   OR EXISTS(SELECT 1 FROM item WHERE conversation_id=c.id AND person_id=?
                     AND owner_state!='dropped' AND dup_of IS NULL)
@@ -522,12 +550,13 @@ fileprivate final class EvidenceLookup {
             SELECT EXISTS(SELECT 1 FROM forgotten_range WHERE segment_id=? AND start_time<? AND end_time>?)
             """, arguments: [segment, probeEnd, start]) == true { return nil }
         guard let row = try Row.fetchOne(db, sql: """
-            SELECT s.import_id AS import_id,i.uid AS import_uid,i.state AS import_state
+            SELECT s.import_id AS import_id,i.uid AS import_uid,i.state AS import_state,i.local_only AS import_local_only
             FROM segment s LEFT JOIN outside_import i ON i.id=s.import_id WHERE s.id=?
             """, arguments: [segment]) else { return nil }
         let importID: Int64? = row["import_id"]
         if importID != nil {
-            guard let uid: String = row["import_uid"], (row["import_state"] as String?) == "ready" else { return nil }
+            guard let uid: String = row["import_uid"], (row["import_state"] as String?) == "ready",
+                  (row["import_local_only"] as Int?) == 0 else { return nil }
             return EvidenceLane(importID: importID, importUID: uid)
         }
         return EvidenceLane(importID: nil, importUID: nil)

@@ -55,6 +55,7 @@ private struct AskEntry<RowLeading: View>: ViewModifier {
     let scope: AskStore.Scope
     let hint: String
     let contextHint: String?
+    let foldedConversationIDs: [Int64]
     let enabled: Bool
     let search: Bool
     let rowLeading: RowLeading
@@ -62,7 +63,8 @@ private struct AskEntry<RowLeading: View>: ViewModifier {
     @Environment(\.controlsAboveTabBar) private var aboveTabBar
     @ViewBuilder func body(content: Content) -> some View {
         if let coordinator {
-            content.modifier(AskPresentedEntry(coordinator: coordinator, scope: scope, hint: hint, contextHint: contextHint, enabled: enabled, search: search,
+            content.modifier(AskPresentedEntry(coordinator: coordinator, scope: scope, hint: hint, contextHint: contextHint,
+                                               foldedConversationIDs: foldedConversationIDs, enabled: enabled, search: search,
                                                aboveTabBar: aboveTabBar, rowLeading: rowLeading))
         } else {
             content.toolbar { if search && !aboveTabBar { DefaultToolbarItem(kind: .search, placement: .bottomBar) } }
@@ -80,6 +82,7 @@ private struct AskPresentedEntry<RowLeading: View>: ViewModifier {
     let scope: AskStore.Scope
     let hint: String
     let contextHint: String?
+    let foldedConversationIDs: [Int64]
     let enabled: Bool
     let search: Bool
     let aboveTabBar: Bool
@@ -115,7 +118,7 @@ private struct AskPresentedEntry<RowLeading: View>: ViewModifier {
     private var icon: some View {
         AskMark(phase: coordinator.iconPhase, isActive: !coordinator.presented)
     }
-    private func openAsk() { coordinator.open(scope: scope, hint: hint, contextHint: contextHint, presenter: presenter) }
+    private func openAsk() { coordinator.open(scope: scope, hint: hint, contextHint: contextHint, presenter: presenter, foldedConversationIDs: foldedConversationIDs) }
     /// The top-bar item is the `recap.mark` symbol with a title, a plain system item: the Duo moves only titled symbol
     /// items into its side column and leaves a custom view (a drawn glyph, like the pendant) in the content column's
     /// top bar, alone and apart from Share and ⋯ (`docs/design/hig-mocks/NOTES.md`). The symbol is the drawn mark's
@@ -147,9 +150,9 @@ private struct AskPresentedEntry<RowLeading: View>: ViewModifier {
     }
     /// FIXL1: Fix With Ask opens this screen's Ask with the line already quoted; nothing is sent until the owner sends it.
     private var openWithDraft: @MainActor (String) -> Void {
-        let coordinator = coordinator, scope = scope, hint = hint, contextHint = contextHint, presenter = presenter
+        let coordinator = coordinator, scope = scope, hint = hint, contextHint = contextHint, presenter = presenter, foldedConversationIDs = foldedConversationIDs
         return { (draft: String) in
-            coordinator.open(scope: scope, hint: hint, contextHint: contextHint, presenter: presenter)
+            coordinator.open(scope: scope, hint: hint, contextHint: contextHint, presenter: presenter, foldedConversationIDs: foldedConversationIDs)
             if !coordinator.running { coordinator.draft = draft }
         }
     }
@@ -170,13 +173,15 @@ extension View {
     /// search item (from `.searchable(placement: .toolbar)`) in the bottom bar. When the tab bar runs along the bottom
     /// (`controlsAboveTabBar`) there is no bottom bar: the screen puts its search field at the top of its list, and Ask
     /// sits in a row of its own above the tab bar, which the content is inset above (it never covers a row).
-    func askEntry(scope: AskStore.Scope = .everything, hint: String = "", contextHint: String? = nil, enabled: Bool = true, search: Bool = false) -> some View {
-        modifier(AskEntry(scope: scope, hint: hint, contextHint: contextHint, enabled: enabled, search: search, rowLeading: EmptyView()))
+    func askEntry(scope: AskStore.Scope = .everything, hint: String = "", contextHint: String? = nil, foldedConversationIDs: [Int64] = [],
+                  enabled: Bool = true, search: Bool = false) -> some View {
+        modifier(AskEntry(scope: scope, hint: hint, contextHint: contextHint, foldedConversationIDs: foldedConversationIDs, enabled: enabled, search: search, rowLeading: EmptyView()))
     }
     /// PROMAX1: as above; when the controls sit above the tab bar, `rowLeading` shares the spark's row (the recap's
     /// player). Elsewhere the screen places that content itself and this is not shown.
-    func askEntry<RowLeading: View>(scope: AskStore.Scope = .everything, hint: String = "", contextHint: String? = nil, enabled: Bool = true, search: Bool = false,
+    func askEntry<RowLeading: View>(scope: AskStore.Scope = .everything, hint: String = "", contextHint: String? = nil, foldedConversationIDs: [Int64] = [],
+                                    enabled: Bool = true, search: Bool = false,
                                     @ViewBuilder rowLeading: () -> RowLeading) -> some View {
-        modifier(AskEntry(scope: scope, hint: hint, contextHint: contextHint, enabled: enabled, search: search, rowLeading: rowLeading()))
+        modifier(AskEntry(scope: scope, hint: hint, contextHint: contextHint, foldedConversationIDs: foldedConversationIDs, enabled: enabled, search: search, rowLeading: rowLeading()))
     }
 }

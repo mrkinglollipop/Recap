@@ -224,6 +224,35 @@ final class OwnModelGroundedAskTests: XCTestCase {
         XCTAssertEqual(last.answer, "")
         XCTAssertTrue(last.sources.isEmpty)
     }
+    func testFoldedConversationUsesOnlyItsPublicParts() async throws {
+        let fixture = try AskToolFixture()
+        try fixture.write { db in
+            try db.execute(sql: """
+                INSERT INTO transcript_chunk(segment_id,start_time,end_time,text,engine)
+                VALUES(2,1793783100,1793783105,'The private banana plan is closed.','fixture'),
+                      (3,1793904000,1793904005,'An unrelated banana plan was imported.','fixture');
+                INSERT INTO rule_processing_interval(rule_id,start_time,end_time,private_level,priority)
+                VALUES('private-folded-part',1793783100000,1793783105000,'noCloudAI',0);
+                """)
+        }
+        let client = OwnModelClient { request, _, _ in
+            let text = String(decoding: try XCTUnwrap(request.httpBody), as: UTF8.self)
+            XCTAssertTrue(text.contains("Dan: deck banana plans"))
+            XCTAssertFalse(text.contains("private banana"))
+            XCTAssertFalse(text.contains("unrelated banana"))
+            return try Self.completion(#"{"answer":"Dan mentioned the deck.","sources":[1]}"#)
+        }
+        let service = try makeService(fixture, client: client)
+        // The outer interval covers both parts and also an import; only the two builder rows belong to this card.
+        let scope = AskStore.Scope.conversation(start: MadeFixture.t1 - 60_000, end: MadeFixture.t3 + 60_000)
+        let question = "What banana plans were mentioned?"
+        let exchange = try service.start(question: question, scope: scope, label: "", foldedConversationIDs: [1, 2])
+        guard case .answered = await service.run(exchange, question: question, scope: scope) else {
+            return XCTFail("The public part can answer despite another part being private")
+        }
+        let answer = try XCTUnwrap(fixture.asks.exchanges(threadID: exchange.threadID).last)
+        XCTAssertEqual(answer.sources.map(\.quote), ["Dan: deck banana plans"])
+    }
     private static func completion(_ text: String) throws -> (Int, Data) {
         (200, try JSONSerialization.data(withJSONObject: [
             "choices": [["finish_reason": "stop", "message": ["content": text]]]

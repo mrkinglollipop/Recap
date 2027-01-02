@@ -225,6 +225,57 @@ final class OwnModelAskEvidenceTests: XCTestCase {
         XCTAssertFalse(try retrieve(f, "banana").contains { $0.anchor.quote == imported })
     }
 
+    func testLocalOnlyImportsStayOutOfEvidenceAndAnchorGatesUntilStartProcessing() throws {
+        let f = try AskToolFixture()
+        let imported = "Pasted: banana imported line"
+        try addLine(f, segment: 3, startMilliseconds: MadeFixture.t3, endMilliseconds: MadeFixture.t3 + 5_000, text: imported)
+        let importAnchor = AskStore.Anchor(segmentID: 3, startTime: MadeFixture.t3, endTime: MadeFixture.t3 + 5_000, quote: imported)
+        let importScope = AskStore.Scope.conversation(start: MadeFixture.t3 - 60_000, end: MadeFixture.t3 + 60_000)
+        let evidence = OwnModelAskEvidence(database: f.database)
+        let repository = try TranscriptRepository(database: f.database, root: f.made.root)
+        let imports = ImportStore(repository: repository)
+
+        let passages = try retrieve(f, "banana", scope: importScope)
+        XCTAssertEqual(passages.map(\.anchor), [importAnchor])
+        let passage = try XCTUnwrap(passages.first)
+        try f.read { db in
+            let kept = try AskKeptPrivate(db)
+            XCTAssertTrue(try evidence.isEligible(db, anchor: importAnchor, kept: kept))
+            XCTAssertTrue(try evidence.isEligibleSpan(db, segment: 3, start: importAnchor.startTime, end: importAnchor.endTime, kept: kept))
+            XCTAssertTrue(try evidence.scopeAllowed(db, scope: importScope, kept: kept, foldedConversationIDs: []))
+            XCTAssertTrue(try evidence.checkPassages(db, passages: [passage], scope: .everything, kept: kept, timeZone: utc))
+            let anchors = try evidence.eligibleAnchors(db, spans: [AnchorKey(importAnchor)], scope: .everything, kept: kept)
+            XCTAssertEqual(anchors ?? [], [importAnchor])
+        }
+
+        // Becoming local-only hides the ready import from retrieval, page scope and every anchor gate.
+        try f.write { db in try db.execute(sql: "UPDATE outside_import SET local_only=1 WHERE id=1") }
+        XCTAssertEqual(Set(try retrieve(f, "banana").map(\.anchor.quote)), [fixtureLine])
+        XCTAssertTrue(try retrieve(f, "banana", scope: importScope).isEmpty)
+        try f.read { db in
+            let kept = try AskKeptPrivate(db)
+            XCTAssertFalse(try evidence.isEligible(db, anchor: importAnchor, kept: kept))
+            XCTAssertFalse(try evidence.isEligibleSpan(db, segment: 3, start: importAnchor.startTime, end: importAnchor.endTime, kept: kept))
+            XCTAssertNil(try evidence.eligibleAnchor(db, segment: 3, start: importAnchor.startTime, end: importAnchor.endTime, kept: kept))
+            XCTAssertFalse(try evidence.scopeAllowed(db, scope: importScope, kept: kept, foldedConversationIDs: []))
+            XCTAssertFalse(try evidence.checkPassages(db, passages: [passage], scope: .everything, kept: kept, timeZone: utc))
+            XCTAssertNil(try evidence.eligibleAnchors(db, spans: [AnchorKey(importAnchor)], scope: .everything, kept: kept))
+        }
+
+        // The real Imports start action clears local_only, so the same line becomes available again.
+        try imports.startProcessing(id: 1)
+        XCTAssertEqual(Set(try retrieve(f, "banana").map(\.anchor.quote)), [fixtureLine, imported])
+        XCTAssertEqual(try retrieve(f, "banana", scope: importScope).map(\.anchor), [importAnchor])
+        try f.read { db in
+            let kept = try AskKeptPrivate(db)
+            XCTAssertTrue(try evidence.isEligible(db, anchor: importAnchor, kept: kept))
+            XCTAssertTrue(try evidence.scopeAllowed(db, scope: importScope, kept: kept, foldedConversationIDs: []))
+            XCTAssertTrue(try evidence.checkPassages(db, passages: [passage], scope: .everything, kept: kept, timeZone: utc))
+            let anchors = try evidence.eligibleAnchors(db, spans: [AnchorKey(importAnchor)], scope: .everything, kept: kept)
+            XCTAssertEqual(anchors ?? [], [importAnchor])
+        }
+    }
+
     func testAnchorsAreWholeCurrentLinesAndShiftedOrEditedLinesInvalidateOldOnes() throws {
         let f = try AskToolFixture()
         let longText = "Me: " + String(repeating: "banana ", count: 20) + "final plans"

@@ -275,7 +275,8 @@ struct RecapView: View {
             .toolbar(removing: .title)
             // Ask joins Share and ⋯ in the top bar (the Duo's side column). PROMAX1: when the tab bar runs along the
             // bottom, the player and the spark share one row above it.
-            .askEntry(scope: .conversation(start: conversation.startMilliseconds, end: conversation.endMilliseconds), hint: conversation.presentedTitle) {
+            .askEntry(scope: .conversation(start: conversation.startMilliseconds, end: conversation.endMilliseconds), hint: conversation.presentedTitle,
+                      foldedConversationIDs: foldedAskConversationIDs) {
                 if showsPlayer { playerRow }
             }
             .hidesTabBarWhileSelecting(lineSelection != nil)
@@ -1259,6 +1260,15 @@ struct RecapView: View {
                     .accessibilityIdentifier("separate.confirm")
             }
         }
+    }
+    /// #56: the exact builder rows of a folded ongoing card, so Your Own Model Ask stays on its parts.
+    /// A single conversation keeps the existing start/end scope with no folded IDs.
+    private var foldedAskConversationIDs: [Int64] {
+        let folded = conversation.foldedConversationIDs
+        if !folded.isEmpty { return folded }
+        // A card whose fold IDs were not populated can still identify its builder rows from its ongoing parts.
+        guard conversation.ongoingParts.count > 1 else { return [] }
+        return conversation.ongoingParts.compactMap(\.conversationID)
     }
     private var canWriteWithTemplate: Bool {
         asks?.database != nil && conversation.conversationID != nil && !conversation.lines.isEmpty && !separating && lineSelection == nil
