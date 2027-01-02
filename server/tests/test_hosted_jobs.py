@@ -1258,15 +1258,27 @@ def test_public_capabilities_advertise_only_offered_features_without_account_dat
         reply = client.get('/v1/hosted/capabilities')
     assert reply.status_code == 200, reply.text
     assert reply.headers['Cache-Control'] == 'no-store'
-    assert reply.json() == {'features': ['audio', 'recap', 'summary', 'ask']}
+    assert reply.json() == {'features': ['audio', 'recap', 'summary', 'ask'], 'stop_reason': None}
     assert 'limits' not in reply.json() and 'account' not in reply.text.lower()
 
     from processing_helpers import harness as processing_harness
 
     (tmp_path / 'transcription-only').mkdir()
-    transcription_only = processing_harness(tmp_path / 'transcription-only', hosted_enabled=True)
+    transcription_only = processing_harness(tmp_path / 'transcription-only', hosted_enabled=True,
+                                              hosted_budget_microusd=1_000_000)
     with transcription_only.client() as client:
-        assert client.get('/v1/hosted/capabilities').json() == {'features': ['audio']}
+        assert client.get('/v1/hosted/capabilities').json() == {'features': ['audio'], 'stop_reason': None}
+
+    paused = relay(hosted_budget_microusd=0)
+    with paused.client() as client:
+        assert client.get('/v1/hosted/capabilities').json() == {
+            'features': ['audio', 'recap', 'summary', 'ask'], 'stop_reason': 'spending-paused'}
+
+    from conftest import Harness
+
+    no_keys = Harness(tmp_path / 'no-keys', hosted_enabled=True, hosted_budget_microusd=1000)
+    with no_keys.client() as client:
+        assert client.get('/v1/hosted/capabilities').json() == {'features': [], 'stop_reason': 'hosted-disabled'}
 
     (tmp_path / 'off').mkdir()
     off = processing_harness(tmp_path / 'off', hosted_enabled=False)

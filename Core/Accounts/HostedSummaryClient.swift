@@ -336,7 +336,7 @@ final class HostedSummaryExecutor: @unchecked Sendable {
                 try? await jobStore.close(currentID, scope: scope)
                 throw HostedSummaryError(message: "Recap Cloud is paused. Try again later.", unsent: true)
             case (_, "membership-ended"):
-                self.membershipStore.markEnded(at: self.now())
+                self.membershipStore.markEnded(origin: scope.origin, accountID: scope.accountID, at: self.now())
                 try? await jobStore.close(currentID, scope: scope)
                 throw HostedSummaryError(message: Self.noticeMessage(HostedCloudUsageNotice.membershipEnded), unsent: true)
             case (429, "quota-exceeded"), (503, "spending-paused"), (503, "hosted-disabled"):

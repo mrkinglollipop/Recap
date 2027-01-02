@@ -140,6 +140,7 @@ struct HostedInvitationView: View {
                         term("While it was off", detail: "Recordings made while Recap Cloud was off stay off it.")
                     }
                     term("After the free month", detail: "Recap Cloud ends and your library stays on this iPhone. Everything on the phone stays free.")
+                    term("About $19 a month later", detail: "Only if you choose to subscribe.")
                 }
             }
             Section {

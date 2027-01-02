@@ -939,6 +939,72 @@ import Security
         XCTAssertFalse(await sandbox.runtime.owns(released))
     }
 
+    func testTemporaryStopKeepsHostedRecapsWaitingInsteadOfUsingThePersonalKey() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+        try sandbox.join(joinedAt: t0 - 1_000)
+        var member = try XCTUnwrap(try sandbox.membership.read())
+        member.offeredFeatures = ["audio", "recap", "ask", "summary"]
+        try sandbox.membership.save(member)
+        var usage = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(FakeHostedServer.defaultUsageJSON.utf8)) as? [String: Any])
+        usage["features"] = []
+        usage["stop_reason"] = "hosted-disabled"
+        usage["membership_ends_at_ms"] = fixture.now + 86_400_000
+        server.usageJSON = String(decoding: try JSONSerialization.data(withJSONObject: usage, options: [.sortedKeys]), as: UTF8.self)
+        let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+        _ = await sandbox.runtime.submit(job, settings: { fixture.settings })
+        XCTAssertTrue(server.putIDs.isEmpty)
+        let rows = try fixture.jobs(conversation)
+        XCTAssertEqual(rows.map(\.state), ["queued"])
+        let waiting = try XCTUnwrap(rows.first)
+        XCTAssertGreaterThan(try XCTUnwrap(waiting.nextAttemptAt), fixture.now, "A stopped server keeps the work waiting, not on a personal key")
+        XCTAssertTrue(await sandbox.runtime.owns(waiting))
+        let stored = try XCTUnwrap(try sandbox.membership.read())
+        XCTAssertEqual(stored.offeredFeatures, Set(["audio", "recap", "ask", "summary"]))
+        XCTAssertEqual(stored.endsAt, fixture.now + 86_400_000)
+    }
+
+    func testFirstReplyThatIsOnlyATemporaryStopLeavesOffersUnknownAndWaits() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+        try sandbox.join(joinedAt: t0 - 1_000)
+        var usage = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(FakeHostedServer.defaultUsageJSON.utf8)) as? [String: Any])
+        usage["features"] = []
+        usage["stop_reason"] = "hosted-disabled"
+        server.usageJSON = String(decoding: try JSONSerialization.data(withJSONObject: usage, options: [.sortedKeys]), as: UTF8.self)
+        let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+        _ = await sandbox.runtime.submit(job, settings: { fixture.settings })
+        XCTAssertTrue(server.putIDs.isEmpty)
+        let waiting = try XCTUnwrap(try fixture.jobs(conversation).first)
+        XCTAssertGreaterThan(try XCTUnwrap(waiting.nextAttemptAt), fixture.now)
+        XCTAssertNil(try XCTUnwrap(try sandbox.membership.read()).offeredFeatures)
+        XCTAssertTrue(await sandbox.runtime.owns(waiting))
+    }
+
+    func testGenuinelyMissingRecapOfferReleasesTheRecapToThePhone() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+        try sandbox.join(joinedAt: t0 - 1_000)
+        var usage = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(FakeHostedServer.defaultUsageJSON.utf8)) as? [String: Any])
+        usage["features"] = ["audio"]
+        usage["stop_reason"] = NSNull()
+        server.usageJSON = String(decoding: try JSONSerialization.data(withJSONObject: usage, options: [.sortedKeys]), as: UTF8.self)
+        let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+        _ = await sandbox.runtime.submit(job, settings: { fixture.settings })
+        XCTAssertTrue(server.putIDs.isEmpty)
+        let released = try XCTUnwrap(try fixture.jobs(conversation).first)
+        XCTAssertEqual(released.state, "queued")
+        XCTAssertLessThanOrEqual(try XCTUnwrap(released.nextAttemptAt), fixture.now)
+        XCTAssertEqual(try XCTUnwrap(try sandbox.membership.read()).offeredFeatures, Set(["audio"]))
+        XCTAssertFalse(await sandbox.runtime.owns(released))
+    }
+
     @MainActor private final class Sandbox {
         let configuration: HostedCloudConfiguration
         let membership: HostedCloudMembershipStore

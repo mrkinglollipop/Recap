@@ -54,9 +54,15 @@ struct HostedCloudOffersClient {
         request.httpMethod = "GET"
         guard let (data, response) = try? await http.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
-              let payload = try? JSONDecoder().decode(Capabilities.self, from: data) else { return nil }
+              let payload = try? JSONDecoder().decode(Capabilities.self, from: data),
+              payload.stopReason == nil else { return nil }
         return Set(payload.features)
     }
 
-    private struct Capabilities: Decodable { let features: [String] }
+    private struct Capabilities: Decodable {
+        let features: [String]
+        let stopReason: String?
+
+        private enum CodingKeys: String, CodingKey { case features, stopReason = "stop_reason" }
+    }
 }

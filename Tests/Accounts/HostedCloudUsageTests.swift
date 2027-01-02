@@ -1,4 +1,5 @@
 import Foundation
+import Dispatch
 @testable import Recap
 import XCTest
 
@@ -182,7 +183,7 @@ final class HostedCloudUsageTests: XCTestCase {
 
     func testPublicCapabilitiesReaderReturnsOnlyAdvertisedFeaturesWithoutAuthorization() async throws {
         let http = FakeAccountHTTP()
-        http.responses = [(200, #"{"features":["audio"]}"#)]
+        http.responses = [(200, #"{"features":["audio"],"stop_reason":null}"#)]
         let origin = try XCTUnwrap(URL(string: "https://cloud.example.com"))
         let offers = await HostedCloudOffersClient(http: http).read(origin: origin)
         XCTAssertEqual(offers, Set(["audio"]))
@@ -190,6 +191,9 @@ final class HostedCloudUsageTests: XCTestCase {
         XCTAssertEqual(request.url?.absoluteString, "https://cloud.example.com/v1/hosted/capabilities")
         XCTAssertEqual(request.httpMethod, "GET")
         XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+        http.responses = [(200, #"{"features":["audio","recap","ask","summary"],"stop_reason":"hosted-disabled"}"#)]
+        let stopped = await HostedCloudOffersClient(http: http).read(origin: origin)
+        XCTAssertNil(stopped, "A temporary stop is not proof the server stopped offering features")
         http.responses = [(503, "{}")]
         let unavailable = await HostedCloudOffersClient(http: http).read(origin: origin)
         XCTAssertNil(unavailable)
@@ -203,6 +207,98 @@ final class HostedCloudUsageTests: XCTestCase {
         XCTAssertEqual(transcriptionOnly.map(\.value), ["60 hours"])
         XCTAssertTrue(HostedInvitationLimits.rows(for: []).isEmpty)
         XCTAssertNil(HostedInvitationLimits.rows(for: ["recap", "ask"]).first { $0.title == "Transcription" })
+    }
+
+    func testTemporaryStopKeepsTheLastKnownOffersAndStillStoresTheEnd() throws {
+        let configuration = try hostedConfiguration()
+        let items = FakeArchiveSecItems()
+        let store = HostedCloudMembershipStore(items: items)
+        try store.save(membership(configuration))
+        let known = try fixture(ends: "1800000000000")
+        let first = try XCTUnwrap(store.record(known, origin: configuration.origin,
+                                               accountID: "fixture-account", now: 1_000))
+        XCTAssertEqual(first.offeredFeatures, Set(["audio", "recap", "ask", "summary"]))
+        for stop in [#""hosted-disabled""#, #""spending-paused""#, #""membership-ended""#] {
+            let stopped = try fixture(features: "[]", stop: stop, ends: "1900000000000")
+            let kept = try XCTUnwrap(store.record(stopped, origin: configuration.origin,
+                                                  accountID: "fixture-account", now: 2_000))
+            XCTAssertEqual(kept.offeredFeatures, Set(["audio", "recap", "ask", "summary"]),
+                           "A temporary stop or the end must not erase the last known offers: \(stop)")
+            XCTAssertEqual(kept.endsAt, 1_900_000_000_000, "The end date is stored in every case")
+        }
+        // A first reply that is only a stop leaves offers unknown rather than falsely empty.
+        let fresh = HostedCloudMembershipStore(items: FakeArchiveSecItems())
+        try fresh.save(membership(configuration))
+        let stoppedFirst = try fixture(features: "[]", stop: #""hosted-disabled""#, ends: "1900000000000")
+        let unknown = try XCTUnwrap(fresh.record(stoppedFirst, origin: configuration.origin,
+                                                 accountID: "fixture-account", now: 3_000))
+        XCTAssertNil(unknown.offeredFeatures)
+        XCTAssertEqual(unknown.endsAt, 1_900_000_000_000)
+        // A reply without a stop is authoritative and may clear offers or the end.
+        let open = try fixture(features: #"["audio"]"#, stop: "null", ends: nil)
+        let cleared = try XCTUnwrap(store.record(open, origin: configuration.origin,
+                                                 accountID: "fixture-account", now: 4_000))
+        XCTAssertEqual(cleared.offeredFeatures, Set(["audio"]))
+        XCTAssertNil(cleared.endsAt)
+    }
+
+    func testCachedFactUpdateDoesNotBringBackActiveAfterLeave() throws {
+        let configuration = try hostedConfiguration()
+        let items = BlockingItems()
+        let store = HostedCloudMembershipStore(items: items)
+        try store.save(membership(configuration))
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        items.onUpdate = {
+            entered.signal()
+            release.wait()
+        }
+        let usage = try fixture(ends: "1800000000000")
+        let recordDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            _ = store.record(usage, origin: configuration.origin, accountID: "fixture-account", now: 1_000)
+            recordDone.signal()
+        }
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        let leaveDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            try? store.leave()
+            leaveDone.signal()
+        }
+        XCTAssertEqual(leaveDone.wait(timeout: .now() + 0.2), .timedOut,
+                       "Leave must wait behind the in-progress cached update instead of being overwritten by it")
+        release.signal()
+        XCTAssertEqual(recordDone.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(leaveDone.wait(timeout: .now() + 2), .success)
+        let final = try XCTUnwrap(try store.read())
+        XCTAssertFalse(final.active, "A late cached update must not bring back active after Leave")
+        XCTAssertEqual(final.endsAt, 1_800_000_000_000)
+    }
+
+    func testMarkEndedChecksTheAccountAndOriginAndKeepsOtherFields() throws {
+        let configuration = try hostedConfiguration()
+        let other = try hostedConfiguration(address: "https://different.example.com")
+        let store = HostedCloudMembershipStore(items: FakeArchiveSecItems())
+        try store.save(membership(configuration))
+        XCTAssertNil(store.markEnded(origin: other.origin, accountID: "fixture-account", at: 5_000))
+        XCTAssertNil(store.markEnded(origin: configuration.origin, accountID: "other-account", at: 5_000))
+        XCTAssertNil(try store.read()?.endsAt)
+        let ended = try XCTUnwrap(store.markEnded(origin: configuration.origin,
+                                                  accountID: "fixture-account", at: 5_000))
+        XCTAssertEqual(ended.endsAt, 5_000)
+        XCTAssertTrue(ended.active)
+        XCTAssertNil(ended.offeredFeatures)
+        XCTAssertEqual(ended.joinedAt, 1_000)
+    }
+
+    func testEndedHomeNoticeIsShownOnlyForSevenDaysAfterTheEnd() {
+        let end: Int64 = 1_800_000_000_000
+        let day: Int64 = 86_400_000
+        XCTAssertTrue(HostedCloudUsageNotice.showsEndedOnHome(endsAt: end, now: end))
+        XCTAssertTrue(HostedCloudUsageNotice.showsEndedOnHome(endsAt: end, now: end + 7 * day - 1))
+        XCTAssertFalse(HostedCloudUsageNotice.showsEndedOnHome(endsAt: end, now: end + 7 * day))
+        XCTAssertFalse(HostedCloudUsageNotice.showsEndedOnHome(endsAt: end, now: end + 30 * day))
+        XCTAssertTrue(HostedCloudUsageNotice.showsEndedOnHome(endsAt: nil, now: end + 30 * day))
     }
 
     @MainActor func testSignedOutUsageShowsSignInAgain() async {
@@ -236,5 +332,45 @@ final class HostedCloudUsageTests: XCTestCase {
         "ask":{"used":0,"reserved":0,"limit":300,"reset_at_ms":1800000000000},
         "summary":{"used":400,"reserved":0,"limit":400,"reset_at_ms":1799971200000}}
         """
+    }
+}
+
+/// Thread-safe single-item keychain double whose update can be held open to interleave another writer.
+private final class BlockingItems: ArchiveSecItemAccess {
+    private let lock = NSLock()
+    private var data: Data?
+    var onUpdate: (() -> Void)?
+
+    func add(_ attributes: [String: Any]) -> OSStatus {
+        lock.lock(); defer { lock.unlock() }
+        guard data == nil else { return errSecDuplicateItem }
+        data = attributes[kSecValueData as String] as? Data
+        return errSecSuccess
+    }
+
+    func copyMatching(_ query: [String: Any], result: inout CFTypeRef?) -> OSStatus {
+        lock.lock(); defer { lock.unlock() }
+        guard let data else { result = nil; return errSecItemNotFound }
+        result = data as CFTypeRef
+        return errSecSuccess
+    }
+
+    func update(_ query: [String: Any], attributes: [String: Any]) -> OSStatus {
+        lock.lock()
+        let hook = onUpdate
+        onUpdate = nil
+        lock.unlock()
+        hook?()
+        lock.lock(); defer { lock.unlock() }
+        guard data != nil else { return errSecItemNotFound }
+        data = attributes[kSecValueData as String] as? Data
+        return errSecSuccess
+    }
+
+    func delete(_ query: [String: Any]) -> OSStatus {
+        lock.lock(); defer { lock.unlock() }
+        guard data != nil else { return errSecItemNotFound }
+        data = nil
+        return errSecSuccess
     }
 }

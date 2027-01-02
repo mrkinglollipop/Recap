@@ -59,6 +59,14 @@ extension Notification.Name {
         }
         return membership?.ended(at: now) == true
     }
+    var membershipEndsAt: Int64? {
+        if case .ready(let usage) = usage.state { return usage.membershipEndsAt ?? membership?.endsAt }
+        return membership?.endsAt
+    }
+    /// Home hides the ended notice after its seven-day window; the usage screen keeps it.
+    var showsEndedOnHome: Bool {
+        isEnded && HostedCloudUsageNotice.showsEndedOnHome(endsAt: membershipEndsAt)
+    }
     var context: HostedCloudSettingsContext { HostedCloudSettingsContext(model: self) }
     /// The same condition AccountLaunchGate uses to show its full-screen setup.
     var setupPresented: Bool { !account.recordingWithoutSetup && account.step != .ready }

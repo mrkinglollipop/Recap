@@ -67,6 +67,8 @@ struct HostedCloudUsage: Decodable, Equatable {
     }
 
     var membershipEnded: Bool { stopReason == "membership-ended" }
+    /// True for any operator or spending stop; a stop is not evidence that a feature stopped being offered.
+    var stopped: Bool { stopReason != nil }
 
     func allowance(for feature: HostedCloudFeature) -> Allowance? {
         guard features.contains(feature.rawValue) else { return nil }

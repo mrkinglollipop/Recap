@@ -23,7 +23,13 @@ def register(app, ctx):
         """Public: the join screen must not promise features this server does not offer."""
         if not ctx.config.hosted_enabled:
             raise not_found()
-        return JSONResponse({'features': advertised(ctx.config)['features']}, headers={'Cache-Control': 'no-store'})
+
+        def work(conn):
+            offered = advertised(ctx.config)
+            stopped = ('spending-paused' if hosted_meter.spending_paused(conn, ctx.config) else
+                       'hosted-disabled' if not offered['features'] else None)
+            return {'features': offered['features'], 'stop_reason': stopped}
+        return JSONResponse(await run_in_threadpool(ctx.run, work), headers={'Cache-Control': 'no-store'})
 
     @app.get('/v1/hosted/usage')
     async def usage(request: Request):

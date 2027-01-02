@@ -165,7 +165,8 @@ actor HostedRecapRuntime {
             try? queue.deferHosted(generation: picked.generation, until: until)
             return true
         case .ended, .unavailable:
-            // The free month ended, or the server does not offer this feature: hand accepted work back to the phone now.
+            // .unavailable here is a reply with no stop that omits the feature; a temporary stop is .servicePaused
+            // and keeps waiting. Only an ended month or a genuinely unoffered feature goes back to the phone now.
             try? queue.releaseUnsentHosted(generation: picked.generation)
             return false
         case .servicePaused:
@@ -287,7 +288,7 @@ actor HostedRecapRuntime {
             try? await jobStore.close(storedID, scope: scope)
             return
         case (_, "membership-ended"):
-            membershipStore.markEnded(at: now())
+            membershipStore.markEnded(origin: scope.origin, accountID: scope.accountID, at: now())
             try? queue.releaseUnsentHosted(generation: generation)
             try? await jobStore.close(storedID, scope: scope)
             try? queue.clearHosted(hostedID: hostedID)

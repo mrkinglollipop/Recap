@@ -528,10 +528,11 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
             catch { throw HostedCloudRejoinFailure.unavailable }
             guard attempt == generation else { throw HostedCloudRejoinFailure.cancelled }
             try ensureRejoinStillAllowed(saved, configuration: configuration)
-            let membership = HostedCloudMembership(origin: origin, session: current,
-                                                   joinedAt: Int64(now().timeIntervalSince1970 * 1000), active: true,
-                                                   endsAt: saved.endsAt, offeredFeatures: saved.offeredFeatures)
-            try hostedMembership.save(membership)
+            let joinedAt = Int64(now().timeIntervalSince1970 * 1000)
+            guard let membership = hostedMembership.update(origin: origin, accountID: saved.session.accountID, { member in
+                member = HostedCloudMembership(origin: member.origin, session: current, joinedAt: joinedAt, active: true,
+                                               endsAt: member.endsAt, offeredFeatures: member.offeredFeatures)
+            }) else { throw HostedCloudRejoinFailure.unavailable }
             if let hostedSetupSaved { hostedSetupSaved() }
             else if self === Self.shared { ProviderSettings.cloudSetupSaved(.standard) }
             return membership
@@ -655,10 +656,12 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
         // Keep a hosted member's bearer current after signing back in to the same account; inactive stays inactive.
         if let membership = try? hostedMembership.read(), membership.session.accountID == next.accountID,
            issuingOrigin == membership.origin {
-            let refreshed = HostedCloudMembership(origin: membership.origin, session: next,
-                                                  joinedAt: membership.joinedAt, active: membership.active,
-                                                  endsAt: membership.endsAt, offeredFeatures: membership.offeredFeatures)
-            try? hostedMembership.save(refreshed)
+            // Atomic with Leave and cached-fact updates: keep whatever active and cached facts are stored now.
+            hostedMembership.update(origin: membership.origin, accountID: next.accountID) { current in
+                current = HostedCloudMembership(origin: current.origin, session: next, joinedAt: current.joinedAt,
+                                                active: current.active, endsAt: current.endsAt,
+                                                offeredFeatures: current.offeredFeatures)
+            }
         }
         try refreshStep()
         finishRestore()

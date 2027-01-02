@@ -228,7 +228,7 @@ private struct HostedCloudManagementSection: View {
                 Section {
                     RecapRows {
                         if cloud.isEnded {
-                            Text("Your free month has ended. New recordings stay on this iPhone.")
+                            Text("Your free month has ended. New recordings no longer go to Recap Cloud.")
                                 .font(.subheadline).foregroundStyle(.recapQuiet)
                         } else if cloud.isActive {
                             Text("Hosted processing is on for new conversations.").font(.subheadline).foregroundStyle(.recapQuiet)
@@ -401,7 +401,8 @@ struct HostedCloudHomeNotice: View {
     var body: some View {
         if let audioWait, let notice = HostedCloudUsageNotice.make(from: audioWait) {
             Section { HostedCloudLimitNotice(notice: notice, viewUsage: viewUsage) }
-        } else if case .ready(let usage) = model.state, let notice = HostedCloudUsageNotice.make(from: usage) {
+        } else if case .ready(let usage) = model.state, let notice = HostedCloudUsageNotice.make(from: usage),
+                  notice != .membershipEnded || HostedCloudUsageNotice.showsEndedOnHome(endsAt: usage.membershipEndsAt) {
             Section { HostedCloudLimitNotice(notice: notice, viewUsage: viewUsage) }
         } else if model.state == .signedOut {
             Section {
@@ -421,9 +422,9 @@ struct HostedCloudHomeNoticeSlot: View {
     var body: some View {
         if cloud.isActive {
             Group {
-                if cloud.isEnded {
+                if cloud.showsEndedOnHome {
                     Section { HostedCloudLimitNotice(notice: .membershipEnded, viewUsage: viewUsage) }
-                } else {
+                } else if !cloud.isEnded {
                     HostedCloudHomeNotice(model: cloud.usage, audioWait: audioWait, viewUsage: viewUsage)
                 }
             }
@@ -459,6 +460,14 @@ struct HostedCloudUsageNotice: Equatable {
     static let membershipEnded = HostedCloudUsageNotice(
         title: "Your free month of Recap Cloud has ended",
         detail: "Your conversations are on this iPhone. Recordings stay on the test server until you delete them.")
+
+    static let endedHomeWindowMs: Int64 = 7 * 24 * 60 * 60 * 1000
+
+    /// Home shows the ended notice only for the first seven days; Settings keeps saying it.
+    static func showsEndedOnHome(endsAt: Int64?, now: Int64 = HostedCloudMembership.nowMilliseconds()) -> Bool {
+        guard let endsAt else { return true }
+        return now < endsAt + endedHomeWindowMs
+    }
 
     static func make(from wait: ServerProcessingEngine.HostedAudioWait) -> Self? {
         if wait.reason == "hosted-audio-too-long" {
