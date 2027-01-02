@@ -24,7 +24,7 @@ final class AskStore {
     enum AttemptOutcome: String, Equatable { case ok, incomplete, error, unknown, cancelled }
 
     /// A cited line, as the context map holds it. Its ref is given by the store, in order.
-    struct Anchor: Equatable, Codable {
+    struct Anchor: Equatable, Codable, Sendable {
         var segmentID: Int64
         var startTime: Int64
         var endTime: Int64

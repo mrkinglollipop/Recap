@@ -224,6 +224,16 @@ final class ProcessingStore {
         var failureNextStep: String? = nil
         /// A recording rule keeps this conversation private: no cloud model may be offered for it.
         var keptPrivate = false
+        /// Whether this detail carries a first-recap state Home must keep on its row.
+        var hasUnwrittenRecapStatus: Bool { failure != nil || waitingOnRecapServer || waitingOnOwnModel }
+
+        /// Copies the first-recap state Home's row and the recap page both read from this detail.
+        /// Unrelated card states stay as the snapshot read them.
+        func applyUnwrittenRecapStatus(to card: inout RecapConversation) {
+            card.recapFailed = failure != nil
+            card.waitingOnRecapServer = waitingOnRecapServer
+            card.waitingOnOwnModel = waitingOnOwnModel
+        }
     }
     /// The recap's writer, the model working on it now, and, with no recap yet, why the newest request
     /// for it failed for good. A kept-private conversation fails its cloud request on purpose (the

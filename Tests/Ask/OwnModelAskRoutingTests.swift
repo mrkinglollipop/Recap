@@ -65,7 +65,7 @@ final class OwnModelAskRoutingTests: XCTestCase {
         XCTAssertTrue(prior.allSatisfy { $0.ownModelSelection == nil })
         XCTAssertTrue(try upgraded.queue.read { try Row.fetchAll($0, sql: "PRAGMA foreign_key_check").isEmpty })
     }
-    func testPersonalChoiceTakesPrecedenceOverHostedAndPreservesUnsupportedQuestion() async throws {
+    func testPersonalChoiceTakesPrecedenceOverHostedAndPreservesQuestion() async throws {
         let fixture = try QueueFixture()
         let defaults = try AccountSettings(database: fixture.database)
         let items = FakeArchiveSecItems()
@@ -82,7 +82,7 @@ final class OwnModelAskRoutingTests: XCTestCase {
         let selected = try selection.activate(endpoint: endpoint, model: .init(id: "fixture", toolCalls: false), key: nil)
         let asks = AskStore(database: fixture.database)
         let client = OwnModelClient { _, _, _ in
-            XCTFail("A model known not to support tools must not receive a request")
+            XCTFail("No evidence means no request")
             throw OwnModelError.unreachable
         }
         let service = AskService(database: fixture.database, asks: asks, http: NeverCloud(), keys: FakeKeys(), defaults: defaults,
@@ -90,8 +90,8 @@ final class OwnModelAskRoutingTests: XCTestCase {
                                  ownModel: selection, ownModelClient: client)
         let question = "Will my question stay here?"
         let first = try service.start(question: question, scope: .everything, label: "")
-        guard case .ownModelFailed(.doesNotUseTools) = await service.run(first, question: question, scope: .everything) else {
-            return XCTFail("Expected the personal model’s tool warning")
+        guard case .answered = await service.run(first, question: question, scope: .everything) else {
+            return XCTFail("Expected grounded personal Ask to abstain without sending anything")
         }
         let second = try service.start(question: question, scope: .everything, label: "", threadID: first.threadID)
         try selection.activate(endpoint: OwnModelEndpoint("https://other.example.com"), model: .init(id: "other"), key: nil)
@@ -100,50 +100,13 @@ final class OwnModelAskRoutingTests: XCTestCase {
         }
         let rows = try asks.exchanges(threadID: first.threadID)
         XCTAssertEqual(rows.map(\.question), [question, question])
-        XCTAssertEqual(rows.map(\.state), ["failed", "failed"])
+        XCTAssertEqual(rows.map(\.state), ["answered", "failed"])
         XCTAssertEqual(rows.map(\.engine), ["cloud", "cloud"])
         XCTAssertEqual(rows.map(\.hosted), [false, false])
         XCTAssertEqual(rows.map(\.ownModelSelection), [selected.uuidString, selected.uuidString])
-        XCTAssertEqual(rows.first?.plainError, OwnModelError.doesNotUseTools.errorDescription)
+        XCTAssertEqual(rows.last?.plainError, OwnModelError.selectionChanged.errorDescription)
     }
 
-    func testKeepPrivateChangeBeforeASecondRoundBlocksTheToolAndRetainsTheQuestion() async throws {
-        let fixture = try QueueFixture()
-        let defaults = try AccountSettings(database: fixture.database)
-        let selection = OwnModelSelection(defaults: defaults, items: FakeArchiveSecItems())
-        try selection.activate(endpoint: OwnModelEndpoint("https://desk.example.com/proxy"),
-                               model: .init(id: "fixture", context: 32768), key: nil)
-        let asks = AskStore(database: fixture.database)
-        let sendCount = Box(0)
-        let client = OwnModelClient { request, _, _ in
-            sendCount.value += 1
-            XCTAssertEqual(request.url?.absoluteString, "https://desk.example.com/proxy/v1/chat/completions")
-            let tool: String
-            if sendCount.value == 1 {
-                tool = "recap_tool_check"
-            } else {
-                XCTAssertEqual(sendCount.value, 2)
-                try fixture.write { db in
-                    try db.execute(sql: "INSERT INTO rule_processing_interval(rule_id,start_time,end_time,private_level,priority) VALUES(?,?,?,?,?)",
-                                   arguments: [UUID().uuidString, t0, t0 + 1500, RulePrivateLevel.noCloudAI.rawValue, 0])
-                }
-                tool = "read"
-            }
-            let call: [String: Any] = ["id": "fixture", "type": "function", "function": ["name": tool, "arguments": "{}"]]
-            return (200, try JSONSerialization.data(withJSONObject: [
-                "choices": [["message": ["tool_calls": [call]], "finish_reason": "tool_calls"]]
-            ]))
-        }
-        let service = AskService(database: fixture.database, asks: asks, http: NeverCloud(), keys: FakeKeys(),
-                                 defaults: defaults, ownModel: selection, ownModelClient: client)
-        let question = "A fixture question while a privacy rule changes."
-        let exchange = try service.start(question: question, scope: .everything, label: "")
-        guard case .ownModelFailed(.privacyChanged) = await service.run(exchange, question: question, scope: .everything) else {
-            return XCTFail("Expected the changed privacy rule to block another turn")
-        }
-        XCTAssertEqual(sendCount.value, 2)
-        XCTAssertEqual(try asks.exchanges(threadID: exchange.threadID).last?.question, question)
-    }
     func testHistoryContainsOnlyTheSamePersonalEndpointAndNoKeptPrivateSpans() throws {
         let fixture = try QueueFixture()
         let asks = AskStore(database: fixture.database)

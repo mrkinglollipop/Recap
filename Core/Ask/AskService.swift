@@ -76,6 +76,7 @@ struct AskService {
         let uid: String
         var membership: HostedCloudMembership? = nil
         var submittedOnDevice: Bool? = nil
+        var conversationIDs: [Int64] = []
     }
     let database: RecapDatabase
     let asks: AskStore
@@ -95,7 +96,8 @@ struct AskService {
     var ownModelClient = OwnModelClient()
     private func read<T>(_ body: (Database) throws -> T) throws -> T { try database.queue.read(body) }
     private func write<T>(_ body: (Database) throws -> T) throws -> T { try database.queue.write(body) }
-    func start(question: String, scope: AskStore.Scope, label: String, threadID: Int64? = nil, attachments: [AskAttachment] = []) throws -> ExchangeID {
+    func start(question: String, scope: AskStore.Scope, label: String, threadID: Int64? = nil,
+               attachments: [AskAttachment] = [], conversationIDs: [Int64] = []) throws -> ExchangeID {
         let onDevice = isOnDeviceOnly()
         let personalID = onDevice ? nil : (ownModel ?? OwnModelSelection(defaults: defaults)).id
         var membership: HostedCloudMembership?
@@ -107,7 +109,8 @@ struct AskService {
             let ids = try asks.beginExchange(db, threadID: threadID, question: question, scope: scope, scopeLabel: label,
                                              engine: onDevice ? "device" : "cloud", attachments: attachments, hosted: membership != nil,
                                              ownModelSelection: personalID)
-            return .init(threadID: ids.threadID, id: ids.exchangeID, uid: ids.exchangeUID, membership: membership, submittedOnDevice: onDevice)
+            return .init(threadID: ids.threadID, id: ids.exchangeID, uid: ids.exchangeUID, membership: membership,
+                         submittedOnDevice: onDevice, conversationIDs: personalID == nil ? [] : conversationIDs)
         }
     }
     func run(_ exchange: ExchangeID, question: String, scope: AskStore.Scope, model: String = "x-ai/grok-4.7", snapshot: ProviderModel? = nil,
@@ -124,7 +127,7 @@ struct AskService {
             let selection = ownModel ?? OwnModelSelection(defaults: defaults)
             if let selected: String = row["own_model_selection"] {
                 return try await runOwnModel(exchange, selectionID: selected, selection: selection,
-                                             question: row["question"], scope: scope, screenHint: screenHint ?? label, progress: progress)
+                                             question: row["question"], scope: scope, progress: progress)
             }
             let onDevice = exchange.submittedOnDevice == true || isOnDeviceOnly()
             if !onDevice, selection.id != nil {
@@ -244,50 +247,127 @@ struct AskService {
         }
     }
     private func runOwnModel(_ exchange: ExchangeID, selectionID: String, selection: OwnModelSelection,
-                             question: String, scope: AskStore.Scope, screenHint: String,
+                             question: String, scope: AskStore.Scope,
                              progress: @escaping @Sendable (AskToolLoop.Progress) async -> Void) async throws -> AskToolLoop.State {
-        guard let id = UUID(uuidString: selectionID), !isOnDeviceOnly(), selection.id == id,
-              let profile = try? selection.profile(), profile.id == id else {
-            return try failOwnModel(exchange, error: .selectionChanged)
-        }
-        let privacyIntervals = try read(Self.privacyIntervals)
-        let request = try AskPrompt(database: database).request(question: question, scope: scope, threadID: exchange.threadID,
-                                                                 excluding: exchange.id, screenHint: screenHint, ownModelSelection: id)
-        let recapActions = AskRecapActions(database: database, defaults: defaults, keys: keys, onDeviceOnly: isOnDeviceOnly)
-        let tools = AskTools(database: database, asks: asks, recapActions: recapActions, phoneActions: phoneActions, defaults: defaults)
-        let permitted: @Sendable () throws -> Bool = { [database, isOnDeviceOnly] in
-            guard !isOnDeviceOnly(), selection.id == id, (try? selection.profile()?.id) == id else { return false }
-            guard try database.queue.read(Self.privacyIntervals) == privacyIntervals else { throw OwnModelError.privacyChanged }
-            return true
-        }
-        let loop = OwnModelAskLoop(database: database, asks: asks, tools: tools, profile: profile,
-                                   client: ownModelClient, permitsSend: permitted, progress: progress)
-        let reply = await loop.run(exchangeID: exchange.id, exchangeUID: exchange.uid, request: request)
-        let state: AskToolLoop.State
-        switch reply.state {
-        case .answered: state = .answered
-        case .incomplete: state = .incomplete
-        case .cancelled: state = .cancelled
-        case .exchangeGone: state = .exchangeGone
-        case .failed(let error): state = .ownModelFailed(error)
-        }
-        _ = try apply(.init(state: state, text: reply.text, refs: reply.refs, finalAttempt: reply.receipt),
-                      exchange: exchange, engine: "cloud")
-        return state
-    }
+        var attempt: Int64?
+        let free = ProviderCost(microUSD: 0, source: .provider)
+        do {
+            guard let id = UUID(uuidString: selectionID), !isOnDeviceOnly(), selection.id == id,
+                  let profile = try? selection.profile(), profile.id == id else { throw OwnModelError.selectionChanged }
 
-    // A private interval can change while the model is preparing a tool call or an answer.
-    // Do not replay prompt history or tool output assembled under the older privacy state.
-    private static func privacyIntervals(_ db: Database) throws -> [String] {
-        try String.fetchAll(db, sql: """
-            SELECT start_time || ':' || COALESCE(end_time,'open') || ':' || private_level
-              FROM rule_processing_interval WHERE private_level IS NOT NULL ORDER BY start_time,end_time,private_level
-            """)
-    }
+            let evidence = OwnModelAskEvidence(database: database)
+            let timeZone = TimeZone.current
+            let prepared = try read { db in
+                guard try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM ask_attachment WHERE exchange_id=?)",
+                                         arguments: [exchange.id]) == false else { throw OwnModelError.askAttachments }
+                return try OwnModelAskContext.prepare(db, exchange: exchange, selectionID: selectionID,
+                                                      question: question, scope: scope, timeZone: timeZone, evidence: evidence)
+            }
+            let permitted: @Sendable () throws -> Bool = { [isOnDeviceOnly] in
+                try Task.checkCancellation()
+                guard !isOnDeviceOnly(), selection.id == id, (try? selection.profile()?.id) == id else {
+                    throw OwnModelError.selectionChanged
+                }
+                return true
+            }
 
-    private func failOwnModel(_ exchange: ExchangeID, error: OwnModelError) throws -> AskToolLoop.State {
+            var answer: OwnModelAskAnswerWire.Answer = .notFound
+            var sent = prepared.passages
+            if !sent.isEmpty {
+                let metadataClient = ownModelClient.gated(by: permitted)
+                await progress(.init(phrase: "Checking your model", costMicroUSD: 0, hasUnknownCost: false, steps: []))
+                _ = try permitted()
+                let model = try await metadataClient.metadata(profile.model, endpoint: profile.endpoint, key: profile.key, allowWarmup: true)
+                _ = try permitted()
+                let history = prepared.history.map { [OwnModelAskAnswerWire.Turn(question: $0.question, answer: $0.answer)] } ?? []
+                let payload: [String: Any] = try {
+                    while true {
+                        do {
+                            return try OwnModelAskAnswerWire.body(model: model.id, context: model.context, question: question,
+                                                                  history: history, evidence: sent.map { .init(label: $0.label, quote: $0.anchor.quote) })
+                        } catch OwnModelError.contextLimit {
+                            // Trim only uncited candidates, before assigning wire numbers. Keep the question and its history.
+                            let prior = prepared.history?.sources ?? []
+                            guard sent.count > 1, let extra = sent.lastIndex(where: { !prior.contains($0.anchor) }) else {
+                                throw OwnModelError.contextLimit
+                            }
+                            sent.remove(at: extra)
+                        }
+                    }
+                }()
+                let sentPassages = sent
+                let client = ownModelClient.gated { [database] in
+                    _ = try permitted()
+                    try database.queue.read { db in
+                        try prepared.check(db, exchange: exchange, sent: sentPassages, evidence: evidence)
+                    }
+                    return true
+                }
+                attempt = try write { db in
+                    try asks.beginAttempt(db, exchangeID: exchange.id, exchangeUID: exchange.uid,
+                                          provider: ProcessingProvider.ownModel.rawValue, model: "Your Own Model")
+                }
+                await progress(.init(phrase: "Thinking", costMicroUSD: 0, hasUnknownCost: false, steps: []))
+                let reply = try await client.chat(profile.endpoint, key: profile.key, body: payload, runtime: model.runtime)
+                try OwnModelClient.requireUnclippedPrompt(reply, context: model.context, outputCap: payload["max_tokens"] as? Int ?? 0)
+                let text = reply.message.content ?? ""
+                if reply.message.hasReasoning, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    throw OwnModelError.thinkingOnly
+                }
+                if reply.finishReason == "length" { throw OwnModelError.outputLimit }
+                guard reply.finishReason == "stop", reply.message.toolCalls?.isEmpty ?? true else { throw OwnModelError.invalidReply }
+                answer = try OwnModelAskAnswerWire.answer(text, evidenceCount: sent.count)
+            }
+            let text: String
+            let sources: [AskStore.Anchor]
+            switch answer {
+            case .notFound:
+                text = "I couldn’t find an answer in the available recordings."
+                sources = []
+            case .supported(let body, let ids):
+                sources = ids.map { sent[$0 - 1].anchor }
+                text = body + " " + sources.indices.map { "[a\($0 + 1)]" }.joined()
+            }
+
+            try write { db in
+                try Task.checkCancellation()
+                guard !isOnDeviceOnly(), selection.id == id, (try? selection.profile()?.id) == id else {
+                    throw OwnModelError.selectionChanged
+                }
+                try prepared.check(db, exchange: exchange, sent: sent, evidence: evidence)
+                // Persist every passage the answer could derive from, including earlier turns' inputs.
+                // `sent_lines` also detects input rows removed by import deletion. Old tool answers have no marker.
+                var seen = Set<AnchorKey>()
+                let inputs = (sent.map(\.anchor) + (prepared.history?.inputs ?? [])).filter { seen.insert(AnchorKey($0)).inserted }
+                guard try asks.finishExchange(db, exchangeID: exchange.id, exchangeUID: exchange.uid, answer: text,
+                                              sources: sources, engine: "cloud") else { throw AskStore.StoreError.notFound }
+                for anchor in inputs {
+                    try db.execute(sql: "INSERT INTO ask_exchange_input(exchange_id,kind,start_time,end_time,segment_id) VALUES(?,'context',?,?,?)",
+                                   arguments: [exchange.id, anchor.startTime, anchor.endTime, anchor.segmentID])
+                }
+                try db.execute(sql: "UPDATE ask_exchange SET sent_lines=? WHERE id=?", arguments: [inputs.count, exchange.id])
+                if let attempt { try asks.closeAttempt(db, attemptID: attempt, outcome: .ok, usage: .init(), cost: free, responseID: nil) }
+            }
+            return .answered
+        } catch is CancellationError {
+            _ = try apply(.init(state: .cancelled, text: "", refs: [:],
+                                finalAttempt: attempt.map { .init(id: $0, usage: .init(), cost: free, responseID: nil) }),
+                          exchange: exchange, engine: "cloud")
+            return .cancelled
+        } catch AskStore.StoreError.notFound {
+            if let attempt {
+                _ = try? write { db in
+                    try asks.closeAttempt(db, attemptID: attempt, outcome: .cancelled, usage: .init(), cost: free, responseID: nil)
+                }
+            }
+            return .exchangeGone
+        } catch {
+            return try failOwnModel(exchange, error: (error as? OwnModelError) ?? .invalidReply, attempt: attempt)
+        }
+    }
+    private func failOwnModel(_ exchange: ExchangeID, error: OwnModelError, attempt: Int64? = nil) throws -> AskToolLoop.State {
         try write { db in
-            let id = try asks.beginAttempt(db, exchangeID: exchange.id, exchangeUID: exchange.uid,
+            let id = try attempt ?? asks.beginAttempt(db, exchangeID: exchange.id, exchangeUID: exchange.uid,
                                            provider: ProcessingProvider.ownModel.rawValue, model: "Your Own Model")
             try asks.closeAttempt(db, attemptID: id, outcome: .error, usage: ProviderUsage(),
                                   cost: .init(microUSD: 0, source: .provider), responseID: nil,

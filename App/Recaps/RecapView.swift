@@ -275,7 +275,9 @@ struct RecapView: View {
             .toolbar(removing: .title)
             // Ask joins Share and ⋯ in the top bar (the Duo's side column). PROMAX1: when the tab bar runs along the
             // bottom, the player and the spark share one row above it.
-            .askEntry(scope: .conversation(start: conversation.startMilliseconds, end: conversation.endMilliseconds), hint: conversation.presentedTitle) {
+            // Personal Ask uses the builder rows to keep imports and folded parts in their own lanes.
+            .askEntry(scope: .conversation(start: conversation.startMilliseconds, end: conversation.endMilliseconds), hint: conversation.presentedTitle,
+                      conversationIDs: conversation.rowIDs) {
                 if showsPlayer { playerRow }
             }
             .hidesTabBarWhileSelecting(lineSelection != nil)
@@ -845,7 +847,8 @@ struct RecapView: View {
                         }.buttonStyle(.borderless)
                     }
                 }
-            } else if let state = Self.writingState(conversation, waitingOnRecapServer: detailLoaded ? (detail.waitingOnRecapServer || wandFixture == "server-waiting") : nil) {
+            } else if let state = Self.writingState(conversation, detail: detailLoaded ? detail : nil,
+                                                     waitingOnRecapServer: detailLoaded && wandFixture == "server-waiting" ? true : nil) {
                 HStack(spacing: RecapSpacing.small) {
                     if state != RecapConversation.waitingForServerNote && state != conversation.recapWait && (!conversation.isOngoing || conversation.isUpdating) {
                         ProgressView().controlSize(.small)
@@ -910,10 +913,12 @@ struct RecapView: View {
     static func title(_ conversation: RecapConversation) -> String { conversation.homeTitle }
     /// The footnote under the title while the recap is written (the row's gist slot says the same), or while the talk
     /// is still going on; nil otherwise.
-    static func writingState(_ conversation: RecapConversation, waitingOnRecapServer: Bool? = nil) -> String? {
+    static func writingState(_ conversation: RecapConversation, detail: ProcessingStore.RecapDetail? = nil,
+                             waitingOnRecapServer: Bool? = nil) -> String? {
         // The page's failure line comes from its own live read (`detail.failure`); when that has cleared, a write has
         // started again, so a list snapshot still marked failed reads as being written.
         var current = conversation
+        if let detail { detail.applyUnwrittenRecapStatus(to: &current) }
         if let waitingOnRecapServer { current.waitingOnRecapServer = waitingOnRecapServer }
         if let note = current.writingNote {
             return current.recapFailed ? RecapConversation.writingRecapNote : note
