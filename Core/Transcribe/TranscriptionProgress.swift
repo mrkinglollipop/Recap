@@ -315,6 +315,10 @@ extension Array where Element == SegmentTranscriptionProgress {
         }
         return reason
     }
+    /// Segments of this conversation whose automatic retry stopped for good, matching `blockedReason`.
+    func stoppedSegmentIDs(for conversation: RecapConversation) -> Set<Int64> {
+        Set(filter { $0.matches(conversation) && !$0.pending && $0.blocked == TranscriptionRetry.stoppedMessage }.map(\.segmentID))
+    }
     /// UPG1: distinct stored upgrade failures, for the whole queue or one conversation's audio.
     func failureReasons(for conversation: RecapConversation? = nil) -> [String] {
         var seen: Set<String> = []
