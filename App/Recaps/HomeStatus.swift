@@ -144,7 +144,8 @@ enum HomeStatusWording {
     }
 
     static func processing(defaults: AccountSettings = .standard, hostedActive: Bool = false) -> String? {
-        guard !defaults.bool(forKey: "processing.onDeviceOnly") else { return nil }
+        guard !defaults.bool(forKey: "processing.onDeviceOnly"),
+              OwnModelSelection(defaults: defaults).id == nil else { return nil }
         // Improve is an owner's separate action; its pause does not stop new recaps.
         let model = AIPreferences.firstRecapModel(defaults)
         let provider = AIModels.vendor(of: model, defaults: defaults) ?? .anthropic

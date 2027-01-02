@@ -317,6 +317,38 @@ final class OwnModelQueueTests: XCTestCase {
         XCTAssertTrue(cloud.uploads.isEmpty)
     }
 
+    func testSwitchingToOwnModelReplacesQueuedClaudeRecapPausedForMissingKey() async throws {
+        let fixture = try QueueFixture()
+        let defaults = try AccountSettings(database: fixture.database)
+        fixture.settings = .init(provider: "anthropic", model: "claude-sonnet-5-5", effort: "low")
+        let pauses = ProcessingPauseStore(defaults: defaults)
+        pauses.pauseProviderForMissingKey(.anthropic)
+        let conversation = try fixture.conversation([("Synthetic meeting", t0, t0 + 5_000)])
+        let original = try XCTUnwrap(try fixture.jobs(conversation).first)
+        XCTAssertEqual(original.provider, "anthropic")
+        XCTAssertEqual(original.state, "queued")
+
+        let selection = OwnModelSelection(defaults: defaults, items: FakeArchiveSecItems())
+        let route = try selection.activate(endpoint: OwnModelEndpoint("https://computer.example.com"),
+                                           model: .init(id: "fixture-model"), key: nil)
+        fixture.settings = .init(provider: "own_model", model: OwnModelSelection.modelID(route), effort: "none")
+        let cloud = FakeProcessingHTTP { _, _ in XCTFail("Personal-model jobs must not use any cloud key"); return (Data(), 500, [:]) }
+        let client = OwnModelClient { _, _, _ in throw OwnModelError.unreachable }
+        let keys = KeyStore(secItems: FakeArchiveSecItems())
+        let transport = ProcessingTransport(queue: fixture.queue, http: cloud, keys: keys, pauses: pauses,
+                                            isOnDeviceOnly: { false }, settings: { fixture.settings }, now: { fixture.now },
+                                            defaults: defaults, ownModel: selection, ownModelClient: client)
+        try await transport.launch()
+        let jobs = try fixture.jobs(conversation)
+        let current = try XCTUnwrap(jobs.last)
+        XCTAssertEqual(current.provider, "own_model")
+        XCTAssertEqual(current.model, OwnModelSelection.modelID(route))
+        XCTAssertEqual(current.state, "queued")
+        XCTAssertEqual(current.error, OwnModelRecapRetry.waiting, "the old Claude recap is now waiting for the owner's computer")
+        XCTAssertTrue(jobs.dropLast().allSatisfy { $0.state == "superseded" })
+        XCTAssertTrue(cloud.uploads.isEmpty)
+    }
+
     func testAllDayOnlySavedBodiesAreGatedWhenCalendarIsOff() throws {
         let fixture = try QueueFixture()
         let defaults = try AccountSettings(database: fixture.database)
