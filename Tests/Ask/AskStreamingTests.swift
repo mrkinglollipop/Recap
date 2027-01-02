@@ -64,10 +64,18 @@ final class AskStreamingTests: XCTestCase {
     func testCancelMidStreamKeepsLatestUnthrottledTextAndStopsTransport() async throws {
         let f = try AskToolFixture()
         let http = ByteHTTP(rounds: [[try Self.delta("First "), try Self.delta("café 👋")]], ending: .wait)
-        let run = Task { await f.service(http).run(f.exchange, question: "Tell", scope: .everything) }
+        let start = MadeFixture.t1 - 60_000, end = MadeFixture.t1 + 1_200_000
+        let run = Task { await f.service(http).run(f.exchange, question: "Tell", scope: .conversation(start: start, end: end)) }
         while !(await http.waiting) { try await Task.sleep(for: .milliseconds(1)) }
         let during = try XCTUnwrap(f.asks.exchanges(threadID: f.exchange.threadID).first)
         XCTAssertFalse(during.answer.isEmpty)
+        let checkpointInputs = try f.read { db in
+            try Int.fetchOne(db, sql: """
+                SELECT count(*) FROM ask_exchange_input
+                WHERE exchange_id=? AND kind='context' AND start_time=? AND end_time=?
+                """, arguments: [f.exchange.id, start, end])
+        }
+        XCTAssertEqual(checkpointInputs, 1, "The pending stream already has its initial prompt evidence.")
         run.cancel()
         guard case .cancelled = await run.value else { return XCTFail("Expected cancelled") }
         let exchange = try XCTUnwrap(f.asks.exchanges(threadID: f.exchange.threadID).first)

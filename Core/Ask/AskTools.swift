@@ -30,6 +30,11 @@ struct AskTools {
         var hostedSummaryRuns: Set<Int64> = []
         /// Known personal inputs: tool refs, summaries and entity scopes the model was shown.
         var contextInputs: [AskContextInput] = []
+        // Snapshot from before the current round's tool results are delivered.
+        var fileInputs: [AskContextInput] = []
+        func personalInputs(initial: [AskContextInput]) -> [AskContextInput] {
+            initial + contextInputs + refs.values.map(AskContextInput.init(anchor:))
+        }
         private var inputKeys = Set<AskContextInput>()
         private var numbers: [AnchorKey: String] = [:]
         fileprivate var pages: [String: Page] = [:]
@@ -258,7 +263,7 @@ struct AskTools {
                 let rewrite = AskCitations.rewrite(String(data: bytes, encoding: .utf8) ?? "", refs: state.refs)
                 let filename = args["filename"] as! String, title = args["title"] as! String
                 let format: String = [.document: "md", .sheet: "csv", .chart: "chart", .diagram: "mmd"][kind] ?? URL(fileURLWithPath: filename).pathExtension.lowercased()
-                let uid = try AskLocalActions(database: database).proposeFile(.init(kind: kind.rawValue, title: title, spec: kind == .file ? "" : rewrite.text, format: format, filename: filename, bytes: kind == .file ? bytes : nil, sources: kind == .file ? [] : rewrite.sources), exchangeID: exchangeID, exchangeUID: exchangeUID)
+                let uid = try AskLocalActions(database: database).proposeFile(.init(kind: kind.rawValue, title: title, spec: kind == .file ? "" : rewrite.text, format: format, filename: filename, bytes: kind == .file ? bytes : nil, sources: kind == .file ? [] : rewrite.sources), exchangeID: exchangeID, exchangeUID: exchangeUID, inputs: state.fileInputs)
                 return try Self.json(["status": "proposed", "uid": uid, "note": "Review the confirmation card. No file created yet."])
             }
             if let action = AskLocalAction(rawValue: call.name) {

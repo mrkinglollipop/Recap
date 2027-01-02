@@ -78,7 +78,7 @@ struct AskToolLoop {
     var isOnDeviceOnly: @Sendable () -> Bool = { false }
     var progress: @Sendable (Progress) async -> Void = { _ in }
 
-    func run(exchangeID: Int64, exchangeUID: String, request: AskWireRequest) async -> Outcome {
+    func run(exchangeID: Int64, exchangeUID: String, request: AskWireRequest, initialInputs: [AskContextInput] = []) async -> Outcome {
         var request = request
         // R175: one exchange walks the Claude (or, GPT1, OpenAI; GEM2, Google) account list in order, each account at most once.
         let vendor: ProcessingProvider = [.openai, .google].contains(request.provider) ? request.provider : .anthropic
@@ -88,6 +88,8 @@ struct AskToolLoop {
         var rateLimitRetries = 0
         var prior: [ProviderToolTurn] = [], state = AskTools.State(), text = "", active: Int64?, cost: Int64 = 0, unknownCost = false
         var activeReceipt: Receipt?
+        var answerRefs: [String: AskStore.Anchor] = [:]
+        var answerInputs: [AskContextInput] = []
         var steps: [AskActivity.Step] = []
         var webSources = AskWebSources()
         var searchSources: [ProviderToolRound.Annotation] = []
@@ -96,8 +98,8 @@ struct AskToolLoop {
         func report(_ phrase: String) async { await progress(.init(phrase: phrase, costMicroUSD: cost, hasUnknownCost: unknownCost, steps: steps, isStreaming: streaming)) }
         var adapter: AskProviderAdapter { AskProviderAdapter(provider: request.provider) }
         func outcome(_ value: State, _ receipt: Receipt? = nil) -> Outcome {
-            .init(state: value, text: text, refs: state.refs, finalAttempt: receipt,
-                  historySources: [], historyScopes: .init(), hadHostedAttachments: false, contextInputs: state.contextInputs)
+            .init(state: value, text: text, refs: answerRefs, finalAttempt: receipt,
+                  historySources: [], historyScopes: .init(), hadHostedAttachments: false, contextInputs: answerInputs)
         }
         func exists(_ db: Database) throws -> Bool {
             try Bool.fetchOne(db, sql: "SELECT 1 FROM ask_exchange WHERE id=? AND uid=? AND state='asking'", arguments: [exchangeID, exchangeUID]) == true
@@ -248,14 +250,26 @@ struct AskToolLoop {
                 try Task.checkCancellation()
                 guard try read(exists) else { throw AskStore.StoreError.notFound }
                 let baseText = text
+                // Only evidence already sent with this request can support its text or files.
+                let roundInputs = state.personalInputs(initial: initialInputs)
+                let baseRefs = answerRefs, baseInputs = answerInputs
+                var checkpointInputs: [Int64]? = nil
+                func keepCheckpoint(_ db: Database, hasNewText: Bool) throws {
+                    guard try exists(db) else { throw AskStore.StoreError.notFound }
+                    if hasNewText {
+                        answerRefs = state.refs
+                        answerInputs = state.contextInputs
+                    }
+                    try AskService.keep(db, asks: asks, exchangeID: exchangeID, uid: exchangeUID, text: text, refs: answerRefs)
+                    if hasNewText, checkpointInputs == nil {
+                        checkpointInputs = try AskService.persistContextInputs(db, exchangeID: exchangeID, inputs: roundInputs)
+                    }
+                }
                 var decoder = AskSSEDecoder(), events = AskResponseStream(), data = Data()
                 var lastUpdate = ContinuousClock.now - .seconds(1)
                 func keepPartial() async throws {
                     text = baseText + (baseText.isEmpty || events.text.isEmpty ? "" : "\n\n") + events.text
-                    try write { db in
-                        guard try exists(db) else { throw AskStore.StoreError.notFound }
-                        try AskService.keep(db, asks: asks, exchangeID: exchangeID, uid: exchangeUID, text: text, refs: state.refs)
-                    }
+                    try write { try keepCheckpoint($0, hasNewText: true) }
                     await report("Writing the answer")
                 }
                 func consume(_ payload: Data) async throws {
@@ -338,8 +352,16 @@ struct AskToolLoop {
                         try await Task.sleep(for: .seconds(max(0, delay))); continue
                     }
                     if request.provider == .anthropic, failure.error == .rejected(status: 200) {
-                        text = baseText
-                        try write { db in try AskService.keep(db, asks: asks, exchangeID: exchangeID, uid: exchangeUID, text: text, refs: state.refs) }
+                        text = baseText; answerRefs = baseRefs; answerInputs = baseInputs
+                        try write { db in
+                            try keepCheckpoint(db, hasNewText: false)
+                            // Discard only inputs added for the rejected streaming text.
+                            if let checkpointInputs, !checkpointInputs.isEmpty {
+                                try db.execute(sql: """
+                                    DELETE FROM ask_exchange_input WHERE exchange_id=? AND rowid IN (SELECT value FROM json_each(?))
+                                    """, arguments: [exchangeID, ForgetSteps.jsonArray(Set(checkpointInputs))])
+                            }
+                        }
                     }
                     if request.provider.hasAccounts, failure.error == .credits || failure.error == .authentication {
                         try recordFailure(failure, attempt: active!)
@@ -389,12 +411,9 @@ struct AskToolLoop {
                 let answer = round.text + (sources.isEmpty ? "" : (round.text.isEmpty ? "" : "\n\n") + sources)
                 if !answer.isEmpty { text += (text.isEmpty ? "" : "\n\n") + answer }
                 // Persist text from every finished round so a later cancellation/kill keeps it.
-                try write { db in
-                    guard try exists(db) else { throw AskStore.StoreError.notFound }
-                    try AskService.keep(db, asks: asks, exchangeID: exchangeID, uid: exchangeUID, text: text, refs: state.refs)
-                }
+                try write { try keepCheckpoint($0, hasNewText: !answer.isEmpty) }
                 for (i, bytes) in round.images.enumerated() {
-                    try save(bytes, filename: "image-\(receipt.id)-\(i + 1).png", title: round.imageTitles[i], exchangeID: exchangeID, uid: exchangeUID)
+                    try save(bytes, filename: "image-\(receipt.id)-\(i + 1).png", title: round.imageTitles[i], exchangeID: exchangeID, uid: exchangeUID, inputs: roundInputs)
                     steps.append(.init(kind: .file))
                 }
                 for file in round.files {
@@ -408,7 +427,7 @@ struct AskToolLoop {
                     let (bytes, response) = try await http.send(download)
                     guard (200..<300).contains(response.statusCode), bytes.count <= 8 * 1024 * 1024 else { throw ProviderError.transport }
                     let name = URL(fileURLWithPath: file.path).lastPathComponent
-                    try save(bytes, filename: name, title: name, exchangeID: exchangeID, uid: exchangeUID)
+                    try save(bytes, filename: name, title: name, exchangeID: exchangeID, uid: exchangeUID, inputs: roundInputs)
                     steps.append(.init(kind: .file))
                 }
                 await report("Thinking")
@@ -427,6 +446,7 @@ struct AskToolLoop {
                 if round.incomplete { return outcome(.incomplete, receipt) }
                 if round.calls.isEmpty { return outcome(.answered, receipt) }
                 var outputs: [ProviderToolTurn.Output] = []
+                state.fileInputs = roundInputs
                 for call in round.calls {
                     try Task.checkCancellation()
                     guard try read(exists) else { try close(receipt, .ok); return outcome(.exchangeGone) }
@@ -456,8 +476,8 @@ struct AskToolLoop {
     }
     private func read<T>(_ body: (Database) throws -> T) throws -> T { try database.queue.read(body) }
     private func write<T>(_ body: (Database) throws -> T) throws -> T { try database.queue.write(body) }
-    private func save(_ bytes: Data, filename: String, title: String, exchangeID: Int64, uid: String) throws {
-        _ = try AskLocalActions(database: database).proposeFile(.init(kind: "file", title: title, spec: "", format: URL(fileURLWithPath: filename).pathExtension.lowercased(), filename: filename, bytes: bytes, sources: []), exchangeID: exchangeID, exchangeUID: uid)
+    private func save(_ bytes: Data, filename: String, title: String, exchangeID: Int64, uid: String, inputs: [AskContextInput]) throws {
+        _ = try AskLocalActions(database: database).proposeFile(.init(kind: "file", title: title, spec: "", format: URL(fileURLWithPath: filename).pathExtension.lowercased(), filename: filename, bytes: bytes, sources: []), exchangeID: exchangeID, exchangeUID: uid, inputs: inputs)
     }
     static func phrase(_ name: String) -> String {
         switch name {

@@ -35,7 +35,7 @@ struct OwnModelAskLoop {
         return String(decoding: data, as: UTF8.self)
     }
 
-    func run(exchangeID: Int64, exchangeUID: String, request: AskWireRequest) async -> Reply {
+    func run(exchangeID: Int64, exchangeUID: String, request: AskWireRequest, initialInputs: [AskContextInput] = []) async -> Reply {
         var state = AskTools.State(), text = "", steps: [AskActivity.Step] = []
         var prior: [OwnModelAskWire.Turn] = []
         var receipt: AskToolLoop.Receipt?
@@ -140,6 +140,7 @@ struct OwnModelAskLoop {
                 guard calls.allSatisfy({ $0.type == "function" && !$0.id.isEmpty && offered.contains($0.function.name) }),
                       Set(calls.map(\.id)).count == calls.count else { throw OwnModelError.invalidReply }
                 var outputs: [ProviderToolTurn.Output] = []
+                state.fileInputs = state.personalInputs(initial: initialInputs)
                 for call in calls {
                     try checkGate()
                     let tool = AskTools.personalCall(ProviderToolCall(callID: call.id, name: call.function.name,

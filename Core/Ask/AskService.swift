@@ -36,16 +36,20 @@ private actor AskDeviceTools {
     let tools: AskTools
     let exchangeID: Int64
     let uid: String
+    let initialInputs: [AskContextInput]
     var state = AskTools.State()
     var steps: [AskActivity.Step] = []
     private var toolIsRunning = false
     private var toolWaiters: [CheckedContinuation<Void, Never>] = []
-    init(tools: AskTools, exchangeID: Int64, uid: String) { self.tools = tools; self.exchangeID = exchangeID; self.uid = uid }
+    init(tools: AskTools, exchangeID: Int64, uid: String, initialInputs: [AskContextInput]) {
+        self.tools = tools; self.exchangeID = exchangeID; self.uid = uid; self.initialInputs = initialInputs
+    }
     func run(_ call: ProviderToolCall) async throws -> String {
         await acquireTool()
         defer { releaseTool() }
         try Task.checkCancellation()
         var nextState = state
+        nextState.fileInputs = state.personalInputs(initial: initialInputs)
         let output = try await tools.runAsync(call: call, exchangeID: exchangeID, exchangeUID: uid, state: &nextState)
         state = nextState
         if let step = AskActivity.step(call: call, output: output) { steps.append(step) }
@@ -211,7 +215,7 @@ struct AskService {
                          historySources: initialRequest.historySources, historyScopes: initialRequest.historyScopes,
                          hadAttachments: initialRequest.hadAttachments, rebuildRequest: { try makeRequest() })
             } else if onDevice {
-                let context = AskDeviceTools(tools: tools, exchangeID: exchange.id, uid: exchange.uid)
+                let context = AskDeviceTools(tools: tools, exchangeID: exchange.id, uid: exchange.uid, initialInputs: initialRequest.contextInputs)
                 do {
                     var deviceRequest = request
                     deviceRequest.input = request.inlinedInput; deviceRequest.attachments = []
@@ -228,7 +232,7 @@ struct AskService {
                 }
             } else {
                 result = await AskToolLoop(database: database, asks: asks, tools: tools, http: http, keys: keys, defaults: defaults, isOnDeviceOnly: isOnDeviceOnly, progress: progress)
-                    .run(exchangeID: exchange.id, exchangeUID: exchange.uid, request: request)
+                    .run(exchangeID: exchange.id, exchangeUID: exchange.uid, request: request, initialInputs: initialRequest.contextInputs)
             }
             let saved = try apply(result, exchange: exchange, engine: onDevice ? "device" : "cloud",
                                   inputs: initialRequest.contextInputs)
@@ -269,7 +273,7 @@ struct AskService {
         }
         let loop = OwnModelAskLoop(database: database, asks: asks, tools: tools, profile: profile,
                                    client: ownModelClient, permitsSend: permitted, progress: progress)
-        let reply = await loop.run(exchangeID: exchange.id, exchangeUID: exchange.uid, request: request)
+        let reply = await loop.run(exchangeID: exchange.id, exchangeUID: exchange.uid, request: request, initialInputs: built.contextInputs)
         let state: AskToolLoop.State
         switch reply.state {
         case .answered: state = .answered
@@ -357,8 +361,18 @@ struct AskService {
         }
     }
     /// Store every known input of a personal, on-device or own-model exchange as context rows.
-    static func persistContextInputs(_ db: Database, exchangeID: Int64, inputs: [AskContextInput]) throws {
-        var seen = Set<AskContextInput>()
+    @discardableResult
+    static func persistContextInputs(_ db: Database, exchangeID: Int64, inputs: [AskContextInput]) throws -> [Int64] {
+        guard !inputs.isEmpty else { return [] }
+        let rows = try Row.fetchAll(db, sql: """
+            SELECT start_time,end_time,segment_id,person_id,topic_id FROM ask_exchange_input
+            WHERE exchange_id=? AND kind='context'
+            """, arguments: [exchangeID])
+        var seen = Set(rows.map {
+            AskContextInput(startTime: $0["start_time"], endTime: $0["end_time"], segmentID: $0["segment_id"],
+                            personID: $0["person_id"], topicID: $0["topic_id"])
+        })
+        var inserted: [Int64] = []
         for input in inputs where seen.insert(input).inserted {
             // A person/topic/import can be edited away by actions outside the Forget flow
             // while the request runs. Do not let a missing metadata FK discard the answer.
@@ -367,7 +381,9 @@ struct AskService {
             if let id = input.segmentID, try Bool.fetchOne(db, sql: "SELECT 1 FROM segment WHERE id=?", arguments: [id]) != true { continue }
             try db.execute(sql: "INSERT INTO ask_exchange_input(exchange_id,kind,start_time,end_time,segment_id,person_id,topic_id) VALUES(?,'context',?,?,?,?,?)",
                            arguments: [exchangeID, input.startTime, input.endTime, input.segmentID, input.personID, input.topicID])
+            inserted.append(db.lastInsertedRowID)
         }
+        return inserted
     }
     /// Store inherited history spans as exchange inputs (not visible citations), with a count marker so import
     /// deletion that removes segment-linked rows is detected instead of silently making the derivative look safe.

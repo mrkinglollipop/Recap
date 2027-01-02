@@ -64,6 +64,87 @@ final class AskToolLoopTests: XCTestCase {
         XCTAssertEqual(exchange.state, "incomplete"); XCTAssertEqual(exchange.answer, "Partial")
         XCTAssertEqual(try f.read { try String.fetchOne($0, sql: "SELECT outcome FROM ask_attempt") }, "incomplete")
     }
+    func testRecoveryKeepsSourceOfUncitedTranscriptTextUntilForget() async throws {
+        let f = try AskToolFixture()
+        let copiedText = "Dan: deck banana plans"
+        let http = AskFakeHTTP([
+            AskToolFixture.response(calls: [AskToolFixture.function("read", AskToolFixture.read)]),
+            AskToolFixture.response(text: copiedText, calls: [AskToolFixture.function("read", AskToolFixture.read)])
+        ], waitAtEnd: true)
+        let service = f.service(http)
+        let task = Task { await service.run(f.exchange, question: "Tell me", scope: .everything) }
+        defer { task.cancel() }
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !(await http.isWaiting()), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let waiting = await http.isWaiting()
+        guard waiting else {
+            task.cancel()
+            _ = await task.value
+            return XCTFail("Expected the next model round to be outstanding")
+        }
+        // Recover while the next response is outstanding: apply has not run.
+        try service.recoverAtLaunch()
+        task.cancel()
+        _ = await task.value
+        let recovered = try XCTUnwrap(f.asks.exchanges(threadID: f.exchange.threadID).first)
+        XCTAssertEqual(recovered.state, "failed")
+        XCTAssertEqual(recovered.answer, copiedText)
+        XCTAssertTrue(recovered.sources.isEmpty)
+
+        let repository = try TranscriptRepository(database: f.database, root: f.made.root, rewriteAfterCommit: false)
+        let store = ProcessingStore(database: f.database)
+        let builder = ConversationBuilder(store: store, coverage: { try repository.coverage(in: $0) }, settings: { .current() })
+        let forget = ProcessingForget(database: f.database, repository: repository, builder: builder, store: store, settings: { .current() },
+                                      stopPlayback: { _ in }, cancelTransfers: {}, root: f.made.root, temporaryDirectory: f.made.temporary)
+        let ranges = try forget.ranges(start: MadeFixture.t1 - 60_000, end: MadeFixture.t1 + 1_200_000)
+        XCTAssertTrue(try forget.commit(ranges: ranges).deletedConversations.contains(1))
+        let forgotten = try XCTUnwrap(f.asks.exchanges(threadID: f.exchange.threadID).first)
+        XCTAssertEqual(forgotten.question, recovered.question)
+        XCTAssertEqual(forgotten.answer, AskStore.removedAnswer)
+    }
+
+    func testRecoveryKeepsInputsOfUncitedFileWithoutAnAnswer() async throws {
+        let f = try AskToolFixture()
+        var file = AskToolFixture.save
+        file["content"] = "# Deck\nDan: deck banana plans"
+        let http = AskFakeHTTP([
+            AskToolFixture.response(calls: [AskToolFixture.function("read", AskToolFixture.read)]),
+            AskToolFixture.response(calls: [AskToolFixture.function("save_file", file)])
+        ], waitAtEnd: true)
+        let service = f.service(http)
+        let task = Task { await service.run(f.exchange, question: "Make a file", scope: .everything) }
+        defer { task.cancel() }
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !(await http.isWaiting()), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let waiting = await http.isWaiting()
+        guard waiting else {
+            task.cancel()
+            _ = await task.value
+            return XCTFail("Expected the next model round to be outstanding")
+        }
+        try service.recoverAtLaunch()
+        task.cancel()
+        _ = await task.value
+        try f.confirmFiles()
+        let saved = try XCTUnwrap(f.asks.madeItems().first)
+        XCTAssertTrue(saved.sources.isEmpty)
+
+        let repository = try TranscriptRepository(database: f.database, root: f.made.root, rewriteAfterCommit: false)
+        let store = ProcessingStore(database: f.database)
+        let builder = ConversationBuilder(store: store, coverage: { try repository.coverage(in: $0) }, settings: { .current() })
+        let forget = ProcessingForget(database: f.database, repository: repository, builder: builder, store: store, settings: { .current() },
+                                      stopPlayback: { _ in }, cancelTransfers: {}, root: f.made.root, temporaryDirectory: f.made.temporary)
+        let ranges = try forget.ranges(start: MadeFixture.t1 - 60_000, end: MadeFixture.t1 + 1_200_000)
+        XCTAssertTrue(try forget.commit(ranges: ranges).deletedConversations.contains(1))
+        XCTAssertNil(try f.asks.madeItem(uid: saved.uid))
+    }
+
     func testKilledInFlightRecoveredAtLaunchAndFileKept() throws {
         let f = try AskToolFixture(); var state = AskTools.State()
         _ = try f.call("save_file", AskToolFixture.save, state: &state)
