@@ -546,6 +546,18 @@ final class OwnModelAskEvidenceTests: XCTestCase {
         }
     }
 
+    func testUnrelatedImportDoesNotUseThePendantScopesCandidateLimit() throws {
+        let f = try AskToolFixture()
+        for index in 0..<40 {
+            let start = MadeFixture.t1 + Int64(index) * 1_000
+            try addLine(f, segment: 3, startMilliseconds: start, endMilliseconds: start + 500, text: "banana")
+        }
+        let scope = AskStore.Scope.conversation(start: MadeFixture.t1 - 60_000, end: MadeFixture.t1 + 1_200_000)
+        XCTAssertEqual(try retrieve(f, "banana", scope: scope).map(\.anchor.quote), [fixtureLine])
+        XCTAssertEqual(try retrieve(f, "banana", scope: .topic(id: 2)).map(\.anchor.quote), [fixtureLine])
+        XCTAssertEqual(try retrieve(f, "banana", scope: .person(id: 2)).map(\.anchor.quote), [fixtureLine])
+    }
+
     func testDatePrefilterBeforeCandidateLimitFindsOlderDayWithoutGuessingYear() throws {
         let f = try AskToolFixture()
         for i in 0..<40 {

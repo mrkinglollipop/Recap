@@ -433,7 +433,6 @@ fileprivate extension OwnModelAskEvidence {
 
         var keywordScope: KeywordSearch.Scope {
             if isEverything { return .everything }
-            if allowedImportUIDs.isEmpty { return .spans(spans) }
             return .scoped(spans: spans, importUIDs: allowedImportUIDs.sorted())
         }
 
