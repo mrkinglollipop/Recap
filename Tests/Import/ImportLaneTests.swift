@@ -332,6 +332,31 @@ final class ImportLaneTests: ForgetTestCase {
         XCTAssertEqual(card.homeGist, RecapConversation.recapFailedNote)
     }
 
+    /// A personal-model wait is the same first-recap state on Home's imported row and on its recap page.
+    func testImportedOwnModelWaitReachesHomeAndRecapPage() throws {
+        let f = try Lanes()
+        try f.addImport(id: 7, recordedAt: at(0), duration: 60_000, segment: 101)
+        try f.importChunk("Garden", at(1), at(3), segment: 101)
+        try f.drain()
+        let laneID: Int64 = try XCTUnwrap(try f.lane(7)?["id"])
+        let job = try XCTUnwrap(try f.database.queue.read { db in
+            try Row.fetchOne(db, sql: "SELECT id FROM job WHERE kind='extract' AND target=? AND desired=1 AND part<=parts ORDER BY id DESC LIMIT 1",
+                             arguments: [String(laneID)])
+        })
+        let jobID: Int64 = job["id"]
+        try f.write { try $0.execute(sql: "UPDATE job SET state='queued', error=? WHERE id=?", arguments: [OwnModelRecapRetry.waiting, jobID]) }
+        let card = try XCTUnwrap(f.repository.recapConversations().first)
+        let detail = try f.store.recapDetail(for: card)
+        XCTAssertTrue(detail.waitingOnOwnModel)
+        XCTAssertTrue(card.waitingOnOwnModel)
+        XCTAssertEqual(card.homeGist, RecapConversation.waitingForComputerNote)
+        XCTAssertEqual(RecapView.writingState(card, detail: detail), card.homeGist)
+        // A stale list snapshot yields to the page's live detail instead of saying the recap is being written.
+        var stale = card
+        stale.waitingOnOwnModel = false
+        XCTAssertEqual(RecapView.writingState(stale, detail: detail), RecapConversation.waitingForComputerNote)
+    }
+
     /// Catches the wrong close trigger or duplicate jobs (C2): an audio import stays open until every segment
     /// is sealed, then closes with exactly one live `import` job at its revision; a text import closes and
     /// queues on its first drain whatever its progress row; a sealed import with no chunks closes with no job,
