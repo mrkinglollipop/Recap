@@ -129,12 +129,13 @@ def hosted(tmp_path, monkeypatch):
     secret = tmp_path / 'upstream-key'
     secret.write_text('synthetic-secret-not-a-provider-key\n')
 
-    def open_server(enabled=True, *, budget=1_000_000, ask_limit=2):
+    def open_server(enabled=True, *, budget=1_000_000, ask_limit=2, **overrides):
         return master_harness(
             tmp_path, hosted_enabled=enabled, hosted_budget_microusd=budget,
             hosted_ask_limit=ask_limit,
             hosted_endpoint='https://provider.example/v1/chat/completions', hosted_model='fixture-model',
             hosted_key_file=secret, hosted_input_per_million=1_000_000, hosted_output_per_million=2_000_000,
+            **overrides,
         )
     return open_server
 
@@ -425,3 +426,47 @@ def test_release_unsent_refunds_ask_round_without_charge_and_preserves_sent_hold
     assert h.rows('SELECT part,cost_microusd FROM hosted_spend_reservation ORDER BY part') == [(0, None), (1, 0)]
     assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == [(0, 300)]
     assert h.rows('SELECT id FROM hosted_job_charge') == [(sent_id,)]
+
+
+def test_membership_end_refuses_a_new_exchange_at_the_exact_moment_but_continues_an_accepted_one(hosted, monkeypatch):
+    from recap_server import hosted_ask
+
+    h = hosted(hosted_membership_days=30)
+    owner = _enroll(h)
+    start = h.clock.now_ms()
+    end = start + 30 * DAY_MS
+    exchange = _exchange()
+
+    def first(_request):
+        return _stream_response([
+            _chunk({'role': 'assistant', 'tool_calls': [{'index': 0, 'id': 'call_1', 'type': 'function',
+                                                         'function': {'name': 'search', 'arguments': '{"query":"x"}'}}]}),
+            _chunk({}, 'tool_calls'), DONE,
+        ])
+
+    def second(_request):
+        return _stream_response([_chunk({'role': 'assistant', 'content': 'final answer'}),
+                                 _chunk({}, 'stop'), DONE])
+
+    monkeypatch.setattr(hosted_ask, 'TRANSPORT', _transport([first, second]))
+    h.clock.advance(30 * DAY_MS - 3_600_000)  # An hour before the end; the exchange stays live for seven days.
+    with h.client() as client:
+        assert _put(client, owner, exchange, 0).status_code == 200
+        assert _receipt(client, owner, exchange, 0).json() == {
+            'state': 'completed', 'finish_reason': 'tool_calls', 'error': None}
+        h.clock.advance(3_600_000)  # Exactly the end moment.
+        assert _usage(client, owner)['stop_reason'] == 'membership-ended'
+        refused = _put(client, owner, _exchange(), 0)
+        assert (refused.status_code, refused.json()) == (403, {'error': 'membership-ended', 'ends_at_ms': end})
+        assert h.rows("SELECT state FROM hosted_usage_reservation WHERE feature='ask'") == [('reserved',)]
+        # The accepted exchange continues its tool round and can be collected and acknowledged after the end.
+        continued = _put(client, owner, exchange, 1)
+        assert continued.status_code == 200
+        frames, done = _frames(continued)
+        assert done and any(frame['choices'][0]['delta'].get('content') == 'final answer' for frame in frames)
+        assert _receipt(client, owner, exchange, 1).json() == {
+            'state': 'completed', 'finish_reason': 'stop', 'error': None}
+        assert client.post(f'{ASK}/{exchange}/ack', headers=owner.headers, json={'outcome': 'applied'}).status_code == 204
+        assert h.rows("SELECT state FROM hosted_usage_reservation WHERE feature='ask'") == [('received',)]
+        # A started exchange only sends a fresh exchange after the end; its old receipt is still readable.
+        assert _receipt(client, owner, exchange, 0).status_code == 200

@@ -180,10 +180,15 @@ struct HostedCloudUsageScreen: View {
                 }
             }
         } header: { Text("This Month").textCase(nil) } footer: {
-            if noUsage || usage.monthlyResetAt != nil {
+            if noUsage || usage.monthlyResetAt != nil || usage.membershipEndsAt != nil {
                 VStack(alignment: .leading, spacing: RecapSpacing.xSmall) {
                     if noUsage { Text("No usage yet.") }
-                    if let reset = usage.monthlyResetAt { Text("Resets \(HostedCloudUsageWords.date(reset))") }
+                    if let ends = usage.membershipEndsAt {
+                        Text(usage.membershipEnded ? "Free month ended \(HostedCloudUsageWords.date(ends))"
+                                                   : "Free month ends \(HostedCloudUsageWords.date(ends))")
+                    } else if let reset = usage.monthlyResetAt {
+                        Text("Resets \(HostedCloudUsageWords.date(reset))")
+                    }
                 }
             }
         }
@@ -222,7 +227,10 @@ private struct HostedCloudManagementSection: View {
             if cloud.isEnrolled || deletion.phase != .idle || deletion.hasStoredReceipt {
                 Section {
                     RecapRows {
-                        if cloud.isActive {
+                        if cloud.isEnded {
+                            Text("Your free month has ended. New recordings stay on this iPhone.")
+                                .font(.subheadline).foregroundStyle(.recapQuiet)
+                        } else if cloud.isActive {
                             Text("Hosted processing is on for new conversations.").font(.subheadline).foregroundStyle(.recapQuiet)
                         } else if cloud.isEnrolled {
                             Text("Recap Cloud is off. Hosted processing stops; your setup is unchanged.")
@@ -247,7 +255,7 @@ private struct HostedCloudManagementSection: View {
                             if cloud.isActive {
                                 Button("Leave Recap Cloud") { confirmLeave = true }
                                     .frame(minHeight: RecapStyle.minimumTapTarget)
-                            } else if deletion.phase == .idle {
+                            } else if deletion.phase == .idle, !cloud.isEnded {
                                 Button("Turn Recap Cloud Back On", action: turnOn)
                                     .frame(minHeight: RecapStyle.minimumTapTarget)
                             }
@@ -412,14 +420,20 @@ struct HostedCloudHomeNoticeSlot: View {
 
     var body: some View {
         if cloud.isActive {
-            HostedCloudHomeNotice(model: cloud.usage, audioWait: audioWait, viewUsage: viewUsage)
-                .task(id: cloud.isActive) {
-                    reloadAudioWait()
-                    await cloud.usage.refresh()
+            Group {
+                if cloud.isEnded {
+                    Section { HostedCloudLimitNotice(notice: .membershipEnded, viewUsage: viewUsage) }
+                } else {
+                    HostedCloudHomeNotice(model: cloud.usage, audioWait: audioWait, viewUsage: viewUsage)
                 }
-                .onReceive(NotificationCenter.default.publisher(for: ServerProcessingEngine.hostedAudioChanged)) { _ in
-                    reloadAudioWait()
-                }
+            }
+            .task(id: cloud.isActive) {
+                reloadAudioWait()
+                await cloud.usage.refresh()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: ServerProcessingEngine.hostedAudioChanged)) { _ in
+                reloadAudioWait()
+            }
         }
     }
 
@@ -442,11 +456,16 @@ struct HostedCloudUsageNotice: Equatable {
         Self(title: "Recap Cloud paused", detail: detail(reset: nil, paused: true))
     }
 
+    static let membershipEnded = HostedCloudUsageNotice(
+        title: "Your free month of Recap Cloud has ended",
+        detail: "Your conversations are on this iPhone. Recordings stay on the test server until you delete them.")
+
     static func make(from wait: ServerProcessingEngine.HostedAudioWait) -> Self? {
         if wait.reason == "hosted-audio-too-long" {
             return Self(title: "Recording too long for Cloud transcription", detail: detail(reset: nil, paused: true))
         }
         let reason: String
+        if wait.reason == "hosted-pause:membership-ended" { return membershipEnded }
         switch wait.reason {
         case "hosted-pause:quota-exceeded": reason = "Monthly transcription allowance used."
         case "hosted-pause:spending-paused": reason = "The test server’s processing budget is paused."
@@ -462,6 +481,7 @@ struct HostedCloudUsageNotice: Equatable {
     }
 
     static func make(from usage: HostedCloudUsage) -> Self? {
+        if usage.membershipEnded { return membershipEnded }
         let features = HostedCloudFeature.monthly + [.summary]
         if features.contains(where: { usage.status(for: $0) == .servicePaused }) {
             return servicePaused()

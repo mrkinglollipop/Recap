@@ -117,6 +117,44 @@ final class HomeStatusTests: XCTestCase {
         XCTAssertNil(HostedHomeStatus.active(defaults: defaults, items: items, info: info))
     }
 
+
+    func testEndedHostedMembershipReturnsRecapsToThePhoneInsteadOfWaitingForever() throws {
+        let items = FakeArchiveSecItems()
+        let keys = KeyStore(secItems: items)
+        let defaults = try AccountSettings(database: RecapDatabase(path: ":memory:"))
+        let info: [String: Any] = [
+            "RecapHostedURL": "https://cloud.example.com",
+            "RecapHostedProcessingDisclosure": "Fixture disclosure.",
+            "RecapSignInWithApple": true
+        ]
+        let origin = try XCTUnwrap(URL(string: "https://cloud.example.com"))
+        let store = HostedCloudMembershipStore(items: items)
+        let session = AccountSession(token: "fixture-session", accountID: "fixture-account", appleUser: "fixture-sub",
+                                     created: true, issuingOrigin: origin)
+        try AccountSessionStore(items: items).save(session)
+        let now = Int64((Date().timeIntervalSince1970 * 1000).rounded())
+        try store.save(HostedCloudMembership(origin: origin, session: session, joinedAt: 1_000, active: true,
+                                             endsAt: now - 1))
+        XCTAssertNil(HostedHomeStatus.active(defaults: defaults, items: items, info: info))
+        let wait = RecapWait.current(database: try RecapDatabase(path: ":memory:"), root: URL(fileURLWithPath: "/tmp"),
+                                     defaults: defaults, keys: keys, items: items,
+                                     apple: .unavailable(.deviceNotEligible), info: info)
+        XCTAssertEqual(wait.reason(startMilliseconds: 2_000, endMilliseconds: 2_500, now: 10_000),
+                       HomeStatusWording.missingKey(.anthropic),
+                       "After the end the card explains what the phone needs instead of saying Writing recap forever.")
+        XCTAssertNil(wait.hostedJoinedAt)
+
+        // A server that offers transcription only does not keep cards waiting for a hosted recap.
+        try store.save(HostedCloudMembership(origin: origin, session: session, joinedAt: 1_000, active: true,
+                                             endsAt: now + 86_400_000, offeredFeatures: ["audio"]))
+        XCTAssertNil(HostedHomeStatus.active(defaults: defaults, items: items, info: info))
+
+        // Before the end, with recap offered, the active hosted behaviour is unchanged.
+        try store.save(HostedCloudMembership(origin: origin, session: session, joinedAt: 1_000, active: true,
+                                             endsAt: now + 86_400_000, offeredFeatures: ["audio", "recap"]))
+        XCTAssertEqual(HostedHomeStatus.active(defaults: defaults, items: items, info: info)?.joinedAt, 1_000)
+    }
+
     func testImproveWithPauseDoesNotSayFirstRecapsAreWaiting() throws {
         let defaults = try AccountSettings(database: RecapDatabase(path: ":memory:"))
         AIPreferences.setModel("claude-opus-5-5", defaults: defaults)

@@ -10,6 +10,32 @@ struct HostedCloudMembership: Codable, Equatable {
     /// Turning hosted processing back on moves this forward so recordings made while it was off stay off it.
     let joinedAt: Int64
     var active: Bool
+    /// The end of the free month advertised by the server, in Unix milliseconds. Nil means no end.
+    var endsAt: Int64? = nil
+    /// Features the server last said it offers; nil until a usage reply has been read.
+    var offeredFeatures: Set<String>? = nil
+
+    static func nowMilliseconds(_ date: Date = Date()) -> Int64 {
+        Int64((date.timeIntervalSince1970 * 1000).rounded())
+    }
+
+    /// Exactly at the end instant the free month is over.
+    func ended(at now: Int64) -> Bool {
+        guard let endsAt else { return false }
+        return now >= endsAt
+    }
+
+    /// True only for new hosted work this feature may carry right now.
+    func offers(_ feature: HostedCloudFeature, at now: Int64) -> Bool {
+        guard active, !ended(at: now) else { return false }
+        guard let offeredFeatures else { return true }
+        return offeredFeatures.contains(feature.rawValue)
+    }
+
+    /// Route identity only: cached server facts (end instant, offers) do not change the account or session binding.
+    static func == (lhs: HostedCloudMembership, rhs: HostedCloudMembership) -> Bool {
+        lhs.origin == rhs.origin && lhs.session == rhs.session && lhs.joinedAt == rhs.joinedAt && lhs.active == rhs.active
+    }
 
     func authorizedSession(configuration: HostedCloudConfiguration?, startedAt: Int64,
                            isPrivate: Bool, onDeviceOnly: Bool) -> AccountSession? {
@@ -92,6 +118,42 @@ struct HostedCloudMembershipStore {
         try save(membership)
     }
 
+    /// Remember what the server's usage reply says about this enrollment's end and offers.
+    /// Returns the updated record, or nil when the stored record is for another account or could not be read.
+    @discardableResult
+    func record(_ usage: HostedCloudUsage, origin: URL, accountID: String, now: Int64) -> HostedCloudMembership? {
+        guard var member = try? read(), member.origin == origin, member.session.accountID == accountID else { return nil }
+        let oldEnds = member.endsAt, oldOffers = member.offeredFeatures
+        if usage.membershipEnded {
+            member.endsAt = min(member.endsAt ?? now, now)
+        } else {
+            member.endsAt = usage.membershipEndsAt
+        }
+        member.offeredFeatures = usage.features
+        guard member.endsAt != oldEnds || member.offeredFeatures != oldOffers else { return member }
+        do { try save(member) } catch { return nil }
+        Self.postChanged()
+        return member
+    }
+
+    /// The server refused new work with membership-ended; treat the month as over now even if the local clock lags.
+    @discardableResult
+    func markEnded(at now: Int64) -> HostedCloudMembership? {
+        guard var member = try? read() else { return nil }
+        let old = member.endsAt
+        member.endsAt = min(member.endsAt ?? now, now)
+        guard member.endsAt != old else { return member }
+        do { try save(member) } catch { return nil }
+        Self.postChanged()
+        return member
+    }
+
+    private static func postChanged() {
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .hostedMembershipStoreChanged, object: nil)
+        }
+    }
+
     func remove() throws {
         let status = items.delete([
             kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "recap.hosted",
@@ -99,4 +161,9 @@ struct HostedCloudMembershipStore {
         ])
         guard status == errSecSuccess || status == errSecItemNotFound else { throw ArchiveKeychainError.status(status) }
     }
+}
+
+extension Notification.Name {
+    /// Same raw name as `hostedMembershipChanged`, posted from the store when cached server facts change.
+    static let hostedMembershipStoreChanged = Notification.Name("recap.hosted.membershipChanged")
 }

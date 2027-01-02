@@ -321,7 +321,7 @@ final class ServerProcessingEngine: @unchecked Sendable {
     ///
     /// Server only, once the server has been ready here, claims whatever the server last answered: its segments wait.
     func claimNow() throws {
-        if let membership = hostedMembership(), membership.active {
+        if let membership = hostedMembership(), membership.offers(.audio, at: clock()) {
             try database.queue.write { try HostedAudioStorage.claim($0, membership: membership, now: clock()) }
             return
         }
@@ -654,6 +654,9 @@ final class ServerProcessingEngine: @unchecked Sendable {
         let member = hostedMembership()
         let scope = member.map(HostedAudioStorage.Destination.init)
         let active = member?.active == true
+        // After the free month ends (or a feature is not offered) new uploads stay on this iPhone, while
+        // recordings the server already accepted are still polled to a result the phone can keep.
+        let accepting = member?.offers(.audio, at: clock()) == true
         // Keychain loss, leaving or privacy wins over any outstanding server result. Retain the
         // upload receipt and deletion destination, but give the local copy back without a network wait.
         let returned = try await database.queue.write { db -> Bool in
@@ -668,8 +671,13 @@ final class ServerProcessingEngine: @unchecked Sendable {
         }
         if returned { await hooksReturned() }
         guard let member, let scope else { return false }
+        if active, !accepting {
+            // Uploads not yet accepted by the server go back to the phone immediately; audio is kept intact.
+            let unaccepted = try rows("sp.state IN ('waiting','uploading')", hosted: scope)
+            if !unaccepted.isEmpty { try takeBackLocally(unaccepted, reason: "membership-ended"); await hooksReturned() }
+        }
         let owes = try await database.queue.read { try HostedAudioStorage.owesForget($0, target: scope) }
-        if active, try !onDeviceOnly(), let hooks = currentHooks(), !(await hooks.claim()) {
+        if accepting, try !onDeviceOnly(), let hooks = currentHooks(), !(await hooks.claim()) {
             lock.withLock { claimRefused = true }
         }
         let inFlight = try !rows(Self.hostedWork, hosted: scope).isEmpty
@@ -733,7 +741,7 @@ final class ServerProcessingEngine: @unchecked Sendable {
             await hooksReturned()
         }
         var returnedToPhone = false
-        uploadLoop: for row in canUpload ? waiting : [] {
+        uploadLoop: for row in canUpload && accepting ? waiting : [] {
             guard try due(row.segment) else { continue }
             if try await !database.queue.read({ try HostedAudioStorage.permits($0, segment: row.segment, joinedAt: member.joinedAt) }) {
                 try takeBackLocally([row], reason: "hosted-private")
@@ -768,6 +776,13 @@ final class ServerProcessingEngine: @unchecked Sendable {
                     }
                     switch result {
                     case .job(let id, let state, let lease, let error, let pause):
+                        if pause?.error == "membership-ended" {
+                            // The job was accepted just as the month ended: let the phone transcribe it and owe a release.
+                            try set(row.segment, "state='phone',job_id=?,lease_expires_at=NULL,upload_failures=0,last_error='release:membership-ended',hosted_pause_reset=NULL",
+                                    [id])
+                            returnedToPhone = true
+                            break
+                        }
                         let mapped = state == "running" || state == "done" ? state : "queued"
                         let reason = error == "audio-too-long" ? "hosted-audio-too-long" : pause.map { "hosted-pause:" + $0.error }
                         try set(row.segment, "state=?,job_id=?,lease_expires_at=?,upload_failures=0,last_error=?,hosted_pause_reset=?",
@@ -824,6 +839,10 @@ final class ServerProcessingEngine: @unchecked Sendable {
                 returnedToPhone = returnedToPhone || !reclaim.isEmpty
             } catch {
                 // Reachability tracks genuine outages; transient feed errors keep the current owner.
+            }
+            if !accepting {
+                let paused = try rows("sp.state='queued' AND sp.last_error='hosted-pause:membership-ended'", hosted: scope)
+                if !paused.isEmpty { try takeBackLocally(paused, reason: "membership-ended"); returnedToPhone = true }
             }
             if hostedMembership()?.active == true, try !onDeviceOnly() {
                 returnedToPhone = try await applyDone(api, mode: .serverFallback, reach: resultReach, hosted: scope) || returnedToPhone

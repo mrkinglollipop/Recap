@@ -72,7 +72,8 @@ enum HostedAskWire {
         let membership: HostedCloudMembership?
         do { membership = try membershipStore.read() }
         catch { throw HostedAskFailure(message: "Couldn’t check Recap Cloud on this iPhone. Try again.", notice: nil) }
-        guard let membership, membership.origin == configuration.origin, membership.active,
+        guard let membership, membership.origin == configuration.origin,
+              membership.offers(.ask, at: HostedCloudMembership.nowMilliseconds()),
               claimed == nil || claimed == membership else { return nil }
         try Task.checkCancellation()
         let usage: HostedCloudUsage
@@ -89,7 +90,12 @@ enum HostedAskWire {
             if Task.isCancelled { throw CancellationError() }
             throw HostedAskFailure(message: "Couldn’t reach Recap Cloud. Check your connection and try again.", notice: nil)
         }
+        membershipStore.record(usage, origin: configuration.origin, accountID: membership.session.accountID,
+                               now: HostedCloudMembership.nowMilliseconds())
         switch usage.status(for: .ask) {
+        case .ended:
+            let notice = HostedCloudUsageNotice.membershipEnded
+            throw HostedAskFailure(message: "\(notice.title). \(notice.detail)", notice: notice)
         case .servicePaused:
             let notice = HostedCloudUsageNotice.servicePaused()
             throw HostedAskFailure(message: "\(notice.title). \(notice.detail)", notice: notice)
@@ -191,6 +197,9 @@ enum HostedAskWire {
             return HostedAskFailure(message: "\(notice.title). \(notice.detail)", notice: notice)
         }
         switch code ?? "" {
+        case "membership-ended":
+            let notice = HostedCloudUsageNotice.membershipEnded
+            return HostedAskFailure(message: "\(notice.title). \(notice.detail)", notice: notice)
         case "spending-paused", "hosted-disabled":
             let notice = HostedCloudUsageNotice.servicePaused()
             return HostedAskFailure(message: "\(notice.title). \(notice.detail)", notice: notice)

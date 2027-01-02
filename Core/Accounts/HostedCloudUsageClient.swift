@@ -40,3 +40,23 @@ struct HostedCloudUsageClient {
         return (data, status)
     }
 }
+
+
+/// Reads the public feature list the hosted server advertises, so the join screen promises only what it offers.
+struct HostedCloudOffersClient {
+    private let http: any AccountHTTPTransport
+
+    init(http: any AccountHTTPTransport = AccountURLSession(timeout: 10)) { self.http = http }
+
+    func read(origin: URL) async -> Set<String>? {
+        var request = URLRequest(url: origin.appendingPathComponent("v1/hosted/capabilities"),
+                                 cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        request.httpMethod = "GET"
+        guard let (data, response) = try? await http.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let payload = try? JSONDecoder().decode(Capabilities.self, from: data) else { return nil }
+        return Set(payload.features)
+    }
+
+    private struct Capabilities: Decodable { let features: [String] }
+}

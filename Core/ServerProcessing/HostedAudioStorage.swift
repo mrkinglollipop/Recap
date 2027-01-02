@@ -83,7 +83,7 @@ enum HostedAudioStorage {
     }
 
     static func claim(_ db: Database, membership: HostedCloudMembership, now: Int64) throws {
-        guard membership.active, try !ServerProcessingMode.onDeviceOnly(db) else { return }
+        guard membership.offers(.audio, at: now), try !ServerProcessingMode.onDeviceOnly(db) else { return }
         let ids = try Int64.fetchAll(db, sql: """
             SELECT s.id FROM segment s JOIN transcription_progress p ON p.segment_id=s.id
             WHERE s.import_id IS NULL AND s.kind='audio' AND s.audio_path IS NOT NULL

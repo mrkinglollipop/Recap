@@ -153,6 +153,7 @@ class Config:
     hosted_recap_limit: int = 300
     hosted_ask_limit: int = 300
     hosted_summary_limit: int = 400
+    hosted_membership_days: int = 0  # 0 means no end; otherwise counted from each enrollment.
     hosted_budget_microusd: int = 0
     hosted_concurrency: int = 3
     hosted_job_body_bytes: int = 1_000_000  # Default reverse-proxy limit for /v1/*.
@@ -312,8 +313,9 @@ class Config:
                                  'OpenRouter endpoint slugs (for example relace/fp8/us,fireworks/us).')
             settings['hosted_providers'] = tuple(entries)
         for field_name in ('hosted_audio_limit_ms', 'hosted_audio_microusd_per_hour', 'hosted_recap_limit',
-                           'hosted_ask_limit', 'hosted_summary_limit', 'hosted_budget_microusd',
-                           'hosted_job_body_bytes', 'hosted_input_per_million', 'hosted_output_per_million'):
+                           'hosted_ask_limit', 'hosted_summary_limit', 'hosted_membership_days',
+                           'hosted_budget_microusd', 'hosted_job_body_bytes', 'hosted_input_per_million',
+                           'hosted_output_per_million'):
             name = 'RECAP_' + field_name.upper()
             if name in env:
                 raw = env[name].strip()

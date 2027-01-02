@@ -384,7 +384,7 @@ def charge_other(conn, account_id, job_id, now_ms):
     return _state(conn, account_id, job_id)
 
 
-HOSTED_PAUSE_ERRORS = ('quota-exceeded', 'hosted-disabled', 'spending-paused')
+HOSTED_PAUSE_ERRORS = ('quota-exceeded', 'hosted-disabled', 'spending-paused', 'membership-ended')
 HOSTED_RECHECK_MS = 5 * MINUTE_MS
 
 

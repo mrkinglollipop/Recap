@@ -109,6 +109,102 @@ final class HostedCloudUsageTests: XCTestCase {
         XCTAssertTrue(http.requests.isEmpty)
     }
 
+    func testMembershipEndDateDecodesAndTheEndedNoticeUsesPlainWording() throws {
+        let before = try JSONDecoder().decode(HostedCloudUsage.self, from: Data(fixtureJSON(ends: "1800000000000").utf8))
+        XCTAssertEqual(before.membershipEndsAt, 1_800_000_000_000)
+        XCTAssertFalse(before.membershipEnded)
+        XCTAssertNil(HostedCloudUsageNotice.make(from: before))
+
+        let ended = try fixture(stop: #""membership-ended""#, ends: "1799000000000")
+        XCTAssertTrue(ended.membershipEnded)
+        XCTAssertEqual(ended.membershipEndsAt, 1_799_000_000_000)
+        for feature in HostedCloudFeature.allCases {
+            XCTAssertEqual(ended.status(for: feature), .ended)
+        }
+        let notice = try XCTUnwrap(HostedCloudUsageNotice.make(from: ended))
+        XCTAssertEqual(notice.title, "Your free month of Recap Cloud has ended")
+        XCTAssertEqual(notice.detail,
+                       "Your conversations are on this iPhone. Recordings stay on the test server until you delete them.")
+        XCTAssertEqual(HostedCloudUsageNotice.make(from: .init(reason: "hosted-pause:membership-ended", resetAt: nil)),
+                       .membershipEnded)
+    }
+
+    func testMembershipEndsExactlyAtItsInstantAndOfferedFeaturesGateNewWork() throws {
+        let configuration = try hostedConfiguration()
+        let session = AccountSession(token: "fixture-session", accountID: "fixture-account", appleUser: "", created: true)
+        let timed = HostedCloudMembership(origin: configuration.origin, session: session, joinedAt: 1_000, active: true,
+                                          endsAt: 5_000)
+        XCTAssertFalse(timed.ended(at: 4_999))
+        XCTAssertTrue(timed.ended(at: 5_000))
+        XCTAssertTrue(timed.ended(at: 5_001))
+        XCTAssertTrue(timed.offers(.recap, at: 4_999), "An older server that sends no offers keeps its previous routing.")
+        XCTAssertFalse(timed.offers(.recap, at: 5_000))
+
+        let known = HostedCloudMembership(origin: configuration.origin, session: session, joinedAt: 1_000, active: true,
+                                          offeredFeatures: ["audio", "recap"])
+        XCTAssertTrue(known.offers(.recap, at: 2_000))
+        XCTAssertTrue(known.offers(.audio, at: 2_000))
+        XCTAssertFalse(known.offers(.ask, at: 2_000))
+        XCTAssertFalse(known.offers(.summary, at: 2_000))
+        var left = known
+        left.active = false
+        XCTAssertFalse(left.offers(.recap, at: 2_000))
+    }
+
+    func testUsageRefreshRecordsTheEndInstantAndOffersOnTheMembership() throws {
+        let configuration = try hostedConfiguration()
+        let items = FakeArchiveSecItems()
+        let store = HostedCloudMembershipStore(items: items)
+        try store.save(membership(configuration))
+        let scheduled = try fixture(ends: "1800000000000")
+        let recorded = try XCTUnwrap(store.record(scheduled, origin: configuration.origin,
+                                                  accountID: "fixture-account", now: 1_000))
+        XCTAssertEqual(recorded.endsAt, 1_800_000_000_000)
+        XCTAssertEqual(try store.read()?.endsAt, 1_800_000_000_000)
+        XCTAssertEqual(recorded.offeredFeatures, Set(["audio", "recap", "ask", "summary"]))
+        XCTAssertFalse(try XCTUnwrap(try store.read()).ended(at: 1_799_999_999_999))
+
+        // The server's ended reply wins over a local clock that still reads before the stored end instant.
+        let ended = try fixture(stop: #""membership-ended""#, ends: "1800000000000")
+        let marked = try XCTUnwrap(store.record(ended, origin: configuration.origin,
+                                                accountID: "fixture-account", now: 2_000))
+        XCTAssertEqual(marked.endsAt, 2_000)
+        XCTAssertTrue(try XCTUnwrap(try store.read()).ended(at: 2_000))
+
+        // A server with no configured end clears a formerly announced end.
+        let open = try fixture(features: #"["audio"]"#, ends: nil)
+        let cleared = try XCTUnwrap(store.record(open, origin: configuration.origin,
+                                                 accountID: "fixture-account", now: 3_000))
+        XCTAssertNil(cleared.endsAt)
+        XCTAssertEqual(cleared.offeredFeatures, Set(["audio"]))
+        XCTAssertFalse(cleared.ended(at: 3_000))
+    }
+
+    func testPublicCapabilitiesReaderReturnsOnlyAdvertisedFeaturesWithoutAuthorization() async throws {
+        let http = FakeAccountHTTP()
+        http.responses = [(200, #"{"features":["audio"]}"#)]
+        let origin = try XCTUnwrap(URL(string: "https://cloud.example.com"))
+        let offers = await HostedCloudOffersClient(http: http).read(origin: origin)
+        XCTAssertEqual(offers, Set(["audio"]))
+        let request = try XCTUnwrap(http.requests.first)
+        XCTAssertEqual(request.url?.absoluteString, "https://cloud.example.com/v1/hosted/capabilities")
+        XCTAssertEqual(request.httpMethod, "GET")
+        XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+        http.responses = [(503, "{}")]
+        let unavailable = await HostedCloudOffersClient(http: http).read(origin: origin)
+        XCTAssertNil(unavailable)
+    }
+
+    func testInvitationLimitsOnlyPromiseFeaturesTheServerOffers() {
+        let all = HostedInvitationLimits.rows(for: ["audio", "recap", "ask", "summary"])
+        XCTAssertEqual(all.map(\.title), ["Transcription", "Recaps", "Ask questions"])
+        let transcriptionOnly = HostedInvitationLimits.rows(for: ["audio"])
+        XCTAssertEqual(transcriptionOnly.map(\.title), ["Transcription"])
+        XCTAssertEqual(transcriptionOnly.map(\.value), ["60 hours"])
+        XCTAssertTrue(HostedInvitationLimits.rows(for: []).isEmpty)
+        XCTAssertNil(HostedInvitationLimits.rows(for: ["recap", "ask"]).first { $0.title == "Transcription" })
+    }
+
     @MainActor func testSignedOutUsageShowsSignInAgain() async {
         let model = HostedCloudUsageModel { throw HostedCloudUsageClient.Failure.signedOut }
         await model.refresh()
@@ -126,13 +222,14 @@ final class HostedCloudUsageTests: XCTestCase {
                               joinedAt: 1000, active: true)
     }
 
-    private func fixture(features: String = #"["audio","recap","ask","summary"]"#, stop: String = "null") throws -> HostedCloudUsage {
-        try JSONDecoder().decode(HostedCloudUsage.self, from: Data(fixtureJSON(features: features, stop: stop).utf8))
+    private func fixture(features: String = #"["audio","recap","ask","summary"]"#, stop: String = "null", ends: String? = nil) throws -> HostedCloudUsage {
+        try JSONDecoder().decode(HostedCloudUsage.self, from: Data(fixtureJSON(features: features, stop: stop, ends: ends).utf8))
     }
 
-    private func fixtureJSON(features: String = #"["audio","recap","ask","summary"]"#, stop: String = "null") -> String {
-        """
-        {"features":\(features),"stop_reason":\(stop),
+    private func fixtureJSON(features: String = #"["audio","recap","ask","summary"]"#, stop: String = "null", ends: String? = nil) -> String {
+        let membership = ends.map { ",\"membership_ends_at_ms\":\($0)" } ?? ""
+        return """
+        {"features":\(features),"stop_reason":\(stop)\(membership),
         "request_limits":{"ask":{"max_body_bytes":16777216,"max_part_bytes":131072,"max_input_tokens":32768,"max_output_tokens":16000,"max_parts":1}},
         "audio":{"used":172800000,"reserved":21600000,"limit":216000000,"reset_at_ms":null},
         "recap":{"used":299,"reserved":1,"limit":300,"reset_at_ms":1800000000000},

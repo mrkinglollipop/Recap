@@ -7,13 +7,18 @@ struct HostedOwnership {
     let configuration: HostedCloudConfiguration
     let membershipStore: HostedCloudMembershipStore
     let onDeviceOnly: @Sendable () -> Bool
+    var now: @escaping () -> Int64 = { HostedCloudMembership.nowMilliseconds() }
+
+    private static func feature(for job: ProcessingQueue.Job) -> HostedCloudFeature {
+        job.kind == "extract" ? .recap : .summary
+    }
 
     func owns(_ db: Database, _ job: ProcessingQueue.Job) -> Bool {
         guard !onDeviceOnly(), job.provider != ProcessingProvider.ownModel.rawValue, job.desired, job.state == "queued",
               ["extract", "day", "week"].contains(job.kind), job.reason != "ask" else { return false }
         do {
             guard let membership = try membershipStore.read(), membership.origin == configuration.origin,
-                  membership.active else { return false }
+                  membership.offers(Self.feature(for: job), at: now()) else { return false }
             return try HostedRecapRuntime.eligible(db, job, membership: membership, queue: queue, onDeviceOnly: false)
         } catch { return true }
     }
@@ -69,7 +74,7 @@ actor HostedRecapRuntime {
         case .absent:
             return false
         case .present(let membership):
-            guard membership.active else { return false }
+            guard membership.offers(job.kind == "extract" ? .recap : .summary, at: now()) else { return false }
             do {
                 guard try !queue.isKeptPrivate(job) else { return false }
                 return try queue.store.database.queue.read { db in
@@ -125,7 +130,9 @@ actor HostedRecapRuntime {
             try? queue.deferHosted(generation: picked.generation, until: now() + retryDelay)
             return true
         }
-        guard case .present(let membership) = read, membership.active, !onDeviceOnly() else { return false }
+        guard case .present(let membership) = read, !onDeviceOnly() else { return false }
+        let feature: HostedCloudFeature = picked.kind == "extract" ? .recap : .summary
+        guard membership.offers(feature, at: now()) else { return false }
         do {
             let eligible = try await queue.store.database.queue.read { db in
                 try Self.eligible(db, picked, membership: membership, queue: queue, onDeviceOnly: onDeviceOnly())
@@ -135,10 +142,11 @@ actor HostedRecapRuntime {
             lastFailure = "eligibility: \(error)"
             return false
         }
-        let feature: HostedCloudFeature = picked.kind == "extract" ? .recap : .summary
         let usage: HostedCloudUsage
         switch await readUsage(membership) {
-        case .usage(let value): usage = value
+        case .usage(let value):
+            usage = value
+            membershipStore.record(value, origin: membership.origin, accountID: membership.session.accountID, now: now())
         case .signedOut:
             lastFailure = "usage signed out"
             try? queue.deferHosted(generation: picked.generation, until: now() + 3_600_000)
@@ -156,7 +164,11 @@ actor HostedRecapRuntime {
             let until = min(max(now() + retryDelay, reset ?? 0), now() + 3_600_000)
             try? queue.deferHosted(generation: picked.generation, until: until)
             return true
-        case .unavailable, .servicePaused:
+        case .ended, .unavailable:
+            // The free month ended, or the server does not offer this feature: hand accepted work back to the phone now.
+            try? queue.releaseUnsentHosted(generation: picked.generation)
+            return false
+        case .servicePaused:
             try? queue.deferHosted(generation: picked.generation, until: now() + 5 * retryDelay)
             return true
         }
@@ -273,6 +285,12 @@ actor HostedRecapRuntime {
             try? queue.failHosted(generation: generation, reason: code ?? "hosted_refused")
             try? queue.clearHosted(hostedID: hostedID)
             try? await jobStore.close(storedID, scope: scope)
+            return
+        case (_, "membership-ended"):
+            membershipStore.markEnded(at: now())
+            try? queue.releaseUnsentHosted(generation: generation)
+            try? await jobStore.close(storedID, scope: scope)
+            try? queue.clearHosted(hostedID: hostedID)
             return
         case (429, "quota-exceeded"), (503, "spending-paused"), (503, "hosted-disabled"):
             delay = 15 * 60_000

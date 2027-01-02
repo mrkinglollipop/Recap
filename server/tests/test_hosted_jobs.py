@@ -1213,3 +1213,62 @@ def test_claim_selects_before_loading_only_the_chosen_request(relay):
     assert dispatch is not None
     assert not [statement for statement in statements if 'p.part,p.request' in statement]
     assert len([statement for statement in statements if 'SELECT request FROM hosted_job_part' in statement]) == 1
+
+
+def test_membership_end_refuses_new_jobs_at_the_exact_moment_and_collects_accepted_work(relay):
+    from recap_server.hosted_provider import Reply
+
+    h = relay(hosted_membership_days=30)
+    owner = _enroll(h)
+    start = h.clock.now_ms()
+    end = start + 30 * DAY_MS
+    job = _job_id()
+    h.clock.advance(30 * DAY_MS - HOUR_MS)
+    with h.client() as client:
+        assert _put(client, owner, job, _body()).status_code == 202
+        assert _usage(client, owner)['membership_ends_at_ms'] == end
+        assert _usage(client, owner)['stop_reason'] is None
+        h.clock.advance(HOUR_MS)  # Exactly the end moment.
+        before = h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total')
+        refused = _put(client, owner, _job_id(), _body())
+        assert (refused.status_code, refused.json()) == (403, {'error': 'membership-ended', 'ends_at_ms': end})
+        assert h.rows('SELECT spent_microusd,reserved_microusd FROM hosted_spend_total') == before
+        refused_summary = _put(client, owner, _job_id(), _body('summary'))
+        assert (refused_summary.status_code, refused_summary.json()) == (
+            403, {'error': 'membership-ended', 'ends_at_ms': end})
+        # The job accepted before the end keeps its receipt and runs to a collectable result after it.
+        assert _put(client, owner, job, _body()).status_code == 200
+        assert _get(client, owner, job).json()['job']['state'] == 'queued'
+        assert _tick(h, lambda upstream, body: _reply(upstream, body))
+        assert _get(client, owner, job).json()['job']['state'] == 'ready'
+        result = _get(client, owner, job, '/result/1')
+        assert result.status_code == 200
+        assert result.json()['choices'][0]['message']['content'] == 'synthetic answer'
+        ack = f'{ROOT}/{job}/ack'
+        assert client.post(ack, headers=owner.headers, json={'outcome': 'applied'}).status_code == 204
+        assert h.rows('SELECT state FROM hosted_usage_reservation WHERE operation_id=?', (job,)) == [('received',)]
+        assert _usage(client, owner)['stop_reason'] == 'membership-ended'
+        assert _get(client, owner, job, '/result/1').status_code == 410
+        assert client.post(ack, headers=owner.headers, json={'outcome': 'applied'}).status_code == 204
+
+
+def test_public_capabilities_advertise_only_offered_features_without_account_data(relay, tmp_path):
+    h = relay()
+    with h.client() as client:
+        reply = client.get('/v1/hosted/capabilities')
+    assert reply.status_code == 200, reply.text
+    assert reply.headers['Cache-Control'] == 'no-store'
+    assert reply.json() == {'features': ['audio', 'recap', 'summary', 'ask']}
+    assert 'limits' not in reply.json() and 'account' not in reply.text.lower()
+
+    from processing_helpers import harness as processing_harness
+
+    (tmp_path / 'transcription-only').mkdir()
+    transcription_only = processing_harness(tmp_path / 'transcription-only', hosted_enabled=True)
+    with transcription_only.client() as client:
+        assert client.get('/v1/hosted/capabilities').json() == {'features': ['audio']}
+
+    (tmp_path / 'off').mkdir()
+    off = processing_harness(tmp_path / 'off', hosted_enabled=False)
+    with off.client() as client:
+        assert client.get('/v1/hosted/capabilities').status_code == 404

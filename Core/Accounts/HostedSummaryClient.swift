@@ -250,7 +250,11 @@ final class HostedSummaryExecutor: @unchecked Sendable {
             } catch {
                 throw HostedSummaryError(message: "Couldn’t reach Recap Cloud. Check your connection and try again.", unsent: true)
             }
+            self.membershipStore.record(usage, origin: configuration.origin,
+                                        accountID: membership.session.accountID, now: self.now())
             switch usage.status(for: .summary) {
+            case .ended:
+                throw HostedSummaryError(message: Self.noticeMessage(HostedCloudUsageNotice.membershipEnded), unsent: true)
             case .servicePaused:
                 throw HostedSummaryError(message: Self.noticeMessage(HostedCloudUsageNotice.servicePaused()), unsent: true)
             case .paused(let reset):
@@ -331,6 +335,10 @@ final class HostedSummaryExecutor: @unchecked Sendable {
             case (401, "signed-out"), (409, "not-writer"):
                 try? await jobStore.close(currentID, scope: scope)
                 throw HostedSummaryError(message: "Recap Cloud is paused. Try again later.", unsent: true)
+            case (_, "membership-ended"):
+                self.membershipStore.markEnded(at: self.now())
+                try? await jobStore.close(currentID, scope: scope)
+                throw HostedSummaryError(message: Self.noticeMessage(HostedCloudUsageNotice.membershipEnded), unsent: true)
             case (429, "quota-exceeded"), (503, "spending-paused"), (503, "hosted-disabled"):
                 try? await jobStore.close(currentID, scope: scope)
                 let notice = status == 429 ? HostedCloudUsageNotice.paused(.summary, resetAt: quotaReset) : HostedCloudUsageNotice.servicePaused()
@@ -422,13 +430,15 @@ final class HostedSummaryRouter: TopicSummaryClient, @unchecked Sendable {
     let configuration: HostedCloudConfiguration
     let membershipStore: HostedCloudMembershipStore
     let onDeviceOnly: @Sendable () -> Bool
+    let now: () -> Int64
     private static let storesLock = NSLock()
     private static var stores: [URL: HostedJobStore] = [:]
 
     init(personal: TopicSummaryClient, hosted: HostedSummaryExecutor, configuration: HostedCloudConfiguration,
-         membershipStore: HostedCloudMembershipStore, onDeviceOnly: @escaping @Sendable () -> Bool) {
+         membershipStore: HostedCloudMembershipStore, onDeviceOnly: @escaping @Sendable () -> Bool,
+         now: @escaping () -> Int64 = { HostedCloudMembership.nowMilliseconds() }) {
         self.personal = personal; self.hosted = hosted; self.configuration = configuration
-        self.membershipStore = membershipStore; self.onDeviceOnly = onDeviceOnly
+        self.membershipStore = membershipStore; self.onDeviceOnly = onDeviceOnly; self.now = now
     }
 
     func claimSummaryRoute(schemaName: String) -> SummaryRoute {
@@ -437,7 +447,7 @@ final class HostedSummaryRouter: TopicSummaryClient, @unchecked Sendable {
         if schemaName == "topic_tidy" { return .personal }
         do {
             guard let membership = try membershipStore.read(), membership.origin == configuration.origin,
-                  membership.active else { return .personal }
+                  membership.offers(.summary, at: now()) else { return .personal }
             return .hosted(membership)
         } catch {
             // An unreadable membership must not become permission to use a personal key.
@@ -508,7 +518,7 @@ final class HostedSummaryRouter: TopicSummaryClient, @unchecked Sendable {
         let executor = HostedSummaryExecutor(configuration: configuration, membershipStore: store, jobStore: jobStore,
                                              now: now, onDeviceOnly: onDeviceOnly)
         let hosted = HostedSummaryRouter(personal: personal, hosted: executor, configuration: configuration,
-                                         membershipStore: store, onDeviceOnly: onDeviceOnly)
+                                         membershipStore: store, onDeviceOnly: onDeviceOnly, now: now)
         return OwnModelSummaryRouter(next: hosted, selection: selection, onDeviceOnly: onDeviceOnly, canStart: personalCanStart)
     }
 }

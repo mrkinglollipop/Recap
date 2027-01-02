@@ -781,3 +781,72 @@ def test_same_enrollment_id_in_both_scopes_survives_other_profile_delete(tmp_pat
 
         assert world.client.delete('/v1/processing/voices/profiles/13', headers=mheaders(person)).json()['deleted'] is True
         assert h.rows("SELECT count(*) FROM processing_enrollment WHERE enrollment_id='shared'") == [(0,)]
+
+
+def test_admit_job_refuses_new_audio_at_membership_end_and_keeps_accepted_work(tmp_path):
+    from recap_server.hosted_audio import admit_job
+
+    h = processing_harness(tmp_path, hosted_enabled=True, hosted_budget_microusd=1_000_000,
+                           hosted_membership_days=30)
+    person = h.account()
+    _enroll(person, h)
+    start = h.clock.now_ms()
+    with db.transaction(h.config.database_path) as conn:
+        scope = hosted_delete.storage_account(conn, person.account_id, now_ms=h.clock.now_ms())
+        assert admit_job(conn, h.config, scope, 'accepted-job', 300, h.clock.now_ms()) is None
+    h.clock.advance(30 * DAY_MS)  # Exactly the end moment.
+    with db.transaction(h.config.database_path) as conn:
+        assert admit_job(conn, h.config, scope, 'refused-job', 300, h.clock.now_ms()) == {
+            'error': 'membership-ended', 'reset_at_ms': None}
+        # The already accepted job is still served (its later parts and repeat admission are not new work).
+        assert admit_job(conn, h.config, scope, 'accepted-job', 300, h.clock.now_ms()) is None
+    assert h.rows("SELECT operation_id,state FROM hosted_usage_reservation WHERE feature='audio'") == [
+        ('accepted-job', 'received')]
+    with h.client() as client:
+        usage = client.get('/v1/hosted/usage', headers=person.headers)
+        assert usage.status_code == 200
+        assert usage.json()['stop_reason'] == 'membership-ended'
+        assert usage.json()['membership_ends_at_ms'] == start + 30 * DAY_MS
+
+
+def test_worker_pauses_for_membership_end_without_deleting_audio(tmp_path):
+    with _world(tmp_path, hosted_membership_days=30) as world:
+        h = world.h
+        person = h.account()
+        _enroll(person, h)
+        h.clock.advance(30 * DAY_MS)  # Exactly the end moment.
+        segment, data, job = _capture_job(world, person)
+        run_job(world, expect='hosted-pause')
+        receipt = world.feed(person)[job]
+        assert (receipt['state'], receipt['error']) == ('retry_wait', 'membership-ended')
+        assert receipt['hosted_pause'] == {'error': 'membership-ended', 'reset_at_ms': None}
+        assert world.audio(_storage(h, person), segment) == data
+        assert h.rows('SELECT count(*) FROM hosted_usage_reservation') == [(0,)]
+        with h.client() as client:
+            usage = client.get('/v1/hosted/usage', headers=person.headers)
+            assert usage.status_code == 200 and usage.json()['stop_reason'] == 'membership-ended'
+
+
+def test_after_membership_end_an_accepted_recording_is_collected_and_one_recording_can_be_deleted(tmp_path):
+    with _world(tmp_path, hosted_membership_days=30) as world:
+        h = world.h
+        person = h.account()
+        _enroll(person, h)
+        segment, data, job = _capture_job(world, person)
+        run_job(world)
+        assert world.feed(person)[job]['state'] == 'done'
+        h.clock.advance(30 * DAY_MS)  # Exactly the end moment.
+        assert world.feed(person)[job]['state'] == 'done'  # Still readable and collectable.
+        assert world.get(person, f'/segments/{segment}').status_code == 200
+        # Deleting one recording still works after the end and does not erase the enrollment or usage.
+        forget = {'forgets': [{'forget_id': 'fr-after-end', 'segment_uid': segment,
+                               'start_ms': T_START, 'end_ms': T_START + FRAMES * 20}]}
+        answer = world.client.post('/v1/processing/forgets', json=forget, headers=mheaders(person))
+        assert answer.status_code == 200, answer.text
+        assert answer.json()['forgets'] == [{'forget_id': 'fr-after-end', 'state': 'done'}]
+        assert h.rows('SELECT count(*) FROM processing_segment WHERE account_id=? AND segment_uid=?',
+                      (_storage(h, person), segment)) == [(0,)]
+        assert h.rows('SELECT account_id FROM hosted_enrollment') == [(person.account_id,)]
+        with h.client() as client:
+            usage = client.get('/v1/hosted/usage', headers=person.headers)
+            assert usage.status_code == 200 and usage.json()['stop_reason'] == 'membership-ended'

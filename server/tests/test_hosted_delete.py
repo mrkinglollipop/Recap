@@ -123,3 +123,34 @@ def test_hosted_deletion_fences_and_purges_only_the_owned_storage_scope(tmp_path
         assert renewed.status_code == 200 and renewed.json()['accountId'] == person.account_id
         assert renewed.json()['created'] is False
     assert restarted.rows('SELECT account_id FROM hosted_enrollment') == [(person.account_id,)]
+
+
+def test_hosted_deletion_still_works_after_the_membership_end_and_a_new_invitation_is_a_new_enrollment(tmp_path):
+    h = master_harness(tmp_path, hosted_enabled=True, hosted_budget_microusd=100, hosted_membership_days=30)
+    person = h.account()
+    _enroll(h, person)
+    enrolled = h.clock.now_ms()
+    end = enrolled + 30 * DAY_MS
+    with db.transaction(h.config.database_path) as conn:
+        conn.execute('INSERT INTO apple_identity(sub,account_id,linked_at) VALUES (?,?,?)',
+                     ('fixture-end-sub', person.account_id, h.clock.now_ms()))
+        invite = hosted_invites.create(conn, now_ms=h.clock.now_ms(), expires_at_ms=h.clock.now_ms() + 31 * DAY_MS)
+    h.clock.advance(30 * DAY_MS)  # Exactly the end moment.
+    receipt = tokens.new_token()
+    _prove(h, person)
+    with h.client() as client:
+        started = _delete(client, person, receipt)
+        assert (started.status_code, started.json()) == (202, {'state': 'deleting', 'finished_at_ms': None})
+        assert client.get('/v1/me', headers=person.headers).status_code == 200
+        deletion.run_due(h.config, h.storage, now_ms=h.clock.now_ms())
+        assert _status(client, receipt).json() == {'state': 'deleted', 'finished_at_ms': h.clock.now_ms()}
+        # Only an operator-issued new invitation enrolls the same account again; it starts a new enrollment date.
+        renewed_at = h.clock.now_ms()
+        renewed = _sign_in(client, h, 'fixture-end-sub', inviteCode=invite['code'], expectedAccountId=person.account_id)
+        assert renewed.status_code == 200 and renewed.json()['accountId'] == person.account_id
+        assert h.rows('SELECT enrolled_at FROM hosted_enrollment WHERE account_id=?', (person.account_id,)) == [(renewed_at,)]
+        assert renewed_at == end and renewed_at != enrolled
+        usage = client.get('/v1/hosted/usage', headers={'Authorization': 'Bearer ' + renewed.json()['token']})
+        assert usage.status_code == 200
+        assert usage.json()['membership_ends_at_ms'] == renewed_at + 30 * DAY_MS
+        assert usage.json()['stop_reason'] is None

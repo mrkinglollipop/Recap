@@ -34,8 +34,11 @@ extension Notification.Name {
             guard let member = try? store.read(), member.active, member.origin == configuration.origin else {
                 throw HostedCloudUsageClient.Failure.unavailable
             }
-            return try await HostedCloudUsageClient().read(configuration: configuration, membership: member,
-                                                            onDeviceOnly: account.onDeviceOnlyEnabled())
+            let reply = try await HostedCloudUsageClient().read(configuration: configuration, membership: member,
+                                                                onDeviceOnly: account.onDeviceOnlyEnabled())
+            store.record(reply, origin: configuration.origin, accountID: member.session.accountID,
+                         now: HostedCloudMembership.nowMilliseconds())
+            return reply
         }
         usage = HostedCloudUsageModel(load: loader)
         self.deletion = deletion ?? HostedDeletionModel(membershipStore: store)
@@ -47,6 +50,15 @@ extension Notification.Name {
     var hasDeletedEnrollment: Bool { (try? store.deletedEnrollment())?.origin == configuration.origin }
     var hasSettingsPage: Bool { isEnrolled || hasDeletedEnrollment }
     var isActive: Bool { membership?.active == true }
+    /// The free month is over: the server said so, or the advertised end instant has passed.
+    var isEnded: Bool {
+        let now = HostedCloudMembership.nowMilliseconds()
+        if case .ready(let usage) = usage.state {
+            if usage.membershipEnded { return true }
+            if let ends = usage.membershipEndsAt, now >= ends { return true }
+        }
+        return membership?.ended(at: now) == true
+    }
     var context: HostedCloudSettingsContext { HostedCloudSettingsContext(model: self) }
     /// The same condition AccountLaunchGate uses to show its full-screen setup.
     var setupPresented: Bool { !account.recordingWithoutSetup && account.step != .ready }
@@ -113,7 +125,8 @@ extension Notification.Name {
                     throw error
                 }
             }, finished: { [weak self] in self?.reload() },
-               onDeviceOnlyAfterJoin: { [weak account] in account?.onDeviceOnlyEnabled() ?? false })
+               onDeviceOnlyAfterJoin: { [weak account] in account?.onDeviceOnlyEnabled() ?? false },
+               offers: { await HostedCloudOffersClient().read(origin: configuration.origin) })
     }
 
     /// Rejoining an enrolled account keeps the server enrollment and spends no invitation.
@@ -138,7 +151,8 @@ extension Notification.Name {
                     throw HostedInvitationView.Failure.unavailable
                 }
             }, finished: { [weak self] in self?.reload() },
-               onDeviceOnlyAfterJoin: { [weak account] in account?.onDeviceOnlyEnabled() ?? false })
+               onDeviceOnlyAfterJoin: { [weak account] in account?.onDeviceOnlyEnabled() ?? false },
+               offers: { await HostedCloudOffersClient().read(origin: configuration.origin) })
     }
 }
 

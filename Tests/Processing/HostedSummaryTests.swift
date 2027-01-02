@@ -61,7 +61,7 @@ final class HostedSummaryTests: XCTestCase {
                                                  http: transport?(server) ?? server,
                                                  now: now, onDeviceOnly: onDeviceOnly, pollInterval: .milliseconds(5), timeout: .seconds(2))
             router = HostedSummaryRouter(personal: personal, hosted: executor, configuration: config, membershipStore: store,
-                                         onDeviceOnly: onDeviceOnly)
+                                         onDeviceOnly: onDeviceOnly, now: now)
         }
         deinit { try? FileManager.default.removeItem(at: root) }
         func join(active: Bool = true, joinedAt: Int64 = 0) throws {
@@ -72,6 +72,30 @@ final class HostedSummaryTests: XCTestCase {
     }
 
     // MARK: - Routing
+
+
+    func testEndedMembershipOrAServerWithoutSummaryLeavesSummariesToThePersonalRoute() throws {
+        let h = try Harness(info: configInfo, now: { 1_800_000_000_000 })
+        var member = try XCTUnwrap(try h.store.read())
+        if case .hosted = h.router.claimSummaryRoute(schemaName: "topic_summary") {} else {
+            XCTFail("An active membership with unknown offers routes summaries to Recap Cloud.")
+        }
+        member.endsAt = 1_800_000_000_000  // Exactly the end moment.
+        try h.store.save(member)
+        XCTAssertEqual(h.router.claimSummaryRoute(schemaName: "topic_summary"), .personal)
+        XCTAssertEqual(h.router.claimSummaryRoute(schemaName: "profile_facts"), .personal)
+
+        member.endsAt = nil
+        member.offeredFeatures = ["audio"]
+        try h.store.save(member)
+        XCTAssertEqual(h.router.claimSummaryRoute(schemaName: "topic_summary"), .personal)
+
+        member.offeredFeatures = ["audio", "summary"]
+        try h.store.save(member)
+        if case .hosted = h.router.claimSummaryRoute(schemaName: "topic_summary") {} else {
+            XCTFail("A server that offers summary still routes summaries to Recap Cloud.")
+        }
+    }
 
     func testActiveMembershipSendsEachSummaryWriterKindAsAHostedSummaryJobWithoutPersonalClient() async throws {
         let h = try Harness(info: configInfo, now: { 1_800_000_000_000 })

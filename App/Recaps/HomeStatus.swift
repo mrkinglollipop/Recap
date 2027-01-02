@@ -16,7 +16,8 @@ enum HostedHomeStatus {
         guard !defaults.bool(forKey: ServerProcessingMode.onDeviceOnlyKey),
               let configuration = HostedCloudConfiguration(info: info),
               let membership = try? HostedCloudMembershipStore(items: items).read(),
-              membership.active, membership.origin == configuration.origin else { return nil }
+              membership.active, membership.origin == configuration.origin,
+              membership.offers(.recap, at: HostedCloudMembership.nowMilliseconds()) else { return nil }
         return membership
     }
 }
@@ -56,9 +57,13 @@ struct RecapWait: Equatable {
             }
             return RecapWait(hostedJoinedAt: hosted.joinedAt, preJoin: nil)
         }
-        guard (try? keys.allAIKeysAbsent()) == true,
-              (try? AccountSessionStore(items: items).read() == nil && RecapServerChoiceStore(items: items).read() == nil) == true
-        else { return RecapWait() }
+        // A hosted account's own session is not an ordinary server that can write a recap on the phone's behalf.
+        var hasOrdinarySession = false
+        if let saved = (try? AccountSessionStore(items: items).read()) ?? nil {
+            hasOrdinarySession = saved.issuingOrigin == nil
+        }
+        guard (try? keys.allAIKeysAbsent()) == true, !hasOrdinarySession,
+              (try? RecapServerChoiceStore(items: items).read()) == nil else { return RecapWait() }
         if !onDeviceOnly, OwnModelSelection(defaults: defaults, items: items).id != nil { return RecapWait() }
         let needsKey = HomeStatusWording.missingKey(AIPreferences.firstRecapVendor(defaults))
         // The device writer takes older ones too where Recap set the switch, or is about to; not where the owner did.

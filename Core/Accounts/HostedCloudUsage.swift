@@ -48,11 +48,13 @@ struct HostedCloudUsage: Decodable, Equatable {
     }
 
     enum Status: Equatable {
-        case unavailable, available, near, paused(resetAt: Int64?), servicePaused
+        case unavailable, available, near, paused(resetAt: Int64?), servicePaused, ended
     }
 
-    private let features: Set<String>
+    let features: Set<String>
     private let stopReason: String?
+    /// The end of the free period advertised by the server, when one is configured.
+    let membershipEndsAt: Int64?
     private let requestLimits: [String: RequestLimit]
     private let audio: Allowance
     private let recap: Allowance
@@ -60,8 +62,11 @@ struct HostedCloudUsage: Decodable, Equatable {
     private let summary: Allowance
 
     private enum CodingKeys: String, CodingKey {
-        case features, stopReason = "stop_reason", requestLimits = "request_limits", audio, recap, ask, summary
+        case features, stopReason = "stop_reason", membershipEndsAt = "membership_ends_at_ms"
+        case requestLimits = "request_limits", audio, recap, ask, summary
     }
+
+    var membershipEnded: Bool { stopReason == "membership-ended" }
 
     func allowance(for feature: HostedCloudFeature) -> Allowance? {
         guard features.contains(feature.rawValue) else { return nil }
@@ -85,6 +90,8 @@ struct HostedCloudUsage: Decodable, Equatable {
     }
 
     func status(for feature: HostedCloudFeature) -> Status {
+        // The end is final and distinct from the operator's pauses.
+        if stopReason == "membership-ended" { return .ended }
         // An account-wide stop still explains itself when the server advertises no features.
         if stopReason != nil { return .servicePaused }
         guard let row = allowance(for: feature) else { return .unavailable }

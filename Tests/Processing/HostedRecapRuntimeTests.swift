@@ -871,6 +871,74 @@ import Security
         XCTAssertFalse(wire.contains("Old fixture topic"), wire)
     }
 
+    func testEndedOrRecaplessMembershipReturnsRecapsToThePhone() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+        try sandbox.join(joinedAt: t0 - 1_000)
+        let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+        let ownership = HostedOwnership(queue: fixture.queue, configuration: sandbox.configuration,
+                                        membershipStore: sandbox.membership, onDeviceOnly: { false }, now: { fixture.now })
+        XCTAssertTrue(await sandbox.runtime.owns(job))
+        let ownedBefore = try await fixture.database.queue.read { db in ownership.owns(db, job) }
+        XCTAssertTrue(ownedBefore)
+
+        var member = try XCTUnwrap(try sandbox.membership.read())
+        member.endsAt = fixture.now  // Exactly the end moment.
+        try sandbox.membership.save(member)
+        let ended = try XCTUnwrap(try fixture.jobs(conversation).first)
+        XCTAssertFalse(await sandbox.runtime.owns(ended))
+        let ownedAfter = try await fixture.database.queue.read { db in ownership.owns(db, ended) }
+        XCTAssertFalse(ownedAfter)
+
+        member.endsAt = fixture.now + 60_000
+        member.offeredFeatures = ["audio"]
+        try sandbox.membership.save(member)
+        let raceless = try XCTUnwrap(try fixture.jobs(conversation).first)
+        XCTAssertFalse(await sandbox.runtime.owns(raceless),
+                       "Cards must not wait for a hosted recap the server does not offer.")
+    }
+
+    func testServerMembershipEndRefusalReleasesTheRecapToThePhone() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+        try sandbox.join(joinedAt: t0 - 1_000)
+        let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+        server.putRefusal = (403, "membership-ended")
+        _ = await sandbox.runtime.submit(job, settings: { fixture.settings })
+        XCTAssertEqual(server.putIDs.count, 1)
+        XCTAssertTrue(server.ackOutcomes.isEmpty)
+        let member = try XCTUnwrap(try sandbox.membership.read())
+        XCTAssertTrue(member.ended(at: fixture.now))
+        let rows = try fixture.jobs(conversation)
+        XCTAssertEqual(rows.map(\.state), ["queued"])
+        let released = try XCTUnwrap(rows.first)
+        XCTAssertFalse(await sandbox.runtime.owns(released))
+    }
+
+    func testUsageEndedBeforeUploadReleasesTheRecapWithoutSending() async throws {
+        let fixture = try QueueFixture()
+        let server = FakeHostedServer()
+        let sandbox = try Sandbox(fixture: fixture, server: server)
+        let conversation = try fixture.conversation([("The fixture deck needs new footings", t0, t0 + 5_000)])
+        try sandbox.join(joinedAt: t0 - 1_000)
+        let job = try XCTUnwrap(try fixture.jobs(conversation).first)
+        var usage = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(FakeHostedServer.defaultUsageJSON.utf8)) as? [String: Any])
+        usage["stop_reason"] = "membership-ended"
+        usage["membership_ends_at_ms"] = 1_799_000_000_000
+        server.usageJSON = String(decoding: try JSONSerialization.data(withJSONObject: usage, options: [.sortedKeys]), as: UTF8.self)
+        _ = await sandbox.runtime.submit(job, settings: { fixture.settings })
+        XCTAssertTrue(server.putIDs.isEmpty)
+        XCTAssertTrue(try XCTUnwrap(try sandbox.membership.read()).ended(at: fixture.now))
+        let rows = try fixture.jobs(conversation)
+        XCTAssertEqual(rows.map(\.state), ["queued"])
+        let released = try XCTUnwrap(rows.first)
+        XCTAssertFalse(await sandbox.runtime.owns(released))
+    }
+
     @MainActor private final class Sandbox {
         let configuration: HostedCloudConfiguration
         let membership: HostedCloudMembershipStore

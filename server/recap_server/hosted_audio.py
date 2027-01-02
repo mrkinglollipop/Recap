@@ -12,7 +12,7 @@ def _ceiling(config, dispatched_ms):
 
 
 def _pause(failure):
-    if failure.code in ('hosted-disabled', 'spending-paused'):
+    if failure.code in ('hosted-disabled', 'spending-paused', 'membership-ended'):
         return {'error': failure.code, 'reset_at_ms': None}
     raise failure
 

@@ -221,6 +221,8 @@ chmod 0400 /etc/recap/recap.env
 
 Leave `RECAP_PROCESSING_MASTER_KEY_FILE` as it is; it points at the key you make in step 3.8 for server transcription.
 
+Recap Cloud free test: set `RECAP_HOSTED_MEMBERSHIP_DAYS` in `/etc/recap/recap.env` to end each member's hosted access that many days after they enroll (for example `30`). Leave it unset for no end; nothing is deleted automatically.
+
 The bundle id matters: when you sign in, Apple gives the app a token addressed to that bundle id, and your server only accepts tokens addressed to the bundle id in `RECAP_APPLE_AUDIENCE`. If it is wrong, sign-in fails.
 
 ### 3.7 Make the server's keys

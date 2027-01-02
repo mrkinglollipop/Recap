@@ -1,5 +1,30 @@
 import SwiftUI
 
+/// One limit row shown before joining. Only features the server advertises are promised.
+struct HostedInvitationLimit: Equatable {
+    let title: String
+    let value: String
+}
+
+enum HostedInvitationLimits {
+    static let all: [HostedInvitationLimit] = [
+        .init(title: "Transcription", value: "60 hours"),
+        .init(title: "Recaps", value: "300"),
+        .init(title: "Ask questions", value: "300")
+    ]
+
+    static func rows(for offers: Set<String>) -> [HostedInvitationLimit] {
+        all.filter { row in
+            switch row.title {
+            case "Transcription": return offers.contains(HostedCloudFeature.audio.rawValue)
+            case "Recaps": return offers.contains(HostedCloudFeature.recap.rawValue)
+            case "Ask questions": return offers.contains(HostedCloudFeature.ask.rawValue)
+            default: return false
+            }
+        }
+    }
+}
+
 /// Collects consent before giving the code to the enrollment service. No recording, account setup,
 /// or provider choice belongs to this view.
 struct HostedInvitationView: View {
@@ -13,7 +38,10 @@ struct HostedInvitationView: View {
     let redeem: (String, UIWindow) async throws -> Void
     let finished: () -> Void
     let onDeviceOnlyAfterJoin: () -> Bool
+    /// Reads the feature list the server advertises; nil keeps the printed preview limits without a request.
+    let offers: (() async -> Set<String>?)?
 
+    private enum OfferState { case checking, ready(Set<String>), unknown }
     @Environment(\.dismiss) private var dismiss
     @AccessibilityFocusState private var focusHeading: Bool
     @FocusState private var focusCode: Bool
@@ -23,16 +51,19 @@ struct HostedInvitationView: View {
     @State private var busy = false
     @State private var issue: Failure?
     @State private var unavailable = false
+    @State private var offerState: OfferState = .checking
 
     init(configuration: HostedCloudConfiguration, initialCode: String? = nil, purpose: Purpose = .join, eligible: Bool,
          redeem: @escaping (String, UIWindow) async throws -> Void, finished: @escaping () -> Void,
-         onDeviceOnlyAfterJoin: @escaping () -> Bool = { false }) {
+         onDeviceOnlyAfterJoin: @escaping () -> Bool = { false },
+         offers: (() async -> Set<String>?)? = nil) {
         self.configuration = configuration
         self.eligible = eligible
         self.purpose = purpose
         self.redeem = redeem
         self.finished = finished
         self.onDeviceOnlyAfterJoin = onDeviceOnlyAfterJoin
+        self.offers = offers
         let invite = purpose == .join ? initialCode.flatMap(HostedCloudConfiguration.invitationCode) : nil
         _code = State(initialValue: invite ?? "")
         _page = State(initialValue: purpose == .turnOn ? .review : (invite == nil ? .code : .review))
@@ -69,6 +100,12 @@ struct HostedInvitationView: View {
         }
         .background(WindowAnchor { window = $0 }.frame(width: 0, height: 0).accessibilityHidden(true))
         .interactiveDismissDisabled(busy || page == .success)
+        .task(id: page == .review) {
+            guard page == .review, let offers, case .checking = offerState else { return }
+            let result = await offers()
+            guard !Task.isCancelled else { return }
+            offerState = result.map(OfferState.ready) ?? .unknown
+        }
     }
 
     private var codeEntry: some View {
@@ -97,19 +134,37 @@ struct HostedInvitationView: View {
             intro(termsTitle, detail: "We do the processing for you. No server or AI keys to set up.")
             Section {
                 RecapRows {
-                    term("About one month free", detail: "Nothing is charged during the test.")
+                    term("About one month free", detail: "Nothing is charged during the test. Recordings stay on the test server until you delete them.")
                     term("Your main phone", detail: "If you already use Recap on another phone, joining makes this one your main Recap Cloud phone.")
                     if purpose == .turnOn {
                         term("While it was off", detail: "Recordings made while Recap Cloud was off stay off it.")
                     }
-                    term("About $19 a month later", detail: "Only if you choose to subscribe.")
+                    term("After the free month", detail: "Recap Cloud ends and your library stays on this iPhone. Everything on the phone stays free.")
                 }
             }
             Section {
                 RecapRows {
-                    LabeledContent("Transcription", value: "60 hours")
-                    LabeledContent("Recaps", value: "300")
-                    LabeledContent("Ask questions", value: "300")
+                    if offers == nil {
+                        ForEach(HostedInvitationLimits.all, id: \.title) { row in
+                            LabeledContent(row.title, value: row.value)
+                        }
+                    } else {
+                        switch offerState {
+                        case .checking:
+                            ProgressView("Checking what’s included…")
+                        case .unknown:
+                            Text("Limits are shown in Settings after you join.").foregroundStyle(.recapQuiet)
+                        case .ready(let offered):
+                            let rows = HostedInvitationLimits.rows(for: offered)
+                            if rows.isEmpty {
+                                Text("Limits are shown in Settings after you join.").foregroundStyle(.recapQuiet)
+                            } else {
+                                ForEach(rows, id: \.title) { row in
+                                    LabeledContent(row.title, value: row.value)
+                                }
+                            }
+                        }
+                    }
                 }
             } header: { Text("Monthly limits").textCase(nil) }
             Section {

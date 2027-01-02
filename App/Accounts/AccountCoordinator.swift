@@ -529,7 +529,8 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
             guard attempt == generation else { throw HostedCloudRejoinFailure.cancelled }
             try ensureRejoinStillAllowed(saved, configuration: configuration)
             let membership = HostedCloudMembership(origin: origin, session: current,
-                                                   joinedAt: Int64(now().timeIntervalSince1970 * 1000), active: true)
+                                                   joinedAt: Int64(now().timeIntervalSince1970 * 1000), active: true,
+                                                   endsAt: saved.endsAt, offeredFeatures: saved.offeredFeatures)
             try hostedMembership.save(membership)
             if let hostedSetupSaved { hostedSetupSaved() }
             else if self === Self.shared { ProviderSettings.cloudSetupSaved(.standard) }
@@ -655,7 +656,8 @@ enum AccountSignInFailure: Equatable { case serverUnavailable, signupsClosed }
         if let membership = try? hostedMembership.read(), membership.session.accountID == next.accountID,
            issuingOrigin == membership.origin {
             let refreshed = HostedCloudMembership(origin: membership.origin, session: next,
-                                                  joinedAt: membership.joinedAt, active: membership.active)
+                                                  joinedAt: membership.joinedAt, active: membership.active,
+                                                  endsAt: membership.endsAt, offeredFeatures: membership.offeredFeatures)
             try? hostedMembership.save(refreshed)
         }
         try refreshStep()

@@ -375,6 +375,35 @@ final class HostedAskTests: XCTestCase {
         XCTAssertEqual(try fixture.asks.exchanges(threadID: first.threadID).first?.answer, "Hosted first answer fixture")
     }
 
+    func testEndedMembershipReturnsNewQuestionsToThePersonalPathAndUsesTheEndedNotice() async throws {
+        let fixture = try AskToolFixture(), server = HostedAskFakeServer()
+        let store = try joined()
+        var member = try XCTUnwrap(try store.read())
+        member.endsAt = 1_000  // Long past; the test runs in 2026 or later.
+        try store.save(member)
+        let personal = AskFakeHTTP([AskToolFixture.response(text: "Personal path answer")])
+        let service = AskService(database: fixture.database, asks: fixture.asks, http: personal, keys: AskToolFixture.Keys(),
+                                 provider: .openrouter, hosted: try route(store))
+        let exchange = try service.start(question: "After the free month", scope: .everything, label: "Everything")
+        guard case .answered = await service.run(exchange, question: "After the free month", scope: .everything) else {
+            return XCTFail("Expected a personal answer after the free month ended")
+        }
+        XCTAssertEqual(server.requests.count, 0)
+        let personalCount = await personal.count()
+        XCTAssertEqual(personalCount, 1)
+        let failure = HostedAskWire.failure(status: 403, code: "membership-ended")
+        XCTAssertEqual(failure.notice, .membershipEnded)
+        XCTAssertEqual(failure.message, "Your free month of Recap Cloud has ended. Your conversations are on this iPhone. Recordings stay on the test server until you delete them.")
+        let transcriptionOnly = try joined()
+        member = try XCTUnwrap(try transcriptionOnly.read())
+        member.offeredFeatures = ["audio"]
+        try transcriptionOnly.save(member)
+        let serviceOnly = makeService(fixture, server, try route(transcriptionOnly))
+        let second = try serviceOnly.start(question: "No Ask offered", scope: .everything, label: "Everything")
+        _ = await serviceOnly.run(second, question: "No Ask offered", scope: .everything)
+        XCTAssertEqual(server.putPaths.count, 0, "A server that does not advertise Ask never receives a hosted question")
+    }
+
     func testLeavingReturnsNewQuestionsToTheExistingPersonalPath() async throws {
         let fixture = try AskToolFixture(), server = HostedAskFakeServer()
         let store = try joined(false)

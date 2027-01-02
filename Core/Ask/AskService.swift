@@ -100,7 +100,8 @@ struct AskService {
         let personalID = onDevice ? nil : (ownModel ?? OwnModelSelection(defaults: defaults)).id
         var membership: HostedCloudMembership?
         if !onDevice, personalID == nil, let hosted, let current = try hosted.membershipStore.read(),
-           current.active, current.origin == hosted.configuration.origin {
+           current.origin == hosted.configuration.origin,
+           current.offers(.ask, at: HostedCloudMembership.nowMilliseconds()) {
             membership = current
         }
         return try database.queue.write { db in

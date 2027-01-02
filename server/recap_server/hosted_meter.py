@@ -12,6 +12,26 @@ FEATURES = {
 PERIOD_MS = 30 * DAY_MS
 
 
+class MembershipEnded(Failure):
+    def __init__(self, ends_at_ms):
+        super().__init__(403, 'membership-ended')
+        self.ends_at_ms = ends_at_ms
+
+    def body(self):
+        return {**super().body(), 'ends_at_ms': self.ends_at_ms}
+
+
+def membership_ends_at(config, enrollment):
+    """The end of this member's free period, or None while no end is configured."""
+    days = config.hosted_membership_days
+    return enrollment + days * DAY_MS if days else None
+
+
+def membership_ended(config, enrollment, now_ms):
+    ends = membership_ends_at(config, enrollment)
+    return ends is not None and now_ms >= ends
+
+
 class AllowanceExceeded(Failure):
     def __init__(self, feature, reset_at_ms, code='quota-exceeded'):
         super().__init__(429, code)
@@ -69,11 +89,16 @@ def usage(conn, config, account, now_ms):
     enrollment = enrolled_at(conn, account)
     if enrollment is None:
         raise not_found()
-    stopped = ('hosted-disabled' if not config.hosted_enabled else
+    ends = membership_ends_at(config, enrollment)
+    stopped = ('membership-ended' if ends is not None and now_ms >= ends else
+               'hosted-disabled' if not config.hosted_enabled else
                'spending-paused' if spending_paused(conn, config) else None)
-    return {'features': [], 'request_limits': {}, 'stop_reason': stopped, **{
+    result = {'features': [], 'request_limits': {}, 'stop_reason': stopped, **{
         feature: _allowance(conn, config, account, feature, enrollment, now_ms) for feature in FEATURES
     }}
+    if ends is not None:
+        result['membership_ends_at_ms'] = ends
+    return result
 
 
 def reserve(conn, config, account, feature, operation, *, units, part, cost_ceiling, now_ms):
@@ -114,6 +139,8 @@ def reserve_parts(conn, config, account, feature, operation, *, units, costs, no
     if not config.hosted_enabled:
         raise Failure(503, 'hosted-disabled')
     if prior is None:
+        if membership_ended(config, enrollment, now_ms):
+            raise MembershipEnded(membership_ends_at(config, enrollment))
         allowance = _allowance(conn, config, account, feature, enrollment, now_ms)
         if feature == 'audio' and units > allowance['limit']:
             raise AllowanceExceeded(feature, None, 'audio-too-long')

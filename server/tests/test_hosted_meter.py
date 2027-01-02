@@ -244,3 +244,86 @@ def test_uncosted_admission_does_not_leave_a_quota_hold(tmp_path):
     assert failure.value.code == 'spending-paused'
     assert _usage(h, p)['recap']['reserved'] == 0
     assert h.rows('SELECT reserved_microusd FROM hosted_spend_total') == [(0,)]
+
+
+def test_membership_end_counts_from_enrollment_at_the_exact_moment_for_every_feature(tmp_path):
+    h = Harness(tmp_path, hosted_enabled=True, hosted_budget_microusd=1000, hosted_membership_days=30)
+    p = _enrolled(h)
+    start = h.clock.now_ms()
+    end = start + 30 * DAY_MS
+    h.clock.advance(30 * DAY_MS - 1)
+    for index, feature in enumerate(('recap', 'summary', 'ask', 'audio')):
+        assert _reserve(h, p.account_id, f'before-{index}', feature=feature, units=400 if feature == 'audio' else 1)
+    assert _usage(h, p)['membership_ends_at_ms'] == end
+    assert _usage(h, p)['stop_reason'] != 'membership-ended'
+    h.clock.advance(1)  # Exactly the end moment is already after the free month.
+    for index, feature in enumerate(('recap', 'summary', 'ask', 'audio')):
+        with pytest.raises(Failure) as failure:
+            _reserve(h, p.account_id, f'after-{index}', feature=feature, units=400 if feature == 'audio' else 1)
+        assert (failure.value.status, failure.value.body()) == (
+            403, {'error': 'membership-ended', 'ends_at_ms': end})
+    # Refusal wrote nothing, and the accepted work and its readable usage are still there.
+    usage = _usage(h, p)
+    assert usage['stop_reason'] == 'membership-ended'
+    assert usage['membership_ends_at_ms'] == end
+    assert h.rows("SELECT count(*) FROM hosted_usage_reservation WHERE state='reserved'") == [(4,)]
+    assert h.rows('SELECT reserved_microusd FROM hosted_spend_total') == [(40,)]
+    # Repeating an already accepted operation, including one in flight, is still allowed after the end.
+    assert not _reserve(h, p.account_id, 'before-0')
+    from recap_server import hosted_meter
+
+    with db.transaction(h.config.database_path) as conn:
+        assert hosted_meter.reserve_parts(conn, h.config, p.account_id, 'summary', 'before-1', units=1,
+                                          costs={1: 10}, now_ms=h.clock.now_ms()) == (1,)
+    assert h.rows('SELECT reserved_microusd FROM hosted_spend_total') == [(50,)]
+
+
+def test_membership_end_unset_means_no_end_and_no_new_usage_field(tmp_path):
+    h = Harness(tmp_path, hosted_enabled=True, hosted_budget_microusd=1000)
+    p = _enrolled(h)
+    assert 'membership_ends_at_ms' not in _usage(h, p)
+    h.clock.advance(365 * DAY_MS)
+    assert _reserve(h, p.account_id, 'a-year-later')
+    assert 'membership_ends_at_ms' not in _usage(h, h.session(p))
+
+
+def test_membership_end_can_be_set_after_enrollment_and_counts_from_the_original_date(tmp_path):
+    h = Harness(tmp_path, hosted_enabled=True, hosted_budget_microusd=1000)
+    p = _enrolled(h)
+    start = h.clock.now_ms()
+    h.clock.advance(10 * DAY_MS)
+    h.config = h.app.state.context.config = Config(data_dir=h.data_dir, hosted_enabled=True,
+                                                    hosted_budget_microusd=1000, hosted_membership_days=30)
+    assert _usage(h, p)['membership_ends_at_ms'] == start + 30 * DAY_MS
+    h.clock.advance(20 * DAY_MS)
+    with pytest.raises(Failure) as failure:
+        _reserve(h, p.account_id, 'late')
+    assert failure.value.code == 'membership-ended'
+
+
+def test_membership_end_is_per_account_own_enrollment(tmp_path):
+    h = Harness(tmp_path, hosted_enabled=True, hosted_budget_microusd=1000, hosted_membership_days=30)
+    first = _enrolled(h)
+    first_start = h.clock.now_ms()
+    h.clock.advance(10 * DAY_MS)
+    second = _enrolled(h)
+    second_start = h.clock.now_ms()
+    h.clock.advance(20 * DAY_MS)  # First is at its exact end; second has ten days left.
+    with pytest.raises(Failure) as failure:
+        _reserve(h, first.account_id, 'first-after')
+    assert failure.value.code == 'membership-ended'
+    assert _reserve(h, second.account_id, 'second-before')
+    assert _usage(h, second)['membership_ends_at_ms'] == second_start + 30 * DAY_MS
+    assert first_start + 30 * DAY_MS < second_start + 30 * DAY_MS
+    h.clock.advance(10 * DAY_MS)
+    with pytest.raises(Failure) as failure:
+        _reserve(h, second.account_id, 'second-after')
+    assert failure.value.code == 'membership-ended'
+
+
+def test_membership_days_setting_defaults_unset_and_validates_env():
+    assert Config.from_env({'RECAP_DATA_DIR': '/synthetic/data'}).hosted_membership_days == 0
+    assert Config.from_env({'RECAP_DATA_DIR': '/synthetic/data', 'RECAP_HOSTED_MEMBERSHIP_DAYS': '30'}).hosted_membership_days == 30
+    for bad in ('-1', 'thirty', '30.5', ''):
+        with pytest.raises(SystemExit):
+            Config.from_env({'RECAP_DATA_DIR': '/synthetic/data', 'RECAP_HOSTED_MEMBERSHIP_DAYS': bad})

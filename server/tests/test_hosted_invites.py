@@ -6,7 +6,7 @@ from apple_fakes import counts, issue_nonce, nonce_live, sign_in, sign_in_body
 from conftest import Harness
 from recap_server import clock, db, tokens
 from recap_server.__main__ import main
-from recap_server.config import HOUR_MS, Config
+from recap_server.config import DAY_MS, HOUR_MS, Config
 
 
 def _sign_in(client, harness, sub, **fields):
@@ -125,3 +125,26 @@ def test_invite_for_an_existing_account_cannot_be_spent_by_another_apple_identit
         original = _sign_in(client, harness, 'fixture-original', inviteCode=invite['code'], expectedAccountId=account)
         assert original.status_code == 200 and original.json()['accountId'] == account
         assert harness.rows('SELECT account_id FROM hosted_enrollment') == [(account,)]
+
+
+def test_sign_in_after_membership_end_keeps_the_enrollment_and_a_spare_invite_spends_nothing(tmp_path, monkeypatch, capsys):
+    harness = Harness(tmp_path, hosted_enabled=True, hosted_membership_days=30)
+    invitation = _issue(harness, monkeypatch, capsys)
+    with harness.client() as client:
+        joined = _sign_in(client, harness, 'fixture-end', inviteCode=invitation['code'])
+        assert joined.status_code == 200 and joined.json()['created'] is True
+        account = joined.json()['accountId']
+        enrolled = harness.rows('SELECT enrolled_at FROM hosted_enrollment WHERE account_id=?', (account,))[0][0]
+        harness.clock.advance(30 * DAY_MS)  # Exactly the end moment.
+        again = _sign_in(client, harness, 'fixture-end')
+        assert again.status_code == 200 and again.json()['created'] is False
+        assert harness.rows('SELECT enrolled_at FROM hosted_enrollment WHERE account_id=?', (account,)) == [(enrolled,)]
+        usage = client.get('/v1/hosted/usage', headers={'Authorization': 'Bearer ' + again.json()['token']})
+        assert usage.status_code == 200
+        assert usage.json()['stop_reason'] == 'membership-ended'
+        assert usage.json()['membership_ends_at_ms'] == enrolled + 30 * DAY_MS
+        spare = _issue(harness, monkeypatch, capsys)
+        third = _sign_in(client, harness, 'fixture-end', inviteCode=spare['code'])
+        assert third.status_code == 200
+        assert harness.rows('SELECT redeemed_at FROM hosted_invite WHERE id=?', (spare['id'],)) == [(None,)]
+        assert harness.rows('SELECT enrolled_at FROM hosted_enrollment WHERE account_id=?', (account,)) == [(enrolled,)]
