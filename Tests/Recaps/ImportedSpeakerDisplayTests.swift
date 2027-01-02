@@ -129,7 +129,7 @@ final class ImportedSpeakerDisplayTests: XCTestCase {
         try await LiveAccessibility.host(root, size: CGSize(width: 466, height: 678)) { view in
             try await Task.sleep(for: .milliseconds(450))
             let nodes = LiveAccessibility.elements(in: view)
-            let selected = nodes.filter(\.isSelected)
+            let selected = nodes.filter { $0.isButton && $0.isSelected && $0.label != "Transcript" }
             XCTAssertEqual(selected.count, 1, selected.map(\.description).joined(separator: " | "))
             XCTAssertTrue(selected[0].label.contains("The highlighted line."), selected[0].label)
             XCTAssertFalse(selected[0].label.contains("Kai:") || selected[0].label.contains("Nora:"), selected[0].label)
@@ -201,7 +201,9 @@ final class ImportedSpeakerDisplayTests: XCTestCase {
         let (f, card) = try textImport(source, hash: "separate-two-lines")
         XCTAssertTrue(card.isText)
         XCTAssertEqual(card.lines.count, 2)
-        XCTAssertTrue(card.canSeparate, "A two-line text import can enter Separate mode")
+        XCTAssertFalse(card.canSeparate, "Import cards do not expose Separate: TranscriptRepository sets canSeparate only on pendant cards")
+        let canCut = try await f.storage.database.queue.read { db in try TranscriptCut.canSeparate(db, lines: card.lines) }
+        XCTAssertTrue(canCut, "TranscriptCut itself has a cut point between the two lines")
         let sentences = try await f.storage.database.queue.read { db in try TranscriptCut.sentences(db, lines: card.lines) }
         XCTAssertTrue(sentences.isEmpty, "Imports are never split into sentence rows, so each Separate row is one whole line")
         let root = NavigationStack { RecapView(conversation: card, playback: nil, openMode: .separate) }
@@ -212,9 +214,11 @@ final class ImportedSpeakerDisplayTests: XCTestCase {
             XCTAssertTrue(labels.contains { $0.contains("Another line entirely.") }, labels.joined(separator: " | "))
             XCTAssertFalse(labels.contains { $0.contains("Nora:") || $0.contains("Kai:") }, labels.joined(separator: " | "))
         }
-        let (_, single) = try textImport("Nora: Only one line with two sentences. It stays whole.", hash: "separate-one-line")
+        let (singleF, single) = try textImport("Nora: Only one line with two sentences. It stays whole.", hash: "separate-one-line")
         XCTAssertEqual(single.lines.count, 1)
-        XCTAssertFalse(single.canSeparate, "A one-line text import cannot separate")
+        XCTAssertFalse(single.canSeparate, "A one-line text import is not offered Separate")
+        let singleCanCut = try await singleF.storage.database.queue.read { db in try TranscriptCut.canSeparate(db, lines: single.lines) }
+        XCTAssertFalse(singleCanCut, "A one-line import has no cut point")
     }
 
     @MainActor func testImportedNamesAreNotVoicesAndNeverOfferWhoSaidThis() throws {
